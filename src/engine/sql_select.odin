@@ -2081,7 +2081,10 @@ subquery_run :: proc(ctx: ^Eval_Ctx, stmt: Select_Stmt) -> (Sql_Result, Error) {
 	frame := Outer_Frame{sources = ctx.sources, next = ctx.outer, scope = ctx.scope, positions = ctx.positions}
 	saved := ctx.tx.outer
 	ctx.tx.outer = &frame
-	result, err := sql_exec_select(ctx.tx, stmt, ctx.params)
-	ctx.tx.outer = saved
-	return result, err
+	defer ctx.tx.outer = saved
+	// The common shape, one table read through an index by a value of this
+	// row, is planned once per statement (DE-09).
+	stmt := stmt
+	if fast, handled, fast_err := subquery_fast(ctx, &stmt); handled do return fast, fast_err
+	return sql_exec_select(ctx.tx, stmt, ctx.params)
 }

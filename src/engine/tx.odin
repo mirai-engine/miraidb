@@ -150,6 +150,9 @@ Tx :: struct {
 	// of the query around it plans once (A1.8g).
 	select_scope:        Node_Id,
 	select_plans:        map[Node_Id]Plan_Order,
+	// subquery_plans are what the correlated subqueries of the statement
+	// decided at their first run (subquery_fast.odin).
+	subquery_plans:      map[Node_Id]Subquery_Plan,
 	// catalog_seen is the catalog generation (store_catalog_generation) the
 	// transaction began at, read under the store's lock with its view of the
 	// catalog: a tree resolved in it holds for another transaction that began

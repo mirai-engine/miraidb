@@ -64,6 +64,7 @@ normative description of the invariants; the code follows it.
 | `sql_exec.odin` | Entry points, the statement cache, dispatch, prepared statements, DESCRIBE, SET, SHOW, EXPLAIN |
 | `sql_query.odin` | The evaluation context (`eval_context`), queries with CTEs, derived and lateral tables, compound and recursive queries, natural joins |
 | `sql_select.odin` | `SELECT`: the streamed scan, then access, joins, WHERE, grouping, ordering and limits |
+| `subquery_fast.odin` | A correlated subquery that reads one table through an index by a value of the outer row, planned once per statement and run as a lookup |
 | `sql_access.odin` | Reading through an index: rowid, full-text and index candidates, ranges, join probes |
 | `sql_window.odin` | Window functions |
 | `sql_eval.odin` | Expressions and operators, collations and affinity |
