@@ -163,9 +163,52 @@ trigger_def_clone :: proc(def: Trigger_Def, alloc: mem.Allocator) -> Trigger_Def
 // trigger too (A1.10).
 @(private)
 trigger_list :: proc(tx: ^Tx, table_name, event_name: string, timing: Trigger_Timing) -> ([]Trigger_Def, Error) {
+	generation, holds := tx_catalog_generation(tx)
+	// A statement that writes N rows asks the same question N times, twice
+	// (BEFORE and AFTER): the transaction remembers the answer for the
+	// catalog it read it at. Building the key, taking the store's lock and
+	// copying the list out cost ~0.4 µs a question, an empty BEFORE list
+	// included (DE-08).
+	if holds {
+		for memo in tx.trigger_memo {
+			if memo.generation == generation && memo.timing == timing && memo.event == event_name && memo.table == table_name {
+				return memo.defs, ERROR_NONE
+			}
+		}
+	}
+	defs, err := trigger_list_load(tx, table_name, event_name, timing, generation, holds)
+	if err.kind == .None && holds && len(tx.trigger_memo) < TRIGGER_MEMO_SIZE {
+		if tx.trigger_memo == nil do tx.trigger_memo = make([dynamic]Trigger_Memo, 0, 4, tx.alloc)
+		append(&tx.trigger_memo, Trigger_Memo {
+			table = strings.clone(table_name, tx.alloc),
+			event = event_name,
+			timing = timing,
+			generation = generation,
+			defs = defs,
+		})
+	}
+	return defs, err
+}
+
+// TRIGGER_MEMO_SIZE bounds the questions a transaction remembers: a statement
+// asks about one table, a trigger's body about a few more.
+TRIGGER_MEMO_SIZE :: 16
+
+// Trigger_Memo is one answer of trigger_list a transaction keeps. The defs are
+// the transaction's (tx.alloc) and nobody changes them: a body that changes
+// the catalog moves the generation, and the next question reads it again.
+Trigger_Memo :: struct {
+	table:      string,
+	event:      string,
+	timing:     Trigger_Timing,
+	generation: u64,
+	defs:       []Trigger_Def,
+}
+
+@(private)
+trigger_list_load :: proc(tx: ^Tx, table_name, event_name: string, timing: Trigger_Timing, generation: u64, holds: bool) -> ([]Trigger_Def, Error) {
 	timing_name := trigger_timing_name(timing)
 	key := strings.concatenate({table_name, "\x00", event_name, "\x00", timing_name}, tx.alloc)
-	generation, holds := tx_catalog_generation(tx)
 	store := tx.store
 	if holds {
 		sync.mutex_lock(&store.trigger_lists_mutex)
