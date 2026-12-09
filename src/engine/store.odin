@@ -270,13 +270,14 @@ Store :: struct {
 	// mirror_rewrite_causes counts those re-encodings by what made the patcher
 	// give up (Sqlite_Mirror.fallback_reason; "unpatchable table" when the file
 	// has a table it cannot patch, a WITHOUT ROWID one, so that every commit
-	// re-encodes it; "layout" when the file could not be read), and mirror_index_rebuilds the index trees a commit built
-	// again from the table's rows (mirror_rebuild_indexes). mirror_flush_ns is
+	// re-encodes it; "layout" when the file could not be read), and
+	// mirror_index_patches the index entries commits took out or put in where
+	// they sort (mirror_patch_indexes). mirror_flush_ns is
 	// the time keeping the file current took, rewrites included. The gates read
 	// them (scripts/mirror_cost.py, scripts/mirror_fuzz.py): a fallback that
 	// still answers right is not a patch (A4.1).
 	mirror_rewrite_causes: map[string]int,
-	mirror_index_rebuilds: int,
+	mirror_index_patches:  int,
 	mirror_flush_ns:       u64,
 	// mirror_reason says why the last commit re-encoded the mirrored file.
 	mirror_reason:        string,

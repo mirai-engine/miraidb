@@ -214,7 +214,7 @@ main :: proc() {
 			fmt.printfln("mirror-pages: %d", store.mirror_pages_written)
 			fmt.printfln("mirror-bytes: %d", store.mirror_bytes_written)
 			fmt.printfln("mirror-rewrites: %d", store.mirror_full_writes)
-			fmt.printfln("mirror-index-rebuilds: %d", store.mirror_index_rebuilds)
+			fmt.printfln("mirror-index-patches: %d", store.mirror_index_patches)
 			fmt.printfln("mirror-us: %d", store.mirror_flush_ns / 1000)
 			for cause, count in store.mirror_rewrite_causes do fmt.printfln("mirror-rewrite-cause: %s %d", cause, count)
 			if len(store.mirror_reason) > 0 do fmt.printfln("mirror-reason: %s", store.mirror_reason)

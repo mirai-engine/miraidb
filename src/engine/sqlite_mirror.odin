@@ -17,12 +17,10 @@ package engine
 //     split, and
 //   * page 1, whose header carries the change counter, the database size and
 //     the free list, and whose cells name each table's root page, and
-//   * every index of a table the commit wrote, built again from the table's
-//     rows into pages of its own, the old ones going to the free list (D4).
-//     A row of an index is not patched in place: an index entry is the key
-//     itself, up to a page and more of it, and its tree splits by keys, not
-//     rowids. An index costs its own size per commit, the file's other trees
-//     nothing.
+//   * the pages of each index of a table the commit wrote where the entries
+//     of the rows it changed sort (D4, sqlite_mirror_index.odin): the old
+//     row's entry leaves, the new row's comes in, and a page that overflows
+//     splits or one left empty merges back.
 //
 // Everything else stays where it is. Before a page is touched its original goes
 // into a rollback journal in SQLite's own format, so an interrupted commit
@@ -98,7 +96,7 @@ Mirror_Table :: struct {
 	// remove the old row before writing the new one.
 	rowid_of: map[Row_Id]i64,
 	// indexes names the table's indexes in sqlite_master, which a commit that
-	// writes the table builds again.
+	// writes the table patches (mirror_patch_indexes).
 	indexes: [dynamic]string,
 }
 
@@ -603,10 +601,10 @@ mirror_table_free :: proc(m: ^Sqlite_Mirror, table: Mirror_Table) {
 	delete(table.name, m.alloc)
 }
 
-// mirror_table_indexes lists in `entry` the indexes the mirror builds again
-// when the table changes: every one sqlite_master names for it must be an
-// index of the engine's of the same name, and every index of the engine's but
-// the rowid's own (and a WITHOUT ROWID table's key) must be in sqlite_master.
+// mirror_table_indexes lists in `entry` the indexes the mirror patches when
+// the table changes: every one sqlite_master names for it must be an index of
+// the engine's of the same name, and every index of the engine's but the
+// rowid's own (and a WITHOUT ROWID table's key) must be in sqlite_master.
 // Otherwise the file names an index the engine does not (an automatic one, a
 // kept one) and the table is re-encoded with the rest of the file.
 @(private)
@@ -621,99 +619,6 @@ mirror_table_indexes :: proc(m: ^Sqlite_Mirror, table: ^Table, entry: ^Mirror_Ta
 		if index.implicit && len(index.columns) == 1 && index.columns[0] == alias do continue
 		if sqlite_is_table_key(table, &index) do continue
 		if !sqlite_name_in(entry.indexes[:], index.name) do return false
-	}
-	return true
-}
-
-// MIRROR_INDEX_REBUILD_PAGES is the largest index (its pages, overflow pages
-// included) a commit builds again instead of re-encoding the file.
-MIRROR_INDEX_REBUILD_PAGES :: 16
-
-// mirror_index_bytes is about what an index's entries take: each key column's
-// bytes, and a few for the record's header, the rowid and the cell's pointer.
-@(private)
-mirror_index_bytes :: proc(index: ^Index_Schema, rows: []Sqlite_Export_Row) -> int {
-	total := 0
-	for row in rows {
-		total += 16
-		for column in index.columns {
-			if column < 0 || column >= len(row.values) {
-				total += 8
-				continue
-			}
-			value := row.values[column]
-			#partial switch value.kind {
-			case .String:
-				total += len(value.s)
-			case .Bytes:
-				total += len(value.bytes)
-			case:
-				total += 8
-			}
-		}
-	}
-	return total
-}
-
-// mirror_rebuild_indexes builds every index of a table the commit wrote again
-// from the store's rows: the pages of the old tree are staged as they are,
-// which puts them in the journal, and go to the free list; the new tree takes
-// its pages from there first. sqlite_master names the new root.
-@(private)
-mirror_rebuild_indexes :: proc(store: ^Store, m: ^Sqlite_Mirror, entry: ^Mirror_Table) -> bool {
-	if len(entry.indexes) == 0 do return true
-	table, known := store.tables[entry.name]
-	if !known do return false
-	column := mirror_rowid_column(table.schema)
-	collected := make([dynamic]Row)
-	table_collect(table, &collected, max(u64))
-	defer table_collect_release(table, &collected)
-	rows := make([dynamic]Sqlite_Export_Row, 0, len(collected))
-	defer delete(rows)
-	for row in collected {
-		rowid, ok := mirror_row_rowid(table.schema, column, row.id, row.values)
-		if !ok do return false
-		append(&rows, Sqlite_Export_Row{rowid = rowid, values = row.values})
-	}
-	sort_export_rows(rows[:])
-	view := Sqlite_File{data = m.image, page_size = u32(m.page_size), usable = u32(m.usable), alloc = m.alloc}
-	for name in entry.indexes {
-		master: ^Mirror_Master_Row
-		for &row in m.master {
-			if row.kind == "index" && row.name == name do master = &row
-		}
-		index, found := sqlite_index_by_name(&table.schema, name)
-		if master == nil || !found do return false
-		// What the keys come to, before any of it is built: past the bound the
-		// file is re-encoded, and the tree it would have built is not made and
-		// thrown away.
-		if mirror_index_bytes(&index, rows[:]) > MIRROR_INDEX_REBUILD_PAGES * m.usable do return false
-		old := make([dynamic]u32, 0, 8)
-		defer delete(old)
-		skip := proc(user: rawptr, rowid: i64, payload: []u8) -> bool { return true }
-		if !sqlite_walk(&view, u32(master.root), false, skip, nil, 0, &old) do return false
-		// A large index costs its size per commit, which is the file's or more
-		// for keys of a page and up (each with its overflow chain): past
-		// MIRROR_INDEX_REBUILD_PAGES the file is re-encoded instead.
-		if len(old) > MIRROR_INDEX_REBUILD_PAGES do return false
-		for page in old {
-			if !mirror_stage(m, int(page), mirror_page(m, int(page))) do return false
-		}
-		for page in old {
-			if !mirror_free_page(m, int(page)) do return false
-		}
-		w := Sqlite_Writer{page_size = m.page_size, usable = m.usable, mirror = m}
-		defer sqlite_writer_destroy(&w)
-		root := sqlite_write_index_tree(&w, table, index, rows[:], m.alloc, store, master.sql)
-		if root <= 0 || w.failed || len(w.staged_order) > MIRROR_INDEX_REBUILD_PAGES do return false
-		for page in w.staged_order {
-			if !mirror_stage(m, page, w.staged[page]) do return false
-		}
-		master.root = root
-		m.master_dirty = true
-		store.mirror_index_rebuilds += 1
-		// The image grew or moved while the tree was built.
-		view.data = m.image
 	}
 	return true
 }
@@ -1877,7 +1782,7 @@ mirror_apply_commit :: proc(store: ^Store, m: ^Sqlite_Mirror, changes: ^Commit_C
 				return true, ERROR_NONE
 			}
 		}
-		if !mirror_rebuild_indexes(store, m, table) {
+		if !mirror_patch_indexes(store, m, table, changes) {
 			m.fallback_reason = "index"
 			return true, ERROR_NONE
 		}
@@ -1957,6 +1862,9 @@ sqlite_mirror_validate :: proc(path: string, alloc := context.allocator) -> (ok:
 		order.desc, order.collations = sqlite_index_part_order(sql, 64, context.temp_allocator)
 		order_known := true
 		for collation in order.collations do if len(collation) > 0 && !collation_is_builtin(collation) do order_known = false
+		if _, shaped := mirror_index_depth(&file, tree.root, 0); !shaped {
+			return false, fmt.aprintf("index %s has leaves at different depths or an empty page", tree.name, allocator = alloc)
+		}
 		count, sorted := mirror_index_entries(&file, tree.root, &order)
 		if !sorted && order_known do return false, fmt.aprintf("index %s is not in key order", tree.name, allocator = alloc)
 		if !tree.partial && count != rows[tree.table] {
@@ -1964,6 +1872,28 @@ sqlite_mirror_validate :: proc(path: string, alloc := context.allocator) -> (ok:
 		}
 	}
 	return true, ""
+}
+
+// mirror_index_depth answers the depth of an index b-tree's leaves, and
+// whether every leaf is at that depth and no page but the root is empty, which
+// SQLite's integrity_check requires ("Child page depth differs").
+@(private)
+mirror_index_depth :: proc(file: ^Sqlite_File, page_no: u32, level: int) -> (depth: int, ok: bool) {
+	block := sqlite_page(file, page_no)
+	if block == nil || level > 32 || len(block) < 12 do return 0, false
+	kind := block[0]
+	count := int(sqlite_be16(block, 3))
+	if count == 0 && level > 0 do return 0, false
+	if kind == 10 do return level, true
+	if kind != 2 || count == 0 do return 0, false
+	depth = -1
+	for i in 0 ..= count {
+		child := i < count ? sqlite_be32(block, int(sqlite_be16(block, 12 + i * 2))) : sqlite_be32(block, 8)
+		below, shaped := mirror_index_depth(file, child, level + 1)
+		if !shaped || (depth >= 0 && below != depth) do return 0, false
+		depth = below
+	}
+	return depth, true
 }
 
 // mirror_index_entries counts an index b-tree's entries, interior cells

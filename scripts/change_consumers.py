@@ -10,8 +10,8 @@ calls in each.
 
 The total has a baseline. A count over it fails: something new recomputes a
 commit. A count under it fails too, until the baseline is lowered to it, so the
-gain is held. A3 takes the subscriptions and the event reader off the list;
-the mirror and the shared file are A4's.
+gain is held. A3 takes the subscriptions and the event reader off the list,
+A4.3 the mirror's indexes; the shared file is A4.5's.
 
     python3 scripts/change_consumers.py          # check against the baseline
     python3 scripts/change_consumers.py --list   # print every place counted
@@ -27,8 +27,6 @@ ENGINE = "src/engine"
 
 # (file, procedure, call, what it recomputes)
 SITES = [
-    ("sqlite_mirror.odin", "mirror_rebuild_indexes", r"\btable_collect\(",
-     "the mirror rebuilds every index of a table it touched from all its rows"),
     ("host.odin", "host_on_commit", r"\bhost_evaluate\(",
      "a subscription runs its query again and compares the results"),
     ("host.odin", "host_agg_recompute", r"\bhost_agg_group_sources\(",
@@ -37,7 +35,7 @@ SITES = [
     ("sqlite_share.odin", "sqlite_share_catch_up", r"\btx_truncate\(",
      "a file another process wrote is reloaded table by table"),
 ]
-BASELINE = 4
+BASELINE = 3
 
 
 def body(path: str, proc: str) -> str:

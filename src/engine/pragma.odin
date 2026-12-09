@@ -842,9 +842,9 @@ pragma_stats :: proc(store: ^Store) -> Sql_Result {
 	// of commits that had to re-encode the whole file.
 	append_counts(&rows, "mirror_pages", u64(store.mirror_pages_written))
 	append_counts(&rows, "mirror_rewrites", u64(store.mirror_full_writes))
-	// Why they re-encoded it, one row per cause, and the index trees commits
-	// built again from a table's rows.
-	append_counts(&rows, "mirror_index_rebuilds", u64(store.mirror_index_rebuilds))
+	// Why they re-encoded it, one row per cause, and the index entries commits
+	// patched in place.
+	append_counts(&rows, "mirror_index_patches", u64(store.mirror_index_patches))
 	causes := make([dynamic]string, 0, len(store.mirror_rewrite_causes), context.temp_allocator)
 	for cause in store.mirror_rewrite_causes do append(&causes, cause)
 	slice.sort(causes[:])

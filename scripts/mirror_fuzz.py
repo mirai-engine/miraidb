@@ -21,8 +21,7 @@ number, which replays it.
 
 A chunk that holds may still have been kept by re-encoding the whole file, which
 answers right and costs the file. After each seed the facade's `PRAGMA stats`
-says how many commits did that and why (`mirror_rewrite:<cause>`) and how many
-index trees commits built again (`mirror_index_rebuilds`); the totals are
+says how many commits did that and why (`mirror_rewrite:<cause>`); the totals are
 printed, and for the run CI makes (seeds 1-20, 400 statements, chunks of 40)
 held at BASELINE: more fails, and so does fewer until the baseline is lowered to
 it (A4.1). A schema change re-encodes the file by design ("schema").
@@ -47,12 +46,10 @@ from sqlite_processes import Side, facade_libversion  # noqa: E402
 # The run CI makes, and what its commits cost the file (2026-11-28, A4.1):
 # most re-encodings are a file with a table the patcher cannot address by rowid
 # ("unpatchable table", a WITHOUT ROWID one: every commit to that file pays the
-# file) and commits to such a table ("unsupported table"); "index" is an index
-# past what a commit builds again, which D4 (A4.3) takes off.
+# file) and commits to such a table ("unsupported table"). Since D4 (A4.3) an
+# index is patched where its entries sort, and no commit re-encodes for one.
 CI_RUN = (1, 20, 400, 40)
 BASELINE: dict[str, int] = {
-    "mirror_index_rebuilds": 511,
-    "mirror_rewrite:index": 70,
     "mirror_rewrite:layout": 20,
     "mirror_rewrite:schema": 33,
     "mirror_rewrite:unknown schema": 10,
@@ -196,11 +193,11 @@ def integrity(path: str) -> list:
 
 
 def mirror_costs(side: Side) -> dict[str, int]:
-    """The facade's mirror counters: re-encodings by cause, index trees built again."""
+    """The facade's mirror counters: re-encodings by cause."""
     answer = side.run("PRAGMA stats")
     costs: dict[str, int] = {}
     for metric, value in answer.get("rows", []):
-        if metric.startswith("mirror_rewrite:") or metric == "mirror_index_rebuilds":
+        if metric.startswith("mirror_rewrite:"):
             costs[metric] = costs.get(metric, 0) + int(value)
     return costs
 

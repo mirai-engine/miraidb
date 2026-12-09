@@ -8,8 +8,9 @@ import db "../engine"
 
 // The mirror patches a commit into the file instead of re-encoding it (D37):
 // a table without an INTEGER PRIMARY KEY by the engine's row id, which is the
-// rowid the file gave the row; a table with an index by building the index
-// again; and a commit that changed nothing does not touch the file.
+// rowid the file gave the row; a table with an index by patching the index
+// where its entries sort; and a commit that changed nothing does not touch the
+// file.
 
 @(private = "file")
 mp_export :: proc(t: ^testing.T, path: string, statements: []string) -> bool {
@@ -83,7 +84,7 @@ test_a_table_with_an_index_is_patched :: proc(t: ^testing.T) {
 	mp_exec(t, conn, "UPDATE tags SET tag = 'zzz last', n = -1 WHERE id = 7")
 	mp_exec(t, conn, "DELETE FROM tags WHERE id = 8")
 	mp_exec(t, conn, "INSERT INTO tags SELECT id + 2000, tag || 'x', n FROM tags WHERE id < 20")
-	// The indexes were built again; the file was not re-encoded.
+	// The indexes were patched; the file was not re-encoded.
 	testing.expect_value(t, conn.store.mirror_full_writes, 0)
 	db.embed_close(conn)
 	// Every index holds one entry per row, in its order (DESC included).
@@ -199,3 +200,91 @@ test_a_rowid_deleted_and_taken_again_in_one_commit_stays :: proc(t: ^testing.T) 
 	defer db.embed_close(again)
 	testing.expect_value(t, scalar(t, again.store, "SELECT count(*) || ':' || max(id) || ':' || sum(v LIKE 'new%') FROM k").s, "356:356:65")
 }
+
+// Each index of a table is patched where its entries sort (D4): a tree of
+// several levels takes inserts that split its leaves and its interior pages,
+// deletes that empty leaves and take entries off interior pages, updates that
+// move an entry and updates that leave it, keys long enough to spill onto
+// overflow pages, a DESC part with a collation, partial and expression
+// indexes, and a tree of three levels. Nothing is built again or re-encoded, and after every commit the
+// file holds each entry once, in its index's order.
+@(test)
+test_an_index_is_patched_where_its_entries_sort :: proc(t: ^testing.T) {
+	path := "_test_mirror_index_patch.db"
+	defer os.remove(path)
+	setup := []string {
+		"CREATE TABLE w (id INTEGER PRIMARY KEY, word TEXT, n INTEGER, note TEXT, pad TEXT)",
+		"CREATE INDEX w_word ON w (word COLLATE NOCASE DESC, n)",
+		"CREATE INDEX w_n ON w (n)",
+		"CREATE INDEX w_odd ON w (word) WHERE n % 2 = 1",
+		"CREATE INDEX w_len ON w (length(note), id)",
+		// Keys of ~160 bytes: about twenty a page, so three levels.
+		"CREATE INDEX w_pad ON w (pad)",
+		"WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 3000) INSERT INTO w SELECT i, 'Word' || (i * 7919 % 3000), i % 97, substr('xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx', 1, i % 50), 'pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp' || i FROM s",
+	}
+	if !mp_export(t, path, setup) do return
+	conn, open_err := db.embed_open(path, {persistent = true, create = false, durable = false})
+	if !testing.expectf(t, db.error_ok(open_err), "open: %s", open_err.message) do return
+	steps := []string {
+		// Entries in the middle of every index: leaves and interior pages split.
+		"INSERT INTO w SELECT id + 10000, 'mid' || id, id % 5, 'y', pad || 'm' FROM w WHERE id <= 500",
+		// Keys of a few pages each, on overflow chains.
+		"INSERT INTO w SELECT id + 20000, replace(hex(zeroblob(1500 + id)), '0', 'q') || id, id, 'long', 'long' || id FROM w WHERE id <= 40",
+		// Entries that move, rows that join and leave the partial index, and an
+		// update that leaves every index but one alone.
+		"UPDATE w SET n = n + 1 WHERE id % 3 = 0",
+		"UPDATE w SET note = note || 'z' WHERE id < 200",
+		// Rowids that move: every entry of the row moves.
+		"UPDATE w SET id = id + 50000 WHERE id BETWEEN 1000 AND 1100",
+		// Runs of deletes empty leaves; long keys leave their chains.
+		"DELETE FROM w WHERE id BETWEEN 100 AND 1500",
+		"DELETE FROM w WHERE id > 20000 AND id < 20030",
+		"DELETE FROM w WHERE id % 4 = 1",
+		// Almost everything: the trees fold back into their roots.
+		"DELETE FROM w WHERE id > 6",
+		// And grow again, in order, from the right edge.
+		"WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 2500) INSERT INTO w SELECT i + 100000, 'again' || (100000 + i), i, 'n', substr(hex(zeroblob(80)), 1, 150) || i FROM s",
+		"DELETE FROM w WHERE id = 3",
+	}
+	for sql in steps {
+		mp_exec(t, conn, sql)
+		mp_valid(t, path)
+		testing.expectf(t, conn.store.mirror_full_writes == 0, "%s re-encoded the file: %s", sql, conn.store.mirror_reason)
+	}
+	testing.expect(t, conn.store.mirror_index_patches > 10000)
+	want := scalar(t, conn.store, "SELECT count(*) || ':' || sum(id) || ':' || sum(n) FROM w").s
+	db.embed_close(conn)
+	mp_valid(t, path)
+
+	again, again_err := db.embed_open(path, {persistent = true, create = false, durable = false})
+	if !testing.expectf(t, db.error_ok(again_err), "reopen: %s", again_err.message) do return
+	defer db.embed_close(again)
+	testing.expect_value(t, scalar(t, again.store, "SELECT count(*) || ':' || sum(id) || ':' || sum(n) FROM w").s, want)
+}
+
+// An interior page of an index that loses its last entry merges with a
+// sibling: skipping it put the leaves under it a level above the others, which
+// SQLite's integrity_check reports as "Child page depth differs" (the index
+// fuzz found it). Range deletes over a three-level index, in an order that
+// leaves such a page, keep every leaf at one depth.
+@(test)
+test_an_index_page_left_without_entries_merges :: proc(t: ^testing.T) {
+	path := "_test_mirror_index_merge.db"
+	defer os.remove(path)
+	setup := []string {
+		"CREATE TABLE w (id INTEGER PRIMARY KEY, n INTEGER, pad TEXT)",
+		"CREATE INDEX w_pad ON w (pad)",
+		"WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 3000) INSERT INTO w SELECT i, i % 97, 'pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp' || i FROM s",
+	}
+	if !mp_export(t, path, setup) do return
+	conn, open_err := db.embed_open(path, {persistent = true, create = false, durable = false})
+	if !testing.expectf(t, db.error_ok(open_err), "open: %s", open_err.message) do return
+	defer db.embed_close(conn)
+	for k in 1 ..< 120 {
+		low := k * 1237 % 3000
+		mp_exec(t, conn, fmt.tprintf("DELETE FROM w WHERE id BETWEEN %d AND %d", low, low + 150))
+		mp_valid(t, path)
+	}
+	testing.expect_value(t, conn.store.mirror_full_writes, 0)
+}
+

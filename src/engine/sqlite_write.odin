@@ -568,13 +568,7 @@ sqlite_write_index_tree :: proc(
 	// The entries go in the index's own order: a DESC part backwards, and a
 	// text by its collation (the part's COLLATE, else its column's), or
 	// SQLite's integrity check finds the rows missing from the index.
-	order := Sqlite_Index_Order{store = store}
-	order.desc, order.collations = sqlite_index_part_order(text, len(index.columns), context.temp_allocator)
-	for column, part in index.columns {
-		if len(order.collations[part]) == 0 && column >= 0 && column < len(table.schema.columns) {
-			order.collations[part] = table.schema.columns[column].collation
-		}
-	}
+	order := sqlite_index_order(table, index, text, store, context.temp_allocator)
 	context.user_ptr = &order
 	slice.sort_by(keys[:], proc(a, b: []Value) -> bool {
 		return sqlite_entry_compare(a, b, (^Sqlite_Index_Order)(context.user_ptr)) < 0
@@ -596,6 +590,20 @@ Sqlite_Index_Order :: struct {
 	store:      ^Store,
 	desc:       []bool,
 	collations: []string,
+}
+
+// sqlite_index_order is the order of one index's entries: each part's
+// direction and collation from its CREATE INDEX text, else its column's.
+@(private)
+sqlite_index_order :: proc(table: ^Table, index: Index_Schema, text: string, store: ^Store, alloc: mem.Allocator) -> Sqlite_Index_Order {
+	order := Sqlite_Index_Order{store = store}
+	order.desc, order.collations = sqlite_index_part_order(text, len(index.columns), alloc)
+	for column, part in index.columns {
+		if len(order.collations[part]) == 0 && column >= 0 && column < len(table.schema.columns) {
+			order.collations[part] = table.schema.columns[column].collation
+		}
+	}
+	return order
 }
 
 // sqlite_entry_compare orders two index entries value by value, in SQLite's

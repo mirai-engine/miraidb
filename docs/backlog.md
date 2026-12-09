@@ -37,7 +37,7 @@ Rules for this file:
 | R7 | closed: a reader shares the rows by block, the index trees and the table's arena; a commit with a reader open is 0.19 ms over 50 000 rows, gated at 1 ms by `scripts/bench.py`. The gate holds the median of the commits after the first in one process (about 55 us): the first also pays for memory the process touches for the first time, 0.2-0.9 ms from run to run with no code change, and failed the gate on noise (CI 48). A commit that copies every row again costs 7.9-8.9 ms there | — | — |
 | D2 | overlap on an `rtree` table is a scan | node pages and a descent | M |
 | D3 | closed: a retention per store (`PRAGMA history_retention`), applied after each commit; `AS OF` on every table of a join | — | — |
-| D4 | an index of up to 16 pages is built again per commit; a larger one, or an automatic one, re-encodes the `.sqlite` mirror | insert and remove index entries in place | L |
+| D4 | each index of a table a commit wrote is patched where its entries sort (A4.3); an automatic `sqlite_autoindex_*` still re-encodes the `.sqlite` mirror | patch automatic indexes too | S |
 | D5 | paged tables: no leaf merge, one version per row | the rest of the page store (with D17) | L |
 | D8 | closed: every write path is walked by a fault (`src/tests/fault_walk_test.odin`), and the reopen holds exactly the commits that reported success | — | — |
 | D10 | decimals are floats, timestamps have no zone | decimal scale, `TIMESTAMPTZ`, streaming blobs | M |
@@ -331,22 +331,33 @@ read the old value, and no prune dropped it
 
 ## D4 — Secondary indexes in the `.sqlite` mirror
 
-**Now.** A commit to a table with indexes builds each index again from the
-table's rows into pages of its own, the old ones going to the free list, when
-the index is up to 16 pages (`MIRROR_INDEX_REBUILD_PAGES`); a larger one, an
-automatic `sqlite_autoindex_*` and one the engine keeps as the file had it
-(D24) still re-encode the file. `scripts/mirror_cost.py` writes a 200-row
-table with two indexes (one over two columns, one DESC) beside the 10 000-row
-one and requires no re-encoded commit; `test_a_table_with_an_index_is_patched`
-checks every index with `sqlite_mirror_validate`. The suspected bug of a
-UNIQUE column's automatic index left stale was checked and is not one: such a
-table re-encodes the file, which writes the index.
+**Now (A4.3, 2026-12-09).** A commit to a table with indexes patches each
+index where its entries sort (`mirror_patch_indexes`,
+`src/engine/sqlite_mirror_index.odin`), from the row each change replaced
+(A4.2): the old row's entry leaves and the new row's comes in, unless they are
+the same entry. A page that overflows splits in two (a root first moves its
+entries down a level, so the page sqlite_master names stays); an entry on an
+interior page is replaced by the one before it; a leaf left empty gives the
+entry beside its pointer back through the root; and an interior page left with
+no entry merges with a sibling, so every leaf stays at one depth. Keys on
+overflow chains, DESC parts, collations, partial and expression indexes are
+patched alike.
+Before, an index of up to 16 pages was built again from every row per commit
+and a larger or automatic one re-encoded the file.
 
-**Done when.** An index entry is inserted and removed in its b-tree in place
-(leaf and interior pages, splits, keys with overflow chains), so a large index
-costs a commit a few pages; automatic indexes are patched too; and
-`mirror_cost.py` measures a commit to a table whose index is past the rebuild
-bound.
+The gates: `scripts/mirror_cost.py` commits to a 200-row table with two indexes
+and to a 4 000-row one whose index is about 70 pages, with no re-encoding (each
+commit used to re-encode 2.8 MB there, about 75 ms); `scripts/mirror_fuzz.py`
+has no "index" cause left; `sqlite_mirror_validate` checks that every leaf of
+an index is at one depth, which SQLite's integrity_check requires; and the
+tests `test_an_index_is_patched_where_its_entries_sort` and
+`test_an_index_page_left_without_entries_merges`. An index fuzz against SQLite (random
+writes on indexed tables, integrity_check and contents after every chunk) found
+the depth bug and a lost row, both fixed.
+
+**Done when.** The automatic `sqlite_autoindex_*` a key declaration implies is
+patched too: today a table with one (a UNIQUE column, a composite primary key)
+re-encodes the file on every commit ("unsupported table").
 
 ## D5 — The rest of the page store (with D17)
 
@@ -687,7 +698,7 @@ A trace of every lock each process took (2026-11-26) explained the stalls:
   written for each task: `task` has two indexes and `counters` no INTEGER
   PRIMARY KEY, and the mirror patched neither, so 26 commits a process wrote
   the whole file and the other processes read it all again. Both are patched
-  now: an index of up to 16 pages is built again from the table's rows, and a
+  now: an index is patched where its entries sort (D4), and a
   table without an INTEGER PRIMARY KEY keeps the rowids the file gave its
   rows (the import, the catch-up and the writer used to number them again
   from 1). What is left re-encoded is the schema changes (6 a process).

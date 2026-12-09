@@ -46,14 +46,19 @@ the gaps are named rather than left to be discovered.
   250k rows, where re-encoding the state would write 172 KiB, 1.8 MB and 4.8 MB.
   A full page splits into as many pages as it needs, a leaf that loses its last
   row is unlinked and its page goes back on the free list, and a commit that the
-  patcher cannot express (a table without a single INTEGER primary key, a
-  secondary index past sixteen pages, a schema change, a write-ahead log)
-  re-encodes the file instead; a secondary index under that is built again
-  from the table's rows in pages of its own. `scripts/mirror_cost.py --check` is
-  the gate and it verifies the result with real `sqlite3`; `PRAGMA stats`
+  patcher cannot express (a schema change, a WITHOUT ROWID table, a
+  write-ahead log) re-encodes the file instead. Each index of a table a commit
+  wrote is patched where its entries sort: the entry of the row a change
+  replaced leaves and the new row's comes in, a page that overflows splits, a
+  leaf left empty gives its place back and an interior page left with no entry
+  merges with a sibling, so a one-row commit to a table with a 70-page index
+  writes a few of its pages; an automatic `sqlite_autoindex_*` still re-encodes
+  the file. `scripts/mirror_cost.py --check`
+  is the gate and it verifies the result with real `sqlite3`; `PRAGMA stats`
   reports `mirror_pages`, `mirror_rewrites`, each re-encoding's cause
-  (`mirror_rewrite:<cause>`) and `mirror_index_rebuilds`, and `miraidb sql
-  --mirror-report` prints them with the time the file took (`mirror-us`).
+  (`mirror_rewrite:<cause>`) and `mirror_index_patches` (the index entries
+  patched), and `miraidb sql --mirror-report` prints them with the time the
+  file took (`mirror-us`).
   `mirror_cost.py` and `scripts/mirror_fuzz.py` hold those counts at a
   baseline, so a fallback that answers right still shows.
 - An interrupted mirror commit is rolled back, not guessed at: the pages are
@@ -160,7 +165,7 @@ the gaps are named rather than left to be discovered.
   `linux_arm64` and `darwin_arm64`. The POSIX lock is the reason it is checked:
   it carried a missing `core:sys/posix` import and two wrong integer types until
   this round, so the code that a Linux build would run had never been compiled.
-- 551 integration tests covering CRUD, recovery, constraints, transactions,
+- 553 integration tests covering CRUD, recovery, constraints, transactions,
   aggregates, indexes, joins, window functions, triggers, bind parameters,
   snapshots, compaction, migrations, reducers, subscriptions, the scheduler,
   the SQLite reader and writer, the C ABI facade and idempotency.

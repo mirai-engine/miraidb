@@ -10,17 +10,15 @@ and reads the mirror counters the engine reports in `PRAGMA stats`.
     python scripts/mirror_cost.py --check         # fail when a commit is not a patch
 
 The check is the point: a one-row commit must write a handful of pages, not the
-file. It is the twentieth-first CI gate. A second, smaller table has an index
-of its own: a commit that writes it builds that index again in pages of its own
-(D4), so it may write the index but not the file, and no commit may fall back
-to re-encoding the file (`mirror-rewrites`).
+file. It is the twentieth-first CI gate. A second, smaller table has two
+indexes of its own, and a third, `notes`, one of about seventy pages: a commit
+that writes them patches each index where its entries sort (D4, A4.3), so it
+writes a few pages of each index and never the file (`mirror-rewrites`).
 
-A third table, `notes`, has an index past the sixteen pages a commit builds
-again (MIRROR_INDEX_REBUILD_PAGES): today each commit that writes it re-encodes
-the whole file, cause "index". The counts it reports (rewrites by cause, index
-trees built again) are held at BASELINE: more fails, and so does fewer until the
-baseline is lowered to it, so what D4 gains is kept (A4.1). The time each commit
-spent keeping the file current (`mirror-us`) is printed beside them.
+The counts each table reports (rewrites by cause, index entries patched) are
+held at BASELINE: more fails, and so does fewer until the baseline is lowered
+to it. The time each commit spent keeping the file current (`mirror-us`) is
+printed beside them.
 """
 
 import argparse
@@ -33,12 +31,12 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
-# What the commits of each table cost today: re-encodings of the file by cause,
-# and index trees built again from the table's rows. D4 (A4.3) lowers them.
+# What the commits of each table cost: re-encodings of the file by cause (none
+# since D4, A4.3), and index entries taken out or put in where they sort.
 BASELINE = {
-    "items": {"rewrites": {}, "index_rebuilds": 0},
-    "tags": {"rewrites": {}, "index_rebuilds": 6},
-    "notes": {"rewrites": {"index": 4}, "index_rebuilds": 0},
+    "items": {"rewrites": {}, "index_patches": 0},
+    "tags": {"rewrites": {}, "index_patches": 8},
+    "notes": {"rewrites": {}, "index_patches": 4},
 }
 NOTES = 4000
 WORK = os.path.join(ROOT, "_mirror_cost")
@@ -67,8 +65,8 @@ def build(rows: int, text: int) -> None:
         "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 200) "
         "INSERT INTO tags (id, tag, n) SELECT i, 'tag' || (i * 7 % 200), i % 13 FROM n"
     )
-    # The large index: about seventy pages of keys, past what a commit builds
-    # again, so the patcher gives up on it today.
+    # The large index: about seventy pages of keys, which a commit used to
+    # build again or re-encode the file for.
     raw.execute("CREATE TABLE notes (id INTEGER PRIMARY KEY, note TEXT, n INTEGER)")
     raw.execute("CREATE INDEX notes_note ON notes (note)")
     raw.execute(
@@ -99,15 +97,15 @@ def mirror_counters(output: str) -> tuple[int, int]:
 
 
 def mirror_detail(output: str) -> dict:
-    """The causes of the re-encodings, the index trees built again and the time."""
+    """The causes of the re-encodings, the index entries patched and the time."""
     causes = {}
     for cause, count in re.findall(r"^mirror-rewrite-cause: (.+) (\d+)$", output, re.MULTILINE):
         causes[cause] = causes.get(cause, 0) + int(count)
-    rebuilds = re.search(r"^mirror-index-rebuilds: (\d+)$", output, re.MULTILINE)
+    patches = re.search(r"^mirror-index-patches: (\d+)$", output, re.MULTILINE)
     micros = re.search(r"^mirror-us: (\d+)$", output, re.MULTILINE)
     return {
         "rewrites": causes,
-        "index_rebuilds": int(rebuilds.group(1)) if rebuilds else -1,
+        "index_patches": int(patches.group(1)) if patches else -1,
         "us": int(micros.group(1)) if micros else -1,
     }
 
@@ -136,7 +134,7 @@ def main() -> int:
     pages = 0
     rewrites = 0
     late = options.rows * 10 + 1
-    seen = {table: {"rewrites": {}, "index_rebuilds": 0, "us": []} for table in BASELINE}
+    seen = {table: {"rewrites": {}, "index_patches": 0, "us": []} for table in BASELINE}
     for table, sql in (
         ("items", f"INSERT INTO items (id, name, score) VALUES ({late}, 'late', 3)"),
         ("items", f"UPDATE items SET name = 'renamed' WHERE id = {late}"),
@@ -153,10 +151,8 @@ def main() -> int:
         detail = mirror_detail(output)
         for cause, count in detail["rewrites"].items():
             seen[table]["rewrites"][cause] = seen[table]["rewrites"].get(cause, 0) + count
-        seen[table]["index_rebuilds"] += max(detail["index_rebuilds"], 0)
+        seen[table]["index_patches"] += max(detail["index_patches"], 0)
         seen[table]["us"].append(detail["us"])
-        if table == "notes":
-            continue
         statement_pages, statement_rewrites = mirror_counters(output)
         pages += max(statement_pages, 0)
         rewrites += max(statement_rewrites, 0)
@@ -166,7 +162,7 @@ def main() -> int:
           f"pages={pages} written={written // 1024} KiB rewrites={rewrites}")
     for table, counts in seen.items():
         print(f"mirror_cost: {table}: rewrites {counts['rewrites'] or 'none'}, "
-              f"index trees built again {counts['index_rebuilds']}, mirror us per commit {counts['us']}")
+              f"index entries patched {counts['index_patches']}, mirror us per commit {counts['us']}")
 
     raw = sqlite3.connect(DB)
     integrity = raw.execute("PRAGMA integrity_check").fetchone()[0]
@@ -194,8 +190,8 @@ def main() -> int:
         return 1
     if not options.check:
         return 0
-    # Four commits (three patches plus the counters read) at four pages each is
-    # the bound: a commit must not rewrite the table.
+    # A commit must not rewrite the table: the ten together write less than the
+    # file.
     if pages <= 0:
         print("mirror_cost: no pages were written, so nothing was patched", file=sys.stderr)
         return 1
@@ -204,7 +200,7 @@ def main() -> int:
         return 1
     if written >= file_bytes:
         print(
-            f"mirror_cost: six commits wrote {written} bytes for a {file_bytes}-byte file",
+            f"mirror_cost: ten commits wrote {written} bytes for a {file_bytes}-byte file",
             file=sys.stderr,
         )
         return 1
@@ -212,7 +208,7 @@ def main() -> int:
     # the baseline has to take.
     held = True
     for table, want in BASELINE.items():
-        got = {"rewrites": seen[table]["rewrites"], "index_rebuilds": seen[table]["index_rebuilds"]}
+        got = {"rewrites": seen[table]["rewrites"], "index_patches": seen[table]["index_patches"]}
         if got != want:
             held = False
             print(f"mirror_cost: {table} costs {got}, the baseline says {want}; "
