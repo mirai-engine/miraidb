@@ -62,7 +62,7 @@ Kept_Tree :: struct {
 // and go back to: none for a connection with a registry of its own.
 @(private)
 tree_cache_store :: proc(tx: ^Tx) -> ^Store {
-	if tx == nil || !registry_empty(&tx_session(tx).registry) do return nil
+	if tx == nil || !session_shares_caches(tx_session(tx)) do return nil
 	return tx.store
 }
 

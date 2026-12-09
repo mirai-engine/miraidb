@@ -158,7 +158,7 @@ sqlite3_backup_init :: proc "c" (dest_handle: rawptr, dest_name: cstring, source
 		name := string(source_name)
 		if strings.equal_fold(name, "temp") {
 			source_store = nil
-		} else if attached, found := source.conn.store.attached[name]; found && attached != nil {
+		} else if attached, found := source.conn.session.attached[name]; found && attached != nil {
 			source_store = attached
 		} else {
 			backup_fail(dest, SQLITE_ERROR, strings.concatenate({"unknown database ", name}, context.temp_allocator))
@@ -293,7 +293,7 @@ sqlite3_db_filename :: proc "c" (handle: rawptr, schema: cstring) -> cstring {
 	if db == nil do return nil
 	if schema_is_main(schema) do return db.filename
 	if strings.equal_fold(string(schema), "temp") do return ""
-	if attached, found := db.conn.store.attached[string(schema)]; found && attached != nil {
+	if attached, found := db.conn.session.attached[string(schema)]; found && attached != nil {
 		// An attached database's file is the path it was attached from.
 		return ""
 	}
@@ -313,8 +313,8 @@ sqlite3_db_name :: proc "c" (handle: rawptr, index: c.int) -> cstring {
 	case 1:
 		return "temp"
 	}
-	names := make([dynamic]string, 0, len(db.conn.store.attached), context.temp_allocator)
-	for name in db.conn.store.attached do append(&names, name)
+	names := make([dynamic]string, 0, len(db.conn.session.attached), context.temp_allocator)
+	for name in db.conn.session.attached do append(&names, name)
 	slice.sort(names[:])
 	at := int(index) - 2
 	if at >= len(names) do return nil
@@ -333,7 +333,7 @@ sqlite3_db_readonly :: proc "c" (handle: rawptr, schema: cstring) -> c.int {
 	if db == nil do return -1
 	if schema_is_main(schema) do return db.conn.store.read_only ? 1 : 0
 	if strings.equal_fold(string(schema), "temp") do return 0
-	if attached, found := db.conn.store.attached[string(schema)]; found do return attached.read_only ? 1 : 0
+	if attached, found := db.conn.session.attached[string(schema)]; found do return attached.read_only ? 1 : 0
 	return -1
 }
 
@@ -348,7 +348,7 @@ sqlite3_txn_state :: proc "c" (handle: rawptr, schema: cstring) -> c.int {
 	if db == nil do return -1
 	if schema != nil && !schema_is_main(schema) {
 		if strings.equal_fold(string(schema), "temp") do return SQLITE_TXN_NONE
-		if _, found := db.conn.store.attached[string(schema)]; found do return SQLITE_TXN_NONE
+		if _, found := db.conn.session.attached[string(schema)]; found do return SQLITE_TXN_NONE
 		return -1
 	}
 	tx := db.conn.tx

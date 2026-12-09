@@ -600,9 +600,11 @@ of `name.t` sees what it wrote, a statement that fails is undone alone and
 commit is two commits: a crash between them keeps the attached one's, as
 SQLite's WAL mode does across files. A statement that writes `name.t` resolves
 its other names in that database too, so `INSERT INTO name.t SELECT ... FROM
-main_table` is not supported. The name and path are recorded in the internal
-`_attach` table, so reopening the principal restores the set. `DETACH name`
-forgets it. Both statements are refused inside a transaction. A database opened *without* host access refuses `ATTACH`
+main_table` is not supported. An attached database is the connection's, as in
+SQLite: another connection to the same database does not see it, it lasts as
+long as the connection, and reopening the principal starts with none (a file
+written before keeps an `_attach` table nothing reads). `DETACH name` closes
+it. Both statements are refused inside a transaction. A database opened *without* host access refuses `ATTACH`
 with `Permission_Denied` before it looks at the path: the path is the caller's,
 not the operator's. `miraidb-server` opens without host access unless it was
 started with `--allow-host` (`docs/security.md`). Reading an attached table copies it whole for the

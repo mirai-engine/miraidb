@@ -172,7 +172,7 @@ embed_column_metadata :: proc(conn: ^Embed_Conn, schema, table_name, column_name
 		}
 		if has_table || len(schema) > 0 do return
 	}
-	for name, attached in conn.store.attached {
+	for name, attached in conn.session.attached {
 		if len(schema) > 0 && !strings.equal_fold(name, schema) do continue
 		if conn.tx != nil {
 			if writer, open := conn.tx.attached_txs[name]; open {

@@ -209,9 +209,6 @@ Store :: struct {
 	stream_scans: u64,
 	// apply_seq is the commit being applied; table versions are stamped with it.
 	apply_seq:           u64,
-	// attached holds the databases ATTACH opened, by name. They are read-only
-	// and their catalog lives in `_attach`.
-	attached:            map[string]^Store,
 	// mirror_guard runs around each write of the mirrored SQLite file (begin,
 	// then end): the shared-file layer takes SQLite's EXCLUSIVE lock there
 	// (sqlite_share.odin).
@@ -411,7 +408,6 @@ store_open :: proc(path: string, options: Store_Options) -> (^Store, Error) {
 	session_init(&store.default_session, store)
 	store.alloc = context.allocator
 	store.tables = make(map[string]^Table)
-	store.attached = make(map[string]^Store)
 	store.registry.functions = make(map[string]Scalar_Function_Def)
 	store.registry.aggregates = make(map[string]Aggregate_Function_Def)
 	store.registry.collations = make(map[string]Collation_Def)
@@ -518,11 +514,9 @@ store_open :: proc(path: string, options: Store_Options) -> (^Store, Error) {
 	// Statistics are a planner cache and load without a replay: the file carries
 	// its own checksum, and a stale one only means plans read older numbers.
 	stats_load(store)
-	// Databases ATTACH recorded come back with the principal; a path that no
-	// longer opens is reported, never fatal.
-	if attach_err := store_attach_restore(store); attach_err.kind != .None {
-		store_note_error(store, attach_err)
-	}
+	// A database attached is the connection's (Session.attached), as in
+	// SQLite: none comes back with the principal. A file written before keeps
+	// its _attach table, which nothing reads now.
 	if settings.compact_after_bytes > 0 {
 		// A database opened with the option always gets the worker; if the
 		// thread cannot start, compaction stays available through the explicit
@@ -556,11 +550,6 @@ store_close :: proc(store: ^Store) {
 		table_release(table)
 	}
 	delete(store.tables)
-	for name, attached in store.attached {
-		store_close(attached)
-		delete(name)
-	}
-	delete(store.attached)
 	mirror_destroy(store.mirror)
 	store_mirror_kept_destroy(store)
 	store_mirror_skip_reasons_clear(store)

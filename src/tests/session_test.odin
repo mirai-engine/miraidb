@@ -313,3 +313,54 @@ test_a_connections_functions_and_collations_are_its_own :: proc(t: ^testing.T) {
 	value, ok = answer(t, b, "SELECT sum(v) FROM heard")
 	testing.expect(t, ok && value == 4)
 }
+
+// ATTACH is the connection's (A5), as in SQLite: another connection to the
+// store does not see the database, a name only it has does not resolve for
+// the other one (not even through the store's kept trees), and DETACH, or the
+// connection closing, closes it.
+@(test)
+test_a_connections_attached_databases_are_its_own :: proc(t: ^testing.T) {
+	a, err := db.embed_open(":memory:", {})
+	if !testing.expectf(t, db.error_ok(err), "open: %s", err.message) do return
+	defer db.embed_close(a)
+	b := db.embed_wrap(a.store)
+	defer db.embed_close(b)
+	run :: proc(session: ^db.Session, sql: string) -> db.Error_Kind {
+		result, run_err := db.sql_execute_in(session, sql)
+		defer db.sql_result_destroy(&result)
+		kind := run_err.kind
+		db.error_free(&run_err)
+		return kind
+	}
+	testing.expect_value(t, run(&a.session, "ATTACH ':memory:' AS side"), db.Error_Kind.None)
+	testing.expect_value(t, run(&a.session, "CREATE TABLE side.only_side (v INT)"), db.Error_Kind.None)
+	testing.expect_value(t, run(&a.session, "INSERT INTO side.only_side VALUES (1)"), db.Error_Kind.None)
+	testing.expect_value(t, run(&a.session, "SELECT v FROM side.only_side"), db.Error_Kind.None)
+	testing.expect(t, run(&b.session, "SELECT v FROM side.only_side") != .None)
+	// The same text again, after a's run kept its tree: still a's alone.
+	testing.expect_value(t, run(&a.session, "SELECT v FROM side.only_side"), db.Error_Kind.None)
+	testing.expect(t, run(&b.session, "SELECT v FROM side.only_side") != .None)
+	// b may attach a database under the same name: it is b's.
+	testing.expect_value(t, run(&b.session, "ATTACH ':memory:' AS side"), db.Error_Kind.None)
+	testing.expect(t, run(&b.session, "SELECT v FROM side.only_side") != .None)
+	testing.expect_value(t, len(a.session.attached), 1)
+	testing.expect_value(t, len(b.session.attached), 1)
+	testing.expect_value(t, run(&a.session, "DETACH side"), db.Error_Kind.None)
+	testing.expect_value(t, len(a.session.attached), 0)
+	testing.expect(t, run(&a.session, "SELECT v FROM side.only_side") != .None)
+}
+
+// A connection that owns its store and attached a database closes it with
+// itself, leaking nothing. The session (and what it attached) goes before the
+// store their catalog points at: it closed the store first, and closing the
+// attachment touched the freed store, which crashed sqldiff on the SQLite face
+// (CI 95). The tracking allocator does not see that write, so this test guards
+// the leak and the gate "SQLite's tools on the facade" the order.
+@(test)
+test_a_connection_with_an_attachment_closes_before_its_store :: proc(t: ^testing.T) {
+	conn, err := db.embed_open(":memory:", {})
+	if !testing.expectf(t, db.error_ok(err), "open: %s", err.message) do return
+	testing.expect(t, db.error_ok(db.embed_exec(conn, "ATTACH ':memory:' AS aux")))
+	testing.expect(t, db.error_ok(db.embed_exec(conn, "CREATE TABLE aux.t (v INT)")))
+	db.embed_close(conn)
+}

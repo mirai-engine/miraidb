@@ -216,11 +216,13 @@ embed_close :: proc(conn: ^Embed_Conn) {
 		conn.tx = nil
 	}
 	sqlite_share_leave(conn)
+	// The session goes first: the databases it attached point at the store as
+	// their catalog's parent, and closing them touches it.
+	session_destroy(&conn.session)
 	if conn.owns_store && conn.store != nil {
 		store_close(conn.store)
 	}
 	error_free(&conn.last_error)
-	session_destroy(&conn.session)
 	free(conn)
 }
 

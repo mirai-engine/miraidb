@@ -8765,12 +8765,19 @@ test_attach_and_detach :: proc(t: ^testing.T) {
 	run_done(t, store, "DROP TABLE side.copied")
 	run_done(t, store, "DELETE FROM mine WHERE id > 1000")
 
-	// The catalog survives a reopen of the principal.
+	// An attachment is the connection's, as in SQLite: a reopen of the
+	// principal starts with none, and what was written to side stays in side.
 	db.host_destroy(host)
 	db.store_close(store)
 	reopened, reopen_err := db.store_open("_test_attach_principal", {persistent = true, create = false, durable = false})
 	if !testing.expectf(t, db.error_ok(reopen_err), "reopen: %s", reopen_err.message) do return
 	host = db.host_init(reopened)
+	dropped_result_reopen, not_attached := db.sql_execute(reopened, "SELECT * FROM side.other_items")
+	defer db.error_free(&not_attached)
+	defer db.sql_result_destroy(&dropped_result_reopen)
+	testing.expect_value(t, not_attached.kind, db.Error_Kind.Table_Not_Found)
+	attach_again := run(t, reopened, attach_sql)
+	defer db.sql_result_destroy(&attach_again)
 	count = scalar(t, reopened, "SELECT count(*) FROM side.other_items")
 	testing.expect_value(t, count.i, i64(3))
 

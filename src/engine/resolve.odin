@@ -103,7 +103,7 @@ sql_resolve_names :: proc(tx: ^Tx, statement: ^Statement, alloc := context.alloc
 			defer writer.attach_target = saved_target
 			return sql_resolve_names(writer, &local, alloc)
 		}
-		store := tx.store.attached[schema]
+		store := tx_session(tx).attached[schema]
 		if store == nil do return errf(.Table_Not_Found, "unknown database %s", schema)
 		reader := tx_begin_read(store)
 		defer tx_end(reader)
@@ -615,7 +615,7 @@ res_attached_table :: proc(tx: ^Tx, schema, name: string) -> ^Table {
 		}
 		return nil
 	}
-	for attached_name, attached in tx.store.attached {
+	for attached_name, attached in tx_session(tx).attached {
 		if !strings.equal_fold(attached_name, schema) || attached == nil do continue
 		sync.shared_lock(&attached.mutex)
 		defer sync.shared_unlock(&attached.mutex)
@@ -630,7 +630,7 @@ res_attached_table :: proc(tx: ^Tx, schema, name: string) -> ^Table {
 // res_attached_exists says `schema` names an attached database.
 @(private)
 res_attached_exists :: proc(tx: ^Tx, schema: string) -> bool {
-	for name in tx.store.attached do if strings.equal_fold(name, schema) do return true
+	for name in tx_session(tx).attached do if strings.equal_fold(name, schema) do return true
 	return false
 }
 

@@ -106,9 +106,10 @@ sql_execute_priced :: proc(session: ^Session, sql: string, params: []Value) -> (
 	// A tree resolved against another catalog is parsed again (the generation
 	// is read before the parse, so a change in between makes it older, never
 	// newer, than what it was resolved against).
-	// A connection with functions or collations of its own resolves to them:
+	// A connection with functions, collations or attached databases of its
+	// own resolves to them:
 	// its trees are its own, not the store's to hand to another connection.
-	cache := registry_empty(&session.registry) ? store : nil
+	cache := session_shares_caches(session) ? store : nil
 	generation := store_catalog_generation(store)
 	query := statement_cache_take(cache, sql, generation)
 	if query == nil {
@@ -295,7 +296,7 @@ sql_run_statement :: proc(session: ^Session, statement: Statement, params: []Val
 		if !store.host_access do return {}, host_access_refusal("ATTACH")
 		return sql_exec_attach(session, stmt)
 	case Detach_Stmt:
-		return sql_exec_detach(store, stmt)
+		return sql_exec_detach(session, stmt)
 	case Begin_Stmt, Commit_Stmt, Rollback_Stmt, Savepoint_Stmt:
 		return {}, errf(
 			.Sql_Not_A_Query,

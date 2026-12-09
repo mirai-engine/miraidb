@@ -45,6 +45,12 @@ Session :: struct {
 	// with a registry of its own does not share the store's caches of parsed
 	// and resolved trees, whose links would reach its functions.
 	registry:      Registry,
+	// attached holds the databases the connection attached (ATTACH), by
+	// name: they last as long as the connection, as in SQLite, and its
+	// statements alone see them. Like a registry of its own, they keep the
+	// connection out of the store's caches of resolved trees: a name may
+	// resolve to one of them.
+	attached:      map[string]^Store,
 	// cancelled asks the connection's statement to stop at its next row
 	// (sqlite3_interrupt): another thread sets it, so it is atomic. The store's
 	// own flag (Store.cancelled) stops every connection's.
@@ -101,6 +107,7 @@ session_destroy :: proc(session: ^Session) {
 	}
 	delete(session.variables)
 	registry_destroy(&session.registry)
+	session_detach_all(session)
 	session^ = {}
 }
 
@@ -203,6 +210,13 @@ session_set_row_quota :: proc(session: ^Session, max_rows: u64) {
 // for the work a statement does rather than for wall-clock time.
 session_set_work_budget :: proc(session: ^Session, units: u64) {
 	session.max_work_per_call = units
+}
+
+// session_shares_caches reports a connection whose statements resolve as any
+// other's on its store: one with no function, collation or attached database
+// of its own, which may take and keep the store's resolved trees.
+session_shares_caches :: #force_inline proc(session: ^Session) -> bool {
+	return registry_empty(&session.registry) && len(session.attached) == 0
 }
 
 // tx_session is the session a transaction runs in: its own, or the store's
