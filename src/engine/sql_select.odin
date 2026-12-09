@@ -224,7 +224,7 @@ stream_row_visit :: proc(raw: rawptr, row: Row) -> bool {
 	if scan.err.kind != .None do return false
 	// A streamed scan is a loop over rows like any other, so it answers an
 	// interrupt (and a progress handler) between rows; it used to run to the end.
-	if store_cancelled(scan.tx.store) {
+	if session_cancelled(tx_session(scan.tx)) {
 		scan.err = errf(.Cancelled, "query cancelled")
 		return false
 	}
@@ -532,7 +532,7 @@ sql_exec_stream_select :: proc(
 	for row in out.rows {
 		for value in row do out.row_bytes += value_wire_size(value)
 	}
-	if quota := tx.store.max_rows_per_query; quota > 0 && u64(len(out.rows)) > quota {
+	if quota := tx_session(tx).max_rows_per_query; quota > 0 && u64(len(out.rows)) > quota {
 		sql_result_destroy(&out)
 		return {}, false, errf(.Quota_Exceeded, "query returns more than %d rows", quota)
 	}
@@ -971,7 +971,7 @@ sql_exec_select :: proc(tx: ^Tx, stmt: Select_Stmt, params: []Value) -> (Sql_Res
 		}
 		defer delete(kept_inner)
 		for partial in partials {
-			if store_cancelled(tx.store) {
+			if session_cancelled(tx_session(tx)) {
 				delete(rows)
 				delete(partials)
 				delete(next)
@@ -1064,7 +1064,7 @@ sql_exec_select :: proc(tx: ^Tx, stmt: Select_Stmt, params: []Value) -> (Sql_Res
 					return {}, errf(
 						.Quota_Exceeded,
 						"query builds more than %d rows",
-						tx.store.max_rows_per_query,
+						tx_session(tx).max_rows_per_query,
 					)
 				}
 			}
@@ -1097,7 +1097,7 @@ sql_exec_select :: proc(tx: ^Tx, stmt: Select_Stmt, params: []Value) -> (Sql_Res
 					return {}, errf(
 						.Quota_Exceeded,
 						"query builds more than %d rows",
-						tx.store.max_rows_per_query,
+						tx_session(tx).max_rows_per_query,
 					)
 				}
 			}
@@ -1112,7 +1112,7 @@ sql_exec_select :: proc(tx: ^Tx, stmt: Select_Stmt, params: []Value) -> (Sql_Res
 	// WHERE
 	filtered := make([dynamic][]Source)
 	for partial in partials {
-		if store_cancelled(tx.store) {
+		if session_cancelled(tx_session(tx)) {
 			delete(partials)
 			delete(filtered)
 			return {}, errf(.Cancelled, "query cancelled")
@@ -1498,7 +1498,7 @@ sql_exec_select :: proc(tx: ^Tx, stmt: Select_Stmt, params: []Value) -> (Sql_Res
 				return {}, errf(
 					.Quota_Exceeded,
 					"query returns more than %d rows",
-					tx.store.max_rows_per_query,
+					tx_session(tx).max_rows_per_query,
 				)
 			}
 		}
@@ -1702,7 +1702,7 @@ sql_exec_select :: proc(tx: ^Tx, stmt: Select_Stmt, params: []Value) -> (Sql_Res
 	for row in result.rows {
 		for value in row do result.row_bytes += value_wire_size(value)
 	}
-	if quota := tx.store.max_rows_per_query; quota > 0 && u64(len(result.rows)) > quota {
+	if quota := tx_session(tx).max_rows_per_query; quota > 0 && u64(len(result.rows)) > quota {
 		sql_result_destroy(&result)
 		return {}, errf(.Quota_Exceeded, "query returns more than %d rows", quota)
 	}

@@ -107,3 +107,54 @@ test_two_connections_keep_their_own_change_counters :: proc(t: ^testing.T) {
 	testing.expect_value(t, ask(t, b, "SELECT last_insert_rowid()"), 20)
 	testing.expect_value(t, ask(t, b, "SELECT total_changes()"), 4)
 }
+
+// One connection's interrupt, progress handler and limits are its own (A5), as
+// in SQLite: they used to be the store's, so sqlite3_interrupt on one
+// connection stopped the statement of every other. The store's own flag still
+// stops every connection's (the server's statement timeout), and a connection
+// starts from the limits its store's own session has.
+@(test)
+test_one_connections_interrupt_and_limits_leave_another_alone :: proc(t: ^testing.T) {
+	a, err := db.embed_open(":memory:", {})
+	if !testing.expectf(t, db.error_ok(err), "open: %s", err.message) do return
+	defer db.embed_close(a)
+	b := db.embed_wrap(a.store)
+	defer db.embed_close(b)
+	testing.expect(t, db.error_ok(db.embed_exec(a, "CREATE TABLE t (v INT)")))
+	testing.expect(t, db.error_ok(db.embed_exec(a, "INSERT INTO t SELECT value FROM generate_series(1, 50)")))
+	run :: proc(session: ^db.Session) -> db.Error_Kind {
+		result, run_err := db.sql_execute_in(session, "SELECT v FROM t")
+		defer db.sql_result_destroy(&result)
+		kind := run_err.kind
+		db.error_free(&run_err)
+		return kind
+	}
+	db.session_cancel(&a.session)
+	testing.expect_value(t, run(&a.session), db.Error_Kind.Cancelled)
+	testing.expect_value(t, run(&b.session), db.Error_Kind.None)
+	db.session_clear_cancel(&a.session)
+	testing.expect_value(t, run(&a.session), db.Error_Kind.None)
+	// The store's flag stops both.
+	db.store_cancel(a.store)
+	testing.expect_value(t, run(&a.session), db.Error_Kind.Cancelled)
+	testing.expect_value(t, run(&b.session), db.Error_Kind.Cancelled)
+	db.store_clear_cancel(a.store)
+	// A progress handler that asks to stop stops its connection alone.
+	stop :: proc(ctx: rawptr) -> bool { return true }
+	db.session_set_progress(&a.session, 1, stop, nil)
+	testing.expect_value(t, run(&a.session), db.Error_Kind.Cancelled)
+	testing.expect_value(t, run(&b.session), db.Error_Kind.None)
+	db.session_set_progress(&a.session, 0, nil, nil)
+	db.session_clear_cancel(&a.session)
+	// A limit set on a connection is its own; one set on the store is where a
+	// connection opened later starts.
+	db.session_set_row_quota(&a.session, 5)
+	testing.expect_value(t, run(&a.session), db.Error_Kind.Quota_Exceeded)
+	testing.expect_value(t, run(&b.session), db.Error_Kind.None)
+	db.store_set_row_quota(a.store, 7)
+	c := db.embed_wrap(a.store)
+	defer db.embed_close(c)
+	testing.expect_value(t, c.session.max_rows_per_query, u64(7))
+	testing.expect_value(t, b.session.max_rows_per_query, u64(0))
+	testing.expect_value(t, run(&c.session), db.Error_Kind.Quota_Exceeded)
+}

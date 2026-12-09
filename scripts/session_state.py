@@ -29,6 +29,11 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # The Store's fields that belong to one connection, not to the database, and why.
+# Two the first inventory listed are the database's after all (A5, step 1.3):
+# Store.cancelled stops every connection's statement (the server's timeout; a
+# connection's interrupt is Session.cancelled), and Store.work_used totals the
+# work of every statement, a measure like rows_scanned (the cap on one
+# statement is Session.max_work_per_call).
 STORE_SESSION = {
     "identity": "who is calling: the server sets it before each request",
     "session_owner": "the connection whose statement runs (LISTEN/NOTIFY)",
@@ -36,7 +41,6 @@ STORE_SESSION = {
     "last_changes": "changes(), per connection in SQLite",
     "last_row_id": "last_insert_rowid(), per connection in SQLite",
     "total_changes": "total_changes(), per connection in SQLite",
-    "cancelled": "an interrupt: one connection's stops every statement",
     "progress": "the progress handler, per connection in SQLite",
     "progress_ctx": "its argument",
     "progress_every": "its period",
@@ -46,7 +50,6 @@ STORE_SESSION = {
     "sqlite_rules": "the SQLite face's rules, per connection",
     "statement_tx": "the statement running, per connection",
     "statement_thread": "the thread running it",
-    "work_used": "the work budget of the running call",
     "max_rows_per_query": "a limit, per session",
     "max_work_per_call": "a limit, per session",
     "temp_used": "TEMP tables, per connection in SQLite",
@@ -78,7 +81,7 @@ FRONTS = [
     ("src/engine/pgwire.odin", "Pg_Session", {"statements", "portals", "tx", "failed", "owner"}),
     ("src/engine/host.odin", "Client", {"owner", "identity"}),
 ]
-BASELINE = 71
+BASELINE = 61
 
 
 def struct_fields(path: str, name: str) -> list[str]:

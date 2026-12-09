@@ -73,9 +73,6 @@ Store :: struct {
 	// (session.odin): the engine's own reads, and the tests and tools that run
 	// SQL on a store.
 	default_session: Session,
-	// recursion_limit, when set, lowers the steps a WITH RECURSIVE may take
-	// below RECURSION_LIMIT for this store alone.
-	recursion_limit: int,
 	// log_segment_bytes is the store's Store_Options.log_segment_bytes, given
 	// to the log again whenever it is reopened.
 	log_segment_bytes: i64,
@@ -163,8 +160,10 @@ Store :: struct {
 	// the collations.
 	vtab_modules:  map[string]Vtab_Module,
 	vtabs:         [dynamic]^Vtab,
-	// cancelled asks the next row loop to stop. It is cooperative: a running
-	// statement checks it between rows, so the caller still owns the outcome.
+	// cancelled asks every statement on the store to stop at its next row: the
+	// server's statement timeout. One connection's interrupt is its session's
+	// (Session.cancelled). It is cooperative: a running statement checks it
+	// between rows, so the caller still owns the outcome.
 	cancelled:     bool,
 	// grants_checked caches whether the permission catalog has any rows, so a
 	// database that never granted anything skips the check entirely.
@@ -191,12 +190,9 @@ Store :: struct {
 	// off unless it was started to trust its clients, because these statements
 	// believe whatever path or module name the statement holds.
 	host_access:   bool,
-	// max_rows_per_query caps how many rows one SELECT may produce; zero is
-	// unlimited. Quotas are per store, so a host sets them per database.
-	max_rows_per_query: u64,
-	// max_work_per_call caps the work one statement may spend; zero is
-	// unlimited. work_used accumulates what the store spent so far.
-	max_work_per_call: u64,
+	// work_used accumulates the work every statement on the store spent: a
+	// measure of the database, like rows_scanned. The cap on one statement is
+	// its session's (Session.max_work_per_call).
 	work_used:         u64,
 	// listeners is who asked to hear about a channel: LISTEN adds an owner,
 	// UNLISTEN takes it away, and NOTIFY delivers to everyone but the sender. One
@@ -246,9 +242,6 @@ Store :: struct {
 	// REAL, a CAST reads a number's prefix, case folds ASCII only
 	// (docs/sqlite-semantics.md). The sqlite3_* face and a SQLite file set it.
 	sqlite_rules:        bool,
-	// function_arg_limit is SQLITE_LIMIT_FUNCTION_ARG when a program lowered
-	// it (0: none): a call with more arguments fails to prepare.
-	function_arg_limit:  int,
 	// sqlite_mirror is the .sqlite file this database was opened from. After a
 	// commit the pages the commit touched are written back to it, so the file
 	// stays a SQLite database a client can open. The commit log is still the
@@ -328,11 +321,6 @@ Store :: struct {
 	// sqlite_names names an unaliased expression column by its text, as SQLite
 	// does, instead of PostgreSQL's ?column?. The sqlite3_* facade sets it.
 	sqlite_names:  bool,
-	// progress is the handler store_cancelled calls every progress_every rows.
-	progress:       proc(ctx: rawptr) -> bool,
-	progress_ctx:   rawptr,
-	progress_every: int,
-	progress_count: int,
 	on_commit_ctx: rawptr,
 	// replay_records and replay_buffer_bytes are what the last replay walked and
 	// the largest record it had to hold. They are diagnostics a test reads to
@@ -1169,6 +1157,8 @@ store_table_names :: proc(store: ^Store, alloc: mem.Allocator) -> []string {
 
 // --- Cancellation ----------------------------------------------------------
 
+// store_cancel stops every statement on the store at its next row (the
+// server's statement timeout); one connection's interrupt is session_cancel.
 // A cancellation is asked for by one thread (a watchdog, an embedder's signal
 // handler) and obeyed by the thread inside the statement, so the flag is atomic
 // and needs no lock the row loop would have to take.
@@ -1178,36 +1168,6 @@ store_cancel :: proc(store: ^Store) {
 
 store_clear_cancel :: proc(store: ^Store) {
 	sync.atomic_store(&store.cancelled, false)
-}
-
-// store_cancelled is asked once per row by the loops that read and write rows,
-// which makes it the place a progress handler is called: every
-// `progress_every` questions, and a true answer cancels the statement, which is
-// what sqlite3_progress_handler promises.
-store_cancelled :: proc(store: ^Store) -> bool {
-	if store.progress != nil {
-		store.progress_count += 1
-		if store.progress_count >= store.progress_every {
-			store.progress_count = 0
-			if store.progress(store.progress_ctx) do store_cancel(store)
-		}
-	}
-	return sync.atomic_load(&store.cancelled)
-}
-
-// store_set_progress installs a handler called every `every` rows a statement
-// visits; a nil handler or a count under 1 removes it.
-store_set_progress :: proc(store: ^Store, every: int, handler: proc(ctx: rawptr) -> bool, ctx: rawptr) {
-	if handler == nil || every < 1 {
-		store.progress = nil
-		store.progress_ctx = nil
-		store.progress_every = 0
-		return
-	}
-	store.progress = handler
-	store.progress_ctx = ctx
-	store.progress_every = every
-	store.progress_count = 0
 }
 
 // --- Identity --------------------------------------------------------------
@@ -1987,10 +1947,10 @@ slice_sort_strings :: proc(names: []string) {
 }
 
 // store_set_row_quota caps the rows one SELECT may produce (zero disables it).
+// It is the store's own session's, which a connection opened later starts
+// from (session_init); a connection changes its own with session_set_row_quota.
 store_set_row_quota :: proc(store: ^Store, max_rows: u64) {
-	sync.lock(&store.mutex)
-	store.max_rows_per_query = max_rows
-	sync.unlock(&store.mutex)
+	session_set_row_quota(&store.default_session, max_rows)
 }
 
 // store_set_host_access decides whether ATTACH, LOAD EXTENSION and VACUUM INTO
@@ -2087,18 +2047,20 @@ host_access_refusal :: proc(statement: string) -> Error {
 }
 
 store_row_quota :: proc(store: ^Store) -> u64 {
-	return store.max_rows_per_query
+	return store.default_session.max_rows_per_query
 }
 
 // store_set_work_budget caps the work one statement may spend (zero is
 // unlimited). Energy counts rows plus returned bytes, so a caller pays roughly
 // for the work a statement does rather than for wall-clock time.
+// Like the row quota, it is the store's own session's, and a connection opened
+// later starts from it.
 store_set_work_budget :: proc(store: ^Store, units: u64) {
-	sync.atomic_store(&store.max_work_per_call, units)
+	session_set_work_budget(&store.default_session, units)
 }
 
 store_work_budget :: proc(store: ^Store) -> u64 {
-	return sync.atomic_load(&store.max_work_per_call)
+	return store.default_session.max_work_per_call
 }
 
 // store_work_used is the total work the store spent since it was opened or

@@ -717,7 +717,7 @@ sqlite3_interrupt :: proc "c" (handle: rawptr) {
 	context = engine.oom_context()
 	db := db_of(handle)
 	if db == nil do return
-	engine.store_cancel(db.conn.store)
+	engine.session_cancel(&db.conn.session)
 }
 
 @(export)

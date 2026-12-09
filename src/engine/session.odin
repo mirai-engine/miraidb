@@ -2,6 +2,7 @@ package engine
 
 import "core:mem"
 import "core:strings"
+import "core:sync"
 
 // A session is one connection's state, which the engine owns for every front
 // (A5): the embedded API, the C API, the SQLite facade, PostgreSQL's wire and
@@ -35,6 +36,31 @@ Session :: struct {
 	last_changes:  i64,
 	last_row_id:   i64,
 	total_changes: i64,
+	// cancelled asks the connection's statement to stop at its next row
+	// (sqlite3_interrupt): another thread sets it, so it is atomic. The store's
+	// own flag (Store.cancelled) stops every connection's.
+	cancelled:      bool,
+	// progress is the handler session_cancelled calls every progress_every
+	// rows (sqlite3_progress_handler).
+	progress:       proc(ctx: rawptr) -> bool,
+	progress_ctx:   rawptr,
+	progress_every: int,
+	progress_count: int,
+	// The limits. A connection starts from its store's own session's
+	// (session_init), so what a server or a CLI sets on the store before its
+	// connections open applies to each of them.
+	// max_rows_per_query caps how many rows one SELECT may produce; zero is
+	// unlimited.
+	max_rows_per_query: u64,
+	// max_work_per_call caps the work one statement may spend; zero is
+	// unlimited.
+	max_work_per_call:  u64,
+	// recursion_limit, when set, lowers the steps a WITH RECURSIVE may take
+	// below RECURSION_LIMIT.
+	recursion_limit:    int,
+	// function_arg_limit is SQLITE_LIMIT_FUNCTION_ARG when a program lowered
+	// it (0: none): a call with more arguments fails to prepare.
+	function_arg_limit: int,
 }
 
 // session_init makes a session on a store. A front embeds it in its
@@ -43,6 +69,13 @@ Session :: struct {
 session_init :: proc(session: ^Session, store: ^Store) {
 	session_destroy(session)
 	session.store = store
+	if store != nil && session != &store.default_session {
+		base := &store.default_session
+		session.max_rows_per_query = base.max_rows_per_query
+		session.max_work_per_call = base.max_work_per_call
+		session.recursion_limit = base.recursion_limit
+		session.function_arg_limit = base.function_arg_limit
+	}
 }
 
 session_destroy :: proc(session: ^Session) {
@@ -96,6 +129,63 @@ session_variable_names :: proc(session: ^Session, alloc: mem.Allocator) -> []str
 	for name in session.variables do append(&names, name)
 	slice_sort_strings(names[:])
 	return names[:]
+}
+
+// --- Cancellation and progress -----------------------------------------------
+
+// session_cancel stops the connection's statement at its next row. It may be
+// called from any thread.
+session_cancel :: proc(session: ^Session) {
+	sync.atomic_store(&session.cancelled, true)
+}
+
+session_clear_cancel :: proc(session: ^Session) {
+	sync.atomic_store(&session.cancelled, false)
+}
+
+// session_cancelled is asked once per row by the loops that read and write
+// rows, which makes it the place a progress handler is called: every
+// `progress_every` questions, and a true answer cancels the statement, which is
+// what sqlite3_progress_handler promises. The store's flag stops every
+// connection's statement.
+session_cancelled :: proc(session: ^Session) -> bool {
+	if session.progress != nil {
+		session.progress_count += 1
+		if session.progress_count >= session.progress_every {
+			session.progress_count = 0
+			if session.progress(session.progress_ctx) do session_cancel(session)
+		}
+	}
+	return sync.atomic_load(&session.cancelled) || sync.atomic_load(&session.store.cancelled)
+}
+
+// session_set_progress installs a handler called every `every` rows a
+// statement visits; a nil handler or a count under 1 removes it.
+session_set_progress :: proc(session: ^Session, every: int, handler: proc(ctx: rawptr) -> bool, ctx: rawptr) {
+	if handler == nil || every < 1 {
+		session.progress = nil
+		session.progress_ctx = nil
+		session.progress_every = 0
+		return
+	}
+	session.progress = handler
+	session.progress_ctx = ctx
+	session.progress_every = every
+	session.progress_count = 0
+}
+
+// --- Limits ------------------------------------------------------------------
+
+// session_set_row_quota caps the rows one SELECT may produce (zero disables it).
+session_set_row_quota :: proc(session: ^Session, max_rows: u64) {
+	session.max_rows_per_query = max_rows
+}
+
+// session_set_work_budget caps the work one statement may spend (zero is
+// unlimited). Energy counts rows plus returned bytes, so a caller pays roughly
+// for the work a statement does rather than for wall-clock time.
+session_set_work_budget :: proc(session: ^Session, units: u64) {
+	session.max_work_per_call = units
 }
 
 // tx_session is the session a transaction runs in: its own, or the store's

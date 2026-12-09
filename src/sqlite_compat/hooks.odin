@@ -245,10 +245,10 @@ sqlite3_progress_handler :: proc "c" (handle: rawptr, every: c.int, callback: Pr
 	db.progress_hook = callback
 	db.progress_arg = arg
 	if callback == nil || every < 1 {
-		engine.store_set_progress(db.conn.store, 0, nil, nil)
+		engine.session_set_progress(&db.conn.session, 0, nil, nil)
 		return
 	}
-	engine.store_set_progress(db.conn.store, int(every), hook_progress, rawptr(db))
+	engine.session_set_progress(&db.conn.session, int(every), hook_progress, rawptr(db))
 }
 
 // --- Trace -------------------------------------------------------------------

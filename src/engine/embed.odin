@@ -553,7 +553,7 @@ embed_exec_params :: proc(conn: ^Embed_Conn, sql: string, params: []Value) -> Er
 	if conn == nil do return errf(.Invalid_Argument, "no connection")
 	// A cancellation belongs to the statement it interrupted: the next one starts
 	// with a clean flag, so an interrupted connection is still usable (D25).
-	store_clear_cancel(conn.store)
+	session_clear_cancel(&conn.session)
 	// The names a statement uses are checked against the file as it is now, as
 	// embed_prepare checks them.
 	if conn.share != nil && conn.tx == nil {
@@ -807,11 +807,11 @@ embed_start :: proc(stmt: ^Embed_Statement) -> Error {
 		}
 		stmt.prepared = prepared
 	}
-	store_clear_cancel(stmt.conn.store)
+	session_clear_cancel(&stmt.conn.session)
 	// A statement's start counts as a step of the progress handler too, as
 	// SQLite's first instructions do: a statement that visits no row still
 	// gives it its chance to stop it.
-	if store_cancelled(stmt.conn.store) {
+	if session_cancelled(&stmt.conn.session) {
 		stmt.done = true
 		return embed_fail(stmt.conn, errf(.Cancelled, "interrupted"))
 	}

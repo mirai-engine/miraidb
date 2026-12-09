@@ -64,7 +64,7 @@ column_memo_make :: proc(tx: ^Tx) -> ^map[^Expr]Column_Memo {
 @(private)
 quota_reached :: proc(tx: ^Tx, produced: int) -> bool {
 	if tx == nil do return false
-	quota := tx.store.max_rows_per_query
+	quota := tx_session(tx).max_rows_per_query
 	return quota > 0 && u64(produced) > quota
 }
 
@@ -615,7 +615,7 @@ sql_exec_compound :: proc(tx: ^Tx, stmt: Select_Stmt, params: []Value) -> (Sql_R
 
 // RECURSION_LIMIT bounds WITH RECURSIVE: a query that never stops adding rows
 // fails after taking that many rows from its queue instead of running forever.
-// SQLite has no bound. A store can lower it (Store.recursion_limit). It was a
+// SQLite has no bound. A connection can lower it (Session.recursion_limit). It was a
 // variable of the package that a test lowered to 25 for a moment, and a
 // recursive query of another test on another thread failed at 25 steps.
 RECURSION_LIMIT :: 1_000_000
@@ -747,7 +747,7 @@ tx_materialize_recursive_cte :: proc(tx: ^Tx, cte: Cte, params: []Value) -> (^Ta
 	term.order_by = nil
 	term.limit = nil
 	term.offset = nil
-	recursion_limit := tx.store != nil && tx.store.recursion_limit > 0 ? tx.store.recursion_limit : RECURSION_LIMIT
+	recursion_limit := tx.store != nil && tx_session(tx).recursion_limit > 0 ? tx_session(tx).recursion_limit : RECURSION_LIMIT
 	taken, added := 0, 0
 	for head < len(queue) {
 		if limit >= 0 && added >= limit do break

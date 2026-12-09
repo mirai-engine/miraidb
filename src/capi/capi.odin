@@ -481,7 +481,7 @@ miraidb_set_row_quota :: proc "c" (handle: rawptr, rows: c.ulonglong) -> c.int {
 	context = engine.oom_context()
 	conn := capi_conn(handle)
 	if conn == nil do return MIRAIDB_MISUSE
-	engine.store_set_row_quota(conn.embed.store, u64(rows))
+	engine.session_set_row_quota(&conn.embed.session, u64(rows))
 	return MIRAIDB_OK
 }
 
@@ -492,7 +492,7 @@ miraidb_set_work_budget :: proc "c" (handle: rawptr, units: c.ulonglong) -> c.in
 	context = engine.oom_context()
 	conn := capi_conn(handle)
 	if conn == nil do return MIRAIDB_MISUSE
-	engine.store_set_work_budget(conn.embed.store, u64(units))
+	engine.session_set_work_budget(&conn.embed.session, u64(units))
 	return MIRAIDB_OK
 }
 
@@ -514,7 +514,7 @@ miraidb_interrupt :: proc "c" (handle: rawptr) -> c.int {
 	context = engine.oom_context()
 	conn := capi_conn(handle)
 	if conn == nil do return MIRAIDB_MISUSE
-	engine.store_cancel(conn.embed.store)
+	engine.session_cancel(&conn.embed.session)
 	return MIRAIDB_OK
 }
 

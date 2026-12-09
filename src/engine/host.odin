@@ -1084,7 +1084,7 @@ host_join_walk :: proc(walk: ^Join_Walk, level: int) -> bool {
 	row_rows := rows_iter(&table.rows)
 	for row in rows_next(&row_rows) {
 		if row.deleted_seq != 0 do continue
-		if store_cancelled(walk.tx.store) do return false
+		if session_cancelled(tx_session(walk.tx)) do return false
 		walk.sources[level] = Source{table = table, row = row^, alias = alias}
 		if walk.walked != nil do walk.walked^ += 1
 		if !host_join_walk(walk, level + 1) do return false
@@ -1137,7 +1137,7 @@ host_join_walk_probe :: proc(walk: ^Join_Walk, level: int, probe: Join_Probe) ->
 	for id in bucket {
 		row, exists := table_memory_row(table, id)
 		if !exists || row.deleted_seq != 0 do continue
-		if store_cancelled(walk.tx.store) do return false
+		if session_cancelled(tx_session(walk.tx)) do return false
 		walk.sources[level] = Source{table = table, row = row, alias = walk.aliases[level]}
 		if walk.walked != nil do walk.walked^ += 1
 		if !host_join_walk(walk, level + 1) do return false
@@ -2734,7 +2734,7 @@ host_tick :: proc(host: ^Host, now_us: i64) -> (ran: int, first_error: Error) {
 	defer sql_result_destroy(&due)
 
 	for row in due.rows {
-		if store_cancelled(host.store) {
+		if session_cancelled(host_session(host)) {
 			first_error = errf(.Cancelled, "scheduler cancelled")
 			break
 		}

@@ -618,7 +618,7 @@ sql_exec_merge :: proc(tx: ^Tx, stmt: Merge_Stmt, params: []Value) -> (Sql_Resul
 	affected := 0
 	touched := make(map[Row_Id]bool, len(target_rows), tx.alloc)
 	for target_row in target_rows {
-		if store_cancelled(tx.store) do return {}, errf(.Cancelled, "statement cancelled")
+		if session_cancelled(tx_session(tx)) do return {}, errf(.Cancelled, "statement cancelled")
 		pair[0] = target_source
 		pair[0].row = target_row
 		for source_row, source_index in source_rows {
@@ -848,7 +848,7 @@ sql_exec_update :: proc(tx: ^Tx, stmt: Update_Stmt, params: []Value) -> (Sql_Res
 	tx.update_set = assignment_columns(tx, stmt.assignments)
 	defer tx.update_set = saved_set
 	for row in rows {
-		if store_cancelled(tx.store) {
+		if session_cancelled(tx_session(tx)) {
 			return {}, errf(.Cancelled, "statement cancelled")
 		}
 		source: [2]Source
@@ -1033,7 +1033,7 @@ sql_exec_delete :: proc(tx: ^Tx, stmt: Delete_Stmt, params: []Value) -> (Sql_Res
 	if stmt.returning == nil do defer delete(returned)
 	result := Sql_Result{kind = .Affected}
 	for row in rows {
-		if store_cancelled(tx.store) {
+		if session_cancelled(tx_session(tx)) {
 			return {}, errf(.Cancelled, "statement cancelled")
 		}
 		source: [2]Source

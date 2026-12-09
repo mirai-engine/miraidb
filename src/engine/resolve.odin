@@ -718,7 +718,7 @@ res_expr :: proc(walk: ^Res_Walk, expr: ^Expr) {
 		// The operand's collation alone decides, as eval_expr reads it.
 		res_link_compare(walk, e.id, e.operand, nil)
 	case Call_Expr:
-		if limit := walk.tx.store.function_arg_limit; limit > 0 && len(e.args) > limit && walk.err.kind == .None {
+		if limit := tx_session(walk.tx).function_arg_limit; limit > 0 && len(e.args) > limit && walk.err.kind == .None {
 			walk.err = errf(.Invalid_Argument, "too many arguments on function %s", e.name)
 		}
 		if walk.tx.store.sqlite_names && walk.err.kind == .None do res_function(walk, e)

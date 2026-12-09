@@ -231,7 +231,7 @@ sqlite3_limit :: proc "c" (handle: rawptr, id: c.int, value: c.int) -> c.int {
 	previous := db.limits[id]
 	// A new value is clamped to the default, which is also the hard limit.
 	if value >= 0 do db.limits[id] = min(value, LIMIT_DEFAULTS[id])
-	if id == SQLITE_LIMIT_FUNCTION_ARG do db.conn.store.function_arg_limit = int(db.limits[id])
+	if id == SQLITE_LIMIT_FUNCTION_ARG do db.conn.session.function_arg_limit = int(db.limits[id])
 	return previous
 }
 

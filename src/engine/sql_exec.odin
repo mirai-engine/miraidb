@@ -76,11 +76,11 @@ sql_execute_params_in :: proc(session: ^Session, sql: string, params: []Value) -
 	store := session.store
 	result, exec_err := sql_execute_priced(session, sql, params)
 	if exec_err.kind != .None do return {}, exec_err
-	// The counters are atomic, not under the store's lock: a statement ends
+	// The store's counter is atomic, not under its lock: a statement ends
 	// while its connection may hold the write lock (a BEGIN a function ran).
 	result.work = statement_work(&result)
 	sync.atomic_add(&store.work_used, result.work)
-	budget := sync.atomic_load(&store.max_work_per_call)
+	budget := session.max_work_per_call
 	if budget > 0 && result.work > budget {
 		// Read the spend before the destroy zeroes the result, or the message
 		// reports 0 work for a statement that spent 3 (the CLI's --budget showed
@@ -368,7 +368,7 @@ sql_execute_in_tx_query :: proc(tx: ^Tx, query: ^Query, params: []Value) -> (Sql
 	// store lock here, so this uses the same units without touching the mutex.
 	result.work = statement_work(&result)
 	if tx != nil do tx.work_units += result.work
-	budget := tx.store.max_work_per_call
+	budget := tx_session(tx).max_work_per_call
 	if budget > 0 && result.work > budget {
 		// Read the spend before the destroy zeroes the result, or the message
 		// reports 0 work for a statement that spent 3 (the CLI's --budget showed
@@ -1168,12 +1168,12 @@ stmt_prepared_destroy :: proc(prepared: ^Stmt_Prepared) {
 }
 
 @(private)
-sql_price :: proc(store: ^Store, result: ^Sql_Result) -> Error {
-	// The counters are atomic, not under the store's lock: a statement ends
+sql_price :: proc(session: ^Session, result: ^Sql_Result) -> Error {
+	// The store's counter is atomic, not under its lock: a statement ends
 	// while its connection may hold the write lock (a BEGIN a function ran).
 	result.work = statement_work(result)
-	sync.atomic_add(&store.work_used, result.work)
-	budget := sync.atomic_load(&store.max_work_per_call)
+	sync.atomic_add(&session.store.work_used, result.work)
+	budget := session.max_work_per_call
 	if budget > 0 && result.work > budget {
 		sql_result_destroy(result)
 		return errf(.Quota_Exceeded, "statement spends %d work, budget is %d", result.work, budget)
@@ -1199,7 +1199,7 @@ prepared_execute_in :: proc(session: ^Session, prepared: ^Stmt_Prepared, params:
 	// The tree runs again: the names its resolution rewrites live with it.
 	result, exec_err := sql_run_statement(session, prepared.query.statement, params, &prepared.query)
 	if exec_err.kind != .None do return {}, exec_err
-	if price_err := sql_price(store, &result); price_err.kind != .None do return {}, price_err
+	if price_err := sql_price(session, &result); price_err.kind != .None do return {}, price_err
 	return result, ERROR_NONE
 }
 
