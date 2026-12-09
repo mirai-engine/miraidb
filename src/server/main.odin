@@ -262,6 +262,10 @@ statement_resume :: proc(server: ^Server) {
 // `cancelled`, so the client gets an error instead of a dead server.
 @(private)
 statement_watchdog :: proc(data: rawptr) {
+	// Every thread of the server allocates on the counted heap (A6), as the
+	// main thread does: a thread on the default context allocated on the plain
+	// heap, and a block one heap made and the other freed crashed the server.
+	context = db.oom_context()
 	server := (^Server)(data)
 	for {
 		time.sleep(2 * time.Millisecond)
@@ -286,6 +290,10 @@ Connection :: struct {
 
 @(private)
 serve_connection :: proc(data: rawptr) {
+	// Every thread of the server allocates on the counted heap (A6), as the
+	// main thread does: a thread on the default context allocated on the plain
+	// heap, and a block one heap made and the other freed crashed the server.
+	context = db.oom_context()
 	connection := (^Connection)(data)
 	defer free(connection)
 	serve(connection)

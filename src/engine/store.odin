@@ -430,9 +430,11 @@ store_open :: proc(path: string, options: Store_Options) -> (^Store, Error) {
 	if store.page_frames <= 0 do store.page_frames = STORE_DEFAULT_PAGE_FRAMES
 	if settings.in_memory_log {
 		store.log = log_open_memory()
+		memory_register(store)
 		return store, ERROR_NONE
 	}
 	if !settings.persistent {
+		memory_register(store)
 		return store, ERROR_NONE
 	}
 	if len(open_path) == 0 {
@@ -525,6 +527,7 @@ store_open :: proc(path: string, options: Store_Options) -> (^Store, Error) {
 			store_note_error(store, errf(.Internal, "cannot start the background compactor"))
 		}
 	}
+	memory_register(store)
 	return store, ERROR_NONE
 }
 
@@ -534,6 +537,8 @@ store_log_path :: proc(directory: string) -> string {
 
 store_close :: proc(store: ^Store) {
 	if store == nil do return
+	// A release from another thread no longer reaches what is about to go.
+	memory_unregister(store)
 	store_vtab_close(store)
 	store_stop_background_compaction(store)
 	// A paged table is flushed before it is closed so a clean shutdown leaves the

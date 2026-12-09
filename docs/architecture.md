@@ -37,7 +37,8 @@ normative description of the invariants; the code follows it.
 | `tx.odin` | Transactions: staging, read-your-writes, commit and rollback |
 | `commit_queue.odin` | The queue between prepared transactions and the group commit |
 | `lock.odin` | One process per database directory (`lock_posix.odin`, `lock_windows.odin`) |
-| `oom.odin` | Allocation failure: the guarded allocators and their ballast |
+| `oom.odin` | Allocation failure: the guarded allocators and their ballast; the counted heap and its soft and hard limits (A6) |
+| `memory.odin` | What the engine keeps and can let go of: the open stores' caches and their bounds, and the release the soft heap limit asks for (A6); the counted heap and its limits are in `oom.odin` |
 | `remove_tree.odin` | Removing a directory tree without the Windows shell |
 | `errors.odin` | `Error_Kind` and the errors every layer reports |
 | `util.odin` | Small helpers the engine shares |

@@ -210,6 +210,9 @@ sql_run_statement :: proc(session: ^Session, statement: Statement, params: []Val
 	store := session.store
 	// A statement runs once the ballast is held again (D23).
 	if !oom_settle() do return {}, oom_error()
+	// A release the soft heap limit asked for is done before the statement
+	// adds to what is held (A6).
+	memory_settle(store)
 	if refusal := store_refusal(store); refusal.kind != .None do return {}, refusal
 	page_failure_clear()
 	previous := aggregate_scope_enter(session)
@@ -504,6 +507,9 @@ statement_shortfall :: proc() -> Error {
 // `query` is as sql_run_statement takes it.
 sql_run_statement_in_tx :: proc(tx: ^Tx, statement: Statement, params: []Value, query: ^Query = nil) -> (Sql_Result, Error) {
 	if !oom_settle() do return {}, oom_error()
+	// A release the soft heap limit asked for is done before the statement
+	// adds to what is held (A6).
+	memory_settle(tx.store)
 	if refusal := store_refusal(tx.store); refusal.kind != .None do return {}, refusal
 	// A statement a trigger runs leaves the failure to the one that fired it,
 	// and keeps its time; any other has its own, and gives the time of the one
