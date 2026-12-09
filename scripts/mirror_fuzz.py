@@ -47,14 +47,17 @@ from sqlite_processes import Side, facade_libversion  # noqa: E402
 # most re-encodings are a file with a table the patcher cannot address by rowid
 # ("unpatchable table", a WITHOUT ROWID one: every commit to that file pays the
 # file) and commits to such a table ("unsupported table"). Since D4 (A4.3) an
-# index is patched where its entries sort, and no commit re-encodes for one.
+# index is patched where its entries sort, automatic ones included, and no
+# commit re-encodes for one: "index" went from 70 to none and "unsupported
+# table" from 520 to 213; "schema" rose from 33 to 46, commits whose table is
+# patchable now and whose DDL re-encodes the file by design.
 CI_RUN = (1, 20, 400, 40)
 BASELINE: dict[str, int] = {
     "mirror_rewrite:layout": 20,
-    "mirror_rewrite:schema": 33,
+    "mirror_rewrite:schema": 46,
     "mirror_rewrite:unknown schema": 10,
     "mirror_rewrite:unpatchable table": 2459,
-    "mirror_rewrite:unsupported table": 520,
+    "mirror_rewrite:unsupported table": 213,
 }
 
 

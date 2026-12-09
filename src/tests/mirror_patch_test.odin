@@ -288,3 +288,41 @@ test_an_index_page_left_without_entries_merges :: proc(t: ^testing.T) {
 	testing.expect_value(t, conn.store.mirror_full_writes, 0)
 }
 
+// A table whose key declarations imply automatic indexes (a UNIQUE column, a
+// UNIQUE pair, a primary key of two columns) is patched too: the file's
+// `sqlite_autoindex_T_N` is the engine index the declaration made, and its
+// entries are taken out and put in like a named index's. These tables used to
+// re-encode the file on every commit ("unsupported table").
+@(test)
+test_an_automatic_index_is_patched :: proc(t: ^testing.T) {
+	path := "_test_mirror_autoindex.db"
+	defer os.remove(path)
+	setup := []string {
+		"CREATE TABLE u (id INTEGER PRIMARY KEY, e TEXT UNIQUE, a INTEGER, b TEXT, UNIQUE (a, b))",
+		"CREATE TABLE p (x TEXT, y INTEGER, z TEXT, PRIMARY KEY (x, y))",
+		"WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 800) INSERT INTO u SELECT i, 'e' || i, i % 9, 'b' || i FROM s",
+		"WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 800) INSERT INTO p SELECT 'x' || (i % 40), i, 'z' FROM s",
+	}
+	if !mp_export(t, path, setup) do return
+	conn, open_err := db.embed_open(path, {persistent = true, create = false, durable = false})
+	if !testing.expectf(t, db.error_ok(open_err), "open: %s", open_err.message) do return
+	for sql in ([]string {
+		"INSERT INTO u (e, a, b) VALUES ('new', 1, 'nb')",
+		"UPDATE u SET e = 'moved' || id WHERE id % 50 = 0",
+		"UPDATE u SET a = a + 100 WHERE id < 30",
+		"DELETE FROM u WHERE id BETWEEN 200 AND 420",
+		"INSERT INTO p VALUES ('aaa', 1, 'first')",
+		"UPDATE p SET y = y + 1000 WHERE x = 'x7'",
+		"DELETE FROM p WHERE y % 3 = 0",
+	}) {
+		mp_exec(t, conn, sql)
+		mp_valid(t, path)
+	}
+	testing.expectf(t, conn.store.mirror_full_writes == 0, "re-encoded: %s", conn.store.mirror_reason)
+	db.embed_close(conn)
+
+	again, again_err := db.embed_open(path, {persistent = true, create = false, durable = false})
+	if !testing.expectf(t, db.error_ok(again_err), "reopen: %s", again_err.message) do return
+	defer db.embed_close(again)
+	testing.expect_value(t, scalar(t, again.store, "SELECT count(*) || ':' || count(DISTINCT e) FROM u").s, "580:580")
+}

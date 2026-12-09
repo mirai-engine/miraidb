@@ -34,9 +34,8 @@ package engine
 //   * a table without an INTEGER PRIMARY KEY whose rowids are not the engine's
 //     row ids (the import and the writer keep them so; a file the engine did
 //     not read that way is re-encoded once and then patched),
-//   * a table with an index the file names otherwise than the engine does (an
-//     automatic `sqlite_autoindex_*`, or one the engine could not build and
-//     keeps as the file had it, D24),
+//   * a table with an index the engine does not have (one it could not build
+//     and keeps as the file had it, D24),
 //   * any schema change, truncation or drop: `sqlite_file_write` handles those.
 //
 // The layout is read back from the file, never from a sidecar: a file written by
@@ -96,8 +95,11 @@ Mirror_Table :: struct {
 	// remove the old row before writing the new one.
 	rowid_of: map[Row_Id]i64,
 	// indexes names the table's indexes in sqlite_master, which a commit that
-	// writes the table patches (mirror_patch_indexes).
-	indexes: [dynamic]string,
+	// writes the table patches (mirror_patch_indexes), and index_names the
+	// engine's index each one is: the same name, but for an automatic
+	// `sqlite_autoindex_T_N`.
+	indexes:     [dynamic]string,
+	index_names: [dynamic]string,
 }
 
 // Sqlite_Mirror is the layout of one mirrored file plus the pages a commit has
@@ -507,6 +509,7 @@ mirror_table_entry :: proc(m: ^Sqlite_Mirror, store: ^Store, file: ^Sqlite_File,
 	}
 	entry.rowid_of = make(map[Row_Id]i64, alloc)
 	entry.indexes = make([dynamic]string, 0, 0, alloc)
+	entry.index_names = make([dynamic]string, 0, 0, alloc)
 	pages := make([dynamic]int, 0, 8, alloc)
 	walker_ok := mirror_collect_leaves(m, row.root, &pages, 0)
 	if walker_ok {
@@ -546,13 +549,14 @@ mirror_table_entry :: proc(m: ^Sqlite_Mirror, store: ^Store, file: ^Sqlite_File,
 		delete(entry.leaves)
 		delete(entry.rowid_of)
 		delete(entry.indexes)
+		delete(entry.index_names)
 		delete(entry.name, alloc)
 		return {}, false
 	}
 	if row.name == "sqlite_sequence" do return entry, true
 	table := store.tables[row.name]
 	entry.supported = !table.schema.without_rowid
-	if entry.supported do entry.supported = mirror_table_indexes(m, table, &entry)
+	if entry.supported do entry.supported = mirror_table_indexes(m, store, table, &entry)
 	if entry.supported {
 		column := mirror_rowid_column(table.schema)
 		collected := make([dynamic]Row)
@@ -598,29 +602,65 @@ mirror_table_free :: proc(m: ^Sqlite_Mirror, table: Mirror_Table) {
 	delete(table.rowid_of)
 	for name in table.indexes do delete(name, m.alloc)
 	delete(table.indexes)
+	for name in table.index_names do delete(name, m.alloc)
+	delete(table.index_names)
 	delete(table.name, m.alloc)
 }
 
 // mirror_table_indexes lists in `entry` the indexes the mirror patches when
 // the table changes: every one sqlite_master names for it must be an index of
-// the engine's of the same name, and every index of the engine's but the
-// rowid's own (and a WITHOUT ROWID table's key) must be in sqlite_master.
-// Otherwise the file names an index the engine does not (an automatic one, a
-// kept one) and the table is re-encoded with the rest of the file.
+// the engine's, by its own name or, for an automatic `sqlite_autoindex_T_N`, as
+// the writer names the engine index a key declaration implies
+// (mirror_autoindex_names); and every index of the engine's but the rowid's
+// own (and a WITHOUT ROWID table's key) must be in sqlite_master. Otherwise
+// the file names an index the engine does not (a kept one, D24) and the table
+// is re-encoded with the rest of the file.
 @(private)
-mirror_table_indexes :: proc(m: ^Sqlite_Mirror, table: ^Table, entry: ^Mirror_Table) -> bool {
+mirror_table_indexes :: proc(m: ^Sqlite_Mirror, store: ^Store, table: ^Table, entry: ^Mirror_Table) -> bool {
 	alias := sqlite_rowid_alias(table)
+	autos: map[string]string
 	for row in m.master {
 		if row.kind != "index" || !strings.equal_fold(row.table, table.schema.name) do continue
-		if _, found := sqlite_index_by_name(&table.schema, row.name); !found do return false
+		engine := row.name
+		if strings.has_prefix(row.name, "sqlite_autoindex_") {
+			if autos == nil do autos = mirror_autoindex_names(store, table)
+			engine = autos[row.name] or_else ""
+		}
+		if _, found := sqlite_index_by_name(&table.schema, engine); !found do return false
 		append(&entry.indexes, strings.clone(row.name, m.alloc))
+		append(&entry.index_names, strings.clone(engine, m.alloc))
 	}
 	for &index in table.schema.indexes {
 		if index.implicit && len(index.columns) == 1 && index.columns[0] == alias do continue
 		if sqlite_is_table_key(table, &index) do continue
-		if !sqlite_name_in(entry.indexes[:], index.name) do return false
+		if !sqlite_name_in(entry.index_names[:], index.name) do return false
 	}
 	return true
+}
+
+// mirror_autoindex_names maps each automatic index name the writer gives a
+// table's key declarations to the engine index behind it, in the temporary
+// allocator: the kept text's keys numbered in the order SQLite numbers them,
+// or, without a kept text, the primary key's index as sqlite_autoindex_T_1
+// (sqlite_file_write names them so).
+@(private)
+mirror_autoindex_names :: proc(store: ^Store, table: ^Table) -> map[string]string {
+	names := make(map[string]string, 4, context.temp_allocator)
+	texts := store_sql_texts(store, context.temp_allocator)
+	sql, kept, keep_text := sqlite_table_sql(store, table, texts)
+	delete(sql)
+	if keep_text {
+		for name, order in kept.key_indexes {
+			names[fmt.tprintf("sqlite_autoindex_%s_%d", table.schema.name, order + 1)] = name
+		}
+		return names
+	}
+	for &index in table.schema.indexes {
+		if index.unique && len(table.schema.primary_key) > 0 && schema_index_matches(&index, table.schema.primary_key) {
+			names[fmt.tprintf("sqlite_autoindex_%s_1", table.schema.name)] = index.name
+		}
+	}
+	return names
 }
 
 // mirror_refresh brings the mirror up to `file`, which another connection

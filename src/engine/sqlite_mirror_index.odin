@@ -599,12 +599,12 @@ mirror_patch_indexes :: proc(store: ^Store, m: ^Sqlite_Mirror, entry: ^Mirror_Ta
 	defer virtual.arena_destroy(&arena)
 	alloc := virtual.arena_allocator(&arena)
 	column := mirror_rowid_column(table.schema)
-	for name in entry.indexes {
+	for name, k in entry.indexes {
 		master: ^Mirror_Master_Row
 		for &row in m.master {
 			if row.kind == "index" && row.name == name do master = &row
 		}
-		index, found := sqlite_index_by_name(&table.schema, name)
+		index, found := sqlite_index_by_name(&table.schema, entry.index_names[k])
 		if master == nil || !found || len(index.columns) == 0 do return false
 		position, has_position := table_index_position(table, index.name)
 		plain := index_is_plain(index) || !has_position
@@ -633,8 +633,8 @@ mirror_patch_indexes :: proc(store: ^Store, m: ^Sqlite_Mirror, entry: ^Mirror_Ta
 				// Identical bytes too: a key part may compare equal under its
 				// collation and still be written differently.
 				same := true
-				for value, k in old_key {
-					if !value_identical(value, new_key[k]) do same = false
+				for value, part in old_key {
+					if !value_identical(value, new_key[part]) do same = false
 				}
 				if same do continue
 			}

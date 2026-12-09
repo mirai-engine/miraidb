@@ -52,8 +52,8 @@ the gaps are named rather than left to be discovered.
   replaced leaves and the new row's comes in, a page that overflows splits, a
   leaf left empty gives its place back and an interior page left with no entry
   merges with a sibling, so a one-row commit to a table with a 70-page index
-  writes a few of its pages; an automatic `sqlite_autoindex_*` still re-encodes
-  the file. `scripts/mirror_cost.py --check`
+  writes a few of its pages. The automatic `sqlite_autoindex_*` a key
+  declaration implies is patched the same way. `scripts/mirror_cost.py --check`
   is the gate and it verifies the result with real `sqlite3`; `PRAGMA stats`
   reports `mirror_pages`, `mirror_rewrites`, each re-encoding's cause
   (`mirror_rewrite:<cause>`) and `mirror_index_patches` (the index entries
@@ -165,7 +165,7 @@ the gaps are named rather than left to be discovered.
   `linux_arm64` and `darwin_arm64`. The POSIX lock is the reason it is checked:
   it carried a missing `core:sys/posix` import and two wrong integer types until
   this round, so the code that a Linux build would run had never been compiled.
-- 553 integration tests covering CRUD, recovery, constraints, transactions,
+- 554 integration tests covering CRUD, recovery, constraints, transactions,
   aggregates, indexes, joins, window functions, triggers, bind parameters,
   snapshots, compaction, migrations, reducers, subscriptions, the scheduler,
   the SQLite reader and writer, the C ABI facade and idempotency.
