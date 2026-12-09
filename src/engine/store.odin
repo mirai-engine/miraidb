@@ -940,8 +940,10 @@ store_set_sqlite_mirror :: proc(store: ^Store, path: string) {
 // fits) re-encodes the file instead. It takes the read lock, so the commit path
 // calls it after releasing its own write lock. A failure is the commit's failure
 // when the file is the database's only copy (a store without a log of its own);
-// a store with a log only reports it (D8).
-store_sqlite_mirror_flush :: proc(store: ^Store, ops: []Store_Op = nil, guarded: ^bool = nil) -> Error {
+// a store with a log only reports it (D8). `changes` are the commit's durable
+// changes, with the row each update and delete replaced
+// (commit_changes_durable).
+store_sqlite_mirror_flush :: proc(store: ^Store, changes: ^Commit_Changes = nil, guarded: ^bool = nil) -> Error {
 	if store == nil || len(store.sqlite_mirror) == 0 do return ERROR_NONE
 	sync.shared_lock(&store.mutex)
 	defer sync.shared_unlock(&store.mutex)
@@ -980,7 +982,7 @@ store_sqlite_mirror_flush :: proc(store: ^Store, ops: []Store_Op = nil, guarded:
 	}
 	before_pages := store.mirror.pages_written
 	before_bytes := store.mirror.bytes_written
-	needs_full, apply_err := mirror_apply_commit(store, store.mirror, ops)
+	needs_full, apply_err := mirror_apply_commit(store, store.mirror, changes)
 	store.mirror_pages_written += store.mirror.pages_written - before_pages
 	store.mirror_bytes_written += store.mirror.bytes_written - before_bytes
 	if apply_err.kind != .None do return apply_err

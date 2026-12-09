@@ -2612,11 +2612,11 @@ tx_commit :: proc(tx: ^Tx) -> Error {
 	// the copy made before the apply.
 	changes.seq = store.commit_seq
 	notify_ops := changes.ops
-	// A TEMP table is not in the file: the mirror hears only the rest. A temp
-	// table's write used to reach it as an unknown table and rewrite the whole
-	// file at every commit.
-	mirror_ops := notify_ops
-	if len(store.sqlite_mirror) > 0 && notify_ops != nil do mirror_ops = commit_changes_durable(&changes, context.temp_allocator)
+	// A TEMP table is not in the file: the mirror hears only the rest, with the
+	// row each update and delete replaced (A4.2). A temp table's write used to
+	// reach it as an unknown table and rewrite the whole file at every commit.
+	mirror_changes: Commit_Changes
+	if len(store.sqlite_mirror) > 0 && notify_ops != nil do mirror_changes = commit_changes_durable(&changes, context.temp_allocator)
 	// The engine's part is durable: the virtual tables commit theirs.
 	if len(tx.vtabs_written) > 0 {
 		tx.vtabs_done = true
@@ -2632,12 +2632,12 @@ tx_commit :: proc(tx: ^Tx) -> Error {
 	// A commit that changed nothing leaves it alone too, as SQLite's: a
 	// BEGIN IMMEDIATE that only read took EXCLUSIVE at its COMMIT and waited for
 	// every reader of the file (mptest polls for its tasks that way).
-	writes_file := len(store.sqlite_mirror) > 0 && len(ops) > 0 && (notify_ops == nil || len(mirror_ops) > 0)
+	writes_file := len(store.sqlite_mirror) > 0 && len(ops) > 0 && (notify_ops == nil || len(mirror_changes.ops) > 0)
 	// The flush takes EXCLUSIVE (the guard) only when it has worked out what
 	// to write and is about to write it, as SQLite does: holding it while the
 	// pages were patched kept every reader of the file waiting that long too.
 	guarded := false
-	mirror_err := writes_file ? store_sqlite_mirror_flush(store, mirror_ops, &guarded) : ERROR_NONE
+	mirror_err := writes_file ? store_sqlite_mirror_flush(store, &mirror_changes, &guarded) : ERROR_NONE
 	// A store with no log of its own has the file as its only copy: the file
 	// goes back to the state before this commit while the lock is still held.
 	if mirror_err.kind != .None && !store.persistent {
@@ -2650,7 +2650,7 @@ tx_commit :: proc(tx: ^Tx) -> Error {
 	if guard != nil && guarded do guard(guard_ctx, false)
 	// A file other connections share: what this commit changed is news to the
 	// hashes its connection keeps of the file (sqlite_share.odin).
-	if guard != nil && writes_file do store_mirror_note_touched(store, mirror_ops, mirror_err.kind != .None)
+	if guard != nil && writes_file do store_mirror_note_touched(store, mirror_changes.ops, mirror_err.kind != .None)
 	if mirror_err.kind != .None {
 		if !store.persistent {
 			// The commit is what the file holds, and the file did not take it: it
@@ -2767,10 +2767,17 @@ commit_changes_free :: proc(changes: ^Commit_Changes) {
 
 // commit_changes_durable is the part of the changes the log and the file
 // have: every change but a TEMP table's, in `alloc`.
-commit_changes_durable :: proc(changes: ^Commit_Changes, alloc: mem.Allocator) -> []Store_Op {
+commit_changes_durable :: proc(changes: ^Commit_Changes, alloc: mem.Allocator) -> Commit_Changes {
 	kept := make([dynamic]Store_Op, 0, len(changes.ops), alloc)
-	for op, i in changes.ops do if !changes.temp[i] do append(&kept, op)
-	return kept[:]
+	old := make([dynamic][]Value, 0, len(changes.ops), alloc)
+	for op, i in changes.ops {
+		if changes.temp[i] do continue
+		append(&kept, op)
+		append(&old, i < len(changes.old) ? changes.old[i] : nil)
+	}
+	// A view over the changes' own copy, in `alloc`: it lives as long as they
+	// do and owns nothing (no commit_changes_free).
+	return Commit_Changes{seq = changes.seq, ops = kept[:], old = old[:], temp = make([]bool, len(kept), alloc)}
 }
 
 @(private)

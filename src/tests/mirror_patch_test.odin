@@ -112,3 +112,55 @@ test_a_commit_that_changed_nothing_leaves_the_file :: proc(t: ^testing.T) {
 	testing.expect_value(t, after, before)
 	testing.expect_value(t, conn.store.mirror_pages_written, 0)
 }
+
+// The mirror hears each update and delete with the row it replaced, TEMP
+// changes left out of the list and of its old rows alike, and checks that row
+// against the rowid it holds the row under (A4.2): an IPK that moves, a row
+// deleted and inserted again in one commit, a table keyed by its rowid, and
+// TEMP writes around them in the same transaction all patch, with no "old row"
+// fallback.
+@(test)
+test_the_mirror_hears_the_row_each_change_replaced :: proc(t: ^testing.T) {
+	path := "_test_mirror_old_rows.db"
+	defer os.remove(path)
+	setup := []string {
+		"CREATE TABLE k (id INTEGER PRIMARY KEY, v TEXT)",
+		"CREATE TABLE r (x INTEGER, y TEXT)",
+		"WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 50) INSERT INTO k SELECT i, 'k' || i FROM s",
+		"INSERT INTO r (rowid, x, y) VALUES (3, 1, 'a'), (8, 2, 'b'), (21, 3, 'c')",
+	}
+	if !mp_export(t, path, setup) do return
+	conn, open_err := db.embed_open(path, {persistent = true, create = false, durable = false})
+	if !testing.expectf(t, db.error_ok(open_err), "open: %s", open_err.message) do return
+	mp_exec(t, conn, "CREATE TEMP TABLE scratch (n INTEGER)")
+	for sql in ([]string {
+		"BEGIN",
+		"INSERT INTO scratch VALUES (1)",
+		"UPDATE k SET id = 500, v = 'moved' WHERE id = 7",
+		"INSERT INTO scratch VALUES (2)",
+		"DELETE FROM k WHERE id = 9",
+		"INSERT INTO k VALUES (9, 'again')",
+		"UPDATE scratch SET n = n + 1",
+		"UPDATE r SET y = 'B' WHERE x = 2",
+		"DELETE FROM r WHERE x = 3",
+		"DELETE FROM scratch WHERE n = 2",
+		"UPDATE k SET v = 'twice' WHERE id = 500",
+		"COMMIT",
+	}) {
+		mp_exec(t, conn, sql)
+	}
+	mp_exec(t, conn, "UPDATE k SET v = v || '!' WHERE id BETWEEN 20 AND 30")
+	mp_exec(t, conn, "DELETE FROM k WHERE id BETWEEN 46 AND 50")
+	testing.expectf(t, conn.store.mirror_full_writes == 0, "the commits re-encoded the file %d times: %v", conn.store.mirror_full_writes, conn.store.mirror_rewrite_causes)
+	_, fell_back := conn.store.mirror_rewrite_causes["old row"]
+	testing.expect(t, !fell_back, "an old row named another rowid than the file's")
+	db.embed_close(conn)
+	mp_valid(t, path)
+
+	again, again_err := db.embed_open(path, {persistent = true, create = false, durable = false})
+	if !testing.expectf(t, db.error_ok(again_err), "reopen: %s", again_err.message) do return
+	defer db.embed_close(again)
+	testing.expect_value(t, scalar(t, again.store, "SELECT group_concat(id || ':' || v) FROM (SELECT id, v FROM k WHERE id IN (7, 9, 25, 500) ORDER BY id)").s, "9:again,25:k25!,500:twice")
+	testing.expect_value(t, scalar(t, again.store, "SELECT group_concat(rowid || ':' || y) FROM (SELECT rowid, y FROM r ORDER BY rowid)").s, "3:a,8:B")
+	testing.expect_value(t, scalar(t, again.store, "SELECT count(*) FROM k").i, i64(45))
+}

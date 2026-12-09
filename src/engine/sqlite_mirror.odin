@@ -398,6 +398,18 @@ mirror_row_rowid :: proc(schema: Table_Schema, column: int, id: Row_Id, values: 
 	return values[column].i, true
 }
 
+// mirror_old_names says whether the row a commit's update or delete replaced
+// (Commit_Changes.old) names `rowid`, the rowid the file holds the row under: an
+// old row is what D4 takes a row's index entries out by, so the patch checks
+// each one against the map it has kept (A4.2). A change without one (no
+// changes were listed) is not checked.
+@(private)
+mirror_old_names :: proc(changes: ^Commit_Changes, at: int, schema: Table_Schema, column: int, id: Row_Id, rowid: i64) -> bool {
+	if changes == nil || at >= len(changes.old) || changes.old[at] == nil do return true
+	named, keyed := mirror_row_rowid(schema, column, id, changes.old[at])
+	return keyed && named == rowid
+}
+
 // mirror_build reads a mirrored file and returns the map a commit patches.
 // `recover` is for a caller about to write the file (sqlite_file_open): a
 // reader must leave a journal alone, which may be a live writer's.
@@ -1695,7 +1707,8 @@ Mirror_Table_Edits :: struct {
 }
 
 @(private)
-mirror_apply_commit :: proc(store: ^Store, m: ^Sqlite_Mirror, ops: []Store_Op) -> (needs_full: bool, err: Error) {
+mirror_apply_commit :: proc(store: ^Store, m: ^Sqlite_Mirror, changes: ^Commit_Changes) -> (needs_full: bool, err: Error) {
+	ops := changes != nil ? changes.ops : nil
 	groups := make(map[string]int) // table -> index into tables
 	tables := make([dynamic]Mirror_Table_Edits, 0, 4, m.alloc)
 	defer {
@@ -1708,7 +1721,7 @@ mirror_apply_commit :: proc(store: ^Store, m: ^Sqlite_Mirror, ops: []Store_Op) -
 		delete(tables)
 		delete(groups)
 	}
-	for op in ops {
+	for op, i in ops {
 		table, known := m.tables[op.name]
 		if !known || !table.supported {
 			m.fallback_reason = "unsupported table"
@@ -1745,11 +1758,19 @@ mirror_apply_commit :: proc(store: ^Store, m: ^Sqlite_Mirror, ops: []Store_Op) -
 				m.fallback_reason = "delete without a rowid"
 				return true, ERROR_NONE
 			}
+			if !mirror_old_names(changes, i, schema.schema, column, op.row_id, rowid) {
+				m.fallback_reason = "old row"
+				return true, ERROR_NONE
+			}
 			append(&tables[at].edits, Mirror_Edit{remove = true, rowid = rowid})
 		case .Update:
 			old, present := table.rowid_of[op.row_id]
 			if !present {
 				m.fallback_reason = "update without a rowid"
+				return true, ERROR_NONE
+			}
+			if !mirror_old_names(changes, i, schema.schema, column, op.row_id, old) {
+				m.fallback_reason = "old row"
 				return true, ERROR_NONE
 			}
 			new_rowid, keyed := mirror_row_rowid(schema.schema, column, op.row_id, op.values)
