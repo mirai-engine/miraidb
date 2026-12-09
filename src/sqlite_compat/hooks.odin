@@ -96,6 +96,134 @@ sqlite3_update_hook :: proc "c" (handle: rawptr, callback: Update_Callback, arg:
 	return previous
 }
 
+// --- Pre-update hook -------------------------------------------------------
+
+// The pre-update hook (SQLITE_ENABLE_PREUPDATE_HOOK in SQLite): a callback for
+// each row a statement is about to change, after its BEFORE triggers, with the
+// row's values before and after, which sqlite3_preupdate_old/new read during
+// the call. The rows a trigger changes are reported at their depth, and the
+// rows a REPLACE removes too. The engine reports them through the store's row
+// event (Store_Hooks.row_event, A3.5), in SQLite's order (DE-01).
+Preupdate_Callback :: #type proc "c" (arg: rawptr, db: rawptr, op: c.int, database: cstring, table: cstring, key1: c.longlong, key2: c.longlong)
+
+@(private)
+hook_preupdate :: proc(ctx: rawptr, event: ^engine.Row_Event) {
+	db := (^Database)(ctx)
+	if db.preupdate_hook == nil do return
+	op := SQLITE_INSERT
+	// SQLite's keys: the rowid before and after; an insert and a delete pass
+	// the one rowid they have as both.
+	key1, key2 := event.new_rowid, event.new_rowid
+	switch event.change {
+	case .Insert:
+		op = SQLITE_INSERT
+	case .Update:
+		op = SQLITE_UPDATE
+		key1 = event.old_rowid
+	case .Delete:
+		op = SQLITE_DELETE
+		key1, key2 = event.old_rowid, event.old_rowid
+	}
+	name := strings.clone_to_cstring(event.table, context.temp_allocator)
+	outer := db.preupdate_event
+	db.preupdate_event = event
+	db.preupdate_hook(db.preupdate_arg, rawptr(db), op, "main", name, c.longlong(key1), c.longlong(key2))
+	db.preupdate_event = outer
+	// The value objects live as long as the call (SQLite's are protected
+	// values of the change being made).
+	if outer == nil do preupdate_boxes_free(db)
+}
+
+@(private)
+preupdate_boxes_free :: proc(db: ^Database) {
+	for box in db.preupdate_boxes {
+		engine.value_deep_free(box.value, context.allocator)
+		delete(box.text)
+		delete(box.text16)
+		free(box)
+	}
+	clear(&db.preupdate_boxes)
+}
+
+// sqlite3_preupdate_hook installs the pre-update callback, answering the
+// argument the previous one was given; NULL removes it.
+@(export)
+sqlite3_preupdate_hook :: proc "c" (handle: rawptr, callback: Preupdate_Callback, arg: rawptr) -> rawptr {
+	context = engine.oom_context()
+	db := db_of(handle)
+	if db == nil do return nil
+	previous := db.preupdate_arg
+	db.preupdate_hook = callback
+	db.preupdate_arg = arg
+	hooks := &db.conn.store.hooks
+	hooks.row_event = callback == nil ? nil : hook_preupdate
+	hooks.row_event_ctx = rawptr(db)
+	return previous
+}
+
+// preupdate_value hands out column `index` of the row before (`old`) or after
+// the change, as a value object valid until the callback returns. Outside the
+// callback, for the side the change has not (no old row for an INSERT, no new
+// one for a DELETE), and past the last column, it answers SQLITE_MISUSE, as
+// SQLite does.
+@(private)
+preupdate_value :: proc(handle: rawptr, index: c.int, out: ^rawptr, old: bool) -> c.int {
+	db := db_of(handle)
+	if db == nil || db.preupdate_event == nil do return SQLITE_MISUSE
+	event := db.preupdate_event
+	if old && event.change == .Insert do return SQLITE_MISUSE
+	if !old && event.change == .Delete do return SQLITE_MISUSE
+	values := old ? event.old : event.new
+	if index < 0 || int(index) >= len(values) do return SQLITE_MISUSE
+	box := new(Value_Box)
+	box.value = engine.value_clone(values[index], context.allocator)
+	append(&db.preupdate_boxes, box)
+	if out != nil do out^ = rawptr(box)
+	return SQLITE_OK
+}
+
+@(export)
+sqlite3_preupdate_old :: proc "c" (handle: rawptr, index: c.int, out: ^rawptr) -> c.int {
+	context = engine.oom_context()
+	return preupdate_value(handle, index, out, true)
+}
+
+@(export)
+sqlite3_preupdate_new :: proc "c" (handle: rawptr, index: c.int, out: ^rawptr) -> c.int {
+	context = engine.oom_context()
+	return preupdate_value(handle, index, out, false)
+}
+
+// sqlite3_preupdate_count is the number of columns of the row the callback is
+// for; 0 outside a callback.
+@(export)
+sqlite3_preupdate_count :: proc "c" (handle: rawptr) -> c.int {
+	context = engine.oom_context()
+	db := db_of(handle)
+	if db == nil || db.preupdate_event == nil do return 0
+	event := db.preupdate_event
+	return c.int(event.change == .Delete ? len(event.old) : len(event.new))
+}
+
+// sqlite3_preupdate_depth is the trigger depth of the change: 0 for a row the
+// statement itself changes, 1 for a row a trigger of it changes, and so on.
+@(export)
+sqlite3_preupdate_depth :: proc "c" (handle: rawptr) -> c.int {
+	context = engine.oom_context()
+	db := db_of(handle)
+	if db == nil || db.preupdate_event == nil do return 0
+	return c.int(db.preupdate_event.depth)
+}
+
+// sqlite3_preupdate_blobwrite is the offset an incremental blob write changes
+// the row at, or -1 for any other change, which is every change here: a blob
+// written through sqlite3_blob_write is reported as an UPDATE of its row.
+@(export)
+sqlite3_preupdate_blobwrite :: proc "c" (handle: rawptr) -> c.int {
+	context = engine.oom_context()
+	return -1
+}
+
 Progress_Callback :: #type proc "c" (arg: rawptr) -> c.int
 
 @(private)

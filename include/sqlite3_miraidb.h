@@ -489,6 +489,21 @@ void *sqlite3_update_hook(sqlite3 *db,
                           void (*callback)(void *, int, const char *,
                                            const char *, sqlite3_int64),
                           void *arg);
+/* The pre-update hook (SQLITE_ENABLE_PREUPDATE_HOOK in SQLite): called for
+** each row a statement is about to change, after its BEFORE triggers, with
+** the rowids before and after; during the call sqlite3_preupdate_old/new read
+** the row's values before and after, _count its columns and _depth the
+** trigger depth. _blobwrite is always -1. */
+void *sqlite3_preupdate_hook(sqlite3 *db,
+                             void (*callback)(void *, sqlite3 *, int,
+                                              const char *, const char *,
+                                              sqlite3_int64, sqlite3_int64),
+                             void *arg);
+int   sqlite3_preupdate_old(sqlite3 *db, int column, sqlite3_value **value);
+int   sqlite3_preupdate_new(sqlite3 *db, int column, sqlite3_value **value);
+int   sqlite3_preupdate_count(sqlite3 *db);
+int   sqlite3_preupdate_depth(sqlite3 *db);
+int   sqlite3_preupdate_blobwrite(sqlite3 *db);
 
 /* --- Authorizer ------------------------------------------------------------
 ** Asked while a statement is prepared, with SQLite's action codes and

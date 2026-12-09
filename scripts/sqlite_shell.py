@@ -84,7 +84,9 @@ def build_reference(sqlite_src: str, rebuild: bool = False) -> tuple[str, str, s
     os.makedirs(cache, exist_ok=True)
     sh = tool("sh", "bash")
     cc, make = tool("gcc", "cc", "clang"), tool("gmake", "make", "mingw32-make")
-    shared = "sqlite3_ref.dll" if os.name == "nt" else "libsqlite3_ref.so"
+    # The name changes with the options below, so a cache built with others is
+    # built again: the pre-update hook was added on 2026-12-09 (DE-02).
+    shared = "sqlite3_ref_pu.dll" if os.name == "nt" else "libsqlite3_ref_pu.so"
     reference = os.path.join(cache, shared)
     amalgamation = os.path.join(cache, "amalgamation")
     if not os.path.exists(reference):
@@ -95,7 +97,7 @@ def build_reference(sqlite_src: str, rebuild: bool = False) -> tuple[str, str, s
             run([make, "sqlite3.c"], amalgamation, os.path.join(cache, "make.log"))
         options = ["-DSQLITE_ENABLE_FTS4", "-DSQLITE_ENABLE_FTS5", "-DSQLITE_ENABLE_RTREE",
                    "-DSQLITE_ENABLE_MATH_FUNCTIONS", "-DSQLITE_ENABLE_PERCENTILE",
-                   "-DSQLITE_ENABLE_COLUMN_METADATA", "-DSQLITE_DQS=0"]
+                   "-DSQLITE_ENABLE_COLUMN_METADATA", "-DSQLITE_ENABLE_PREUPDATE_HOOK", "-DSQLITE_DQS=0"]
         flags = ["-shared"] if os.name == "nt" else ["-shared", "-fPIC"]
         run([cc, "-O1", "-w", *flags, *options, "sqlite3.c", "-o", reference], amalgamation,
             os.path.join(cache, "library.log"))

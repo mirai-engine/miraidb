@@ -52,7 +52,7 @@ Rules for this file:
 | D34 | the threaded suite is green on Linux and Windows; the sanitizer covers the Windows CLI, not the suite | run the suite sanitized on every platform, in CI | S |
 | D36 | closed: the planner reads a partial index the query implies and an expression index for an equality with its expression; `test_partial_and_expression_indexes_answer_as_sqlite`, `scripts/plan_check.py` | — | — |
 | D37 | `multiwrite01` is 1.5–1.7× SQLite (speed only, traced for a later audit): a writer holds the lock ~9 ms where SQLite holds it ~3 | cheaper leaf repacking, schema changes the mirror patches, time it in CI | M |
-| S8 | the `sqlite3_*` facade exports 233 of the 309 functions SQLite declares | the other 76: statements, URIs, pre-update hooks, memory, WAL and snapshots, mutexes | M |
+| S8 | the `sqlite3_*` facade exports 239 of the 309 functions SQLite declares | the other 70: statements, URIs, memory, WAL and snapshots, mutexes | M |
 | D39 | PostgreSQL's surface is not measured in CI; its catalog is `pg_tables` only | a probe gate, the catalog drivers and ORMs read, PostgreSQL's `GRANT` and `CREATE POLICY` | L |
 | D40 | a transaction holds the store's write lock until it commits | two writers that stage at once and conflict only at commit | L |
 | D35 | diagnostics: closed | — | — |
@@ -750,20 +750,20 @@ times `multiwrite01` against SQLite over five interleaved runs and fails past
 
 ## S8 — The rest of SQLite's C API
 
-**Now.** `include/sqlite3_miraidb.h` declares 233 functions, each answered as
+**Now.** `include/sqlite3_miraidb.h` declares 239 functions, each answered as
 SQLite answers it (`scripts/sqlite_abi_reference.py`, zero differences).
 SQLite's `sqlite.h.in` names 315; six of those are placeholders of its
-documentation (`sqlite3_bind_`, `sqlite3_result_xxxxx`, …), so 76 are missing:
+documentation (`sqlite3_bind_`, `sqlite3_result_xxxxx`, …), so 70 are missing:
 `bind_blob64`, `next_stmt`, `normalized_sql`, `get_table`, the `uri_*` and
-`filename_*` family, the pre-update hook, `stmt_scanstatus`, the memory counters
+`filename_*` family, `stmt_scanstatus`, the memory counters
 and heap limits, the WAL checkpoint calls and snapshots, the mutex calls, and
-the setup calls a default build of SQLite answers trivially. The engine side of
-the pre-update hook is there: `Store_Hooks.row_event` reports each row a
-statement is about to write with its values before and after, its rowids and
-its trigger depth, the rows a `REPLACE` removes included
-(`test_row_events_see_the_rows_a_trigger_sees`); `sqlite3_preupdate_*` is the
-facade over it. One order differs from SQLite: the row a `REPLACE` removes is
-reported before the `BEFORE INSERT` trigger, which SQLite runs first.
+the setup calls a default build of SQLite answers trivially. The pre-update
+hook is done (DE-02, 2026-12-09): `sqlite3_preupdate_hook`, `_old`, `_new`,
+`_count`, `_depth` and `_blobwrite` over the engine's row event
+(`Store_Hooks.row_event`), compared by `scripts/sqlite_abi_reference.py`
+against SQLite built with `SQLITE_ENABLE_PREUPDATE_HOOK`: the same events, in
+the same order (a BEFORE trigger first, the rows a REPLACE removes), with zero
+differences.
 
 **Done when.** The facade exports every function of `sqlite.h.in` but the
 placeholders, the count is measured against that header instead of a written

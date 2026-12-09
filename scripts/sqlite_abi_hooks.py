@@ -16,12 +16,19 @@ COMMIT = ctypes.CFUNCTYPE(c_int, c_void_p)
 ROLLBACK = ctypes.CFUNCTYPE(None, c_void_p)
 UPDATE = ctypes.CFUNCTYPE(None, c_void_p, c_int, c_char_p, c_char_p, c_longlong)
 PROGRESS = ctypes.CFUNCTYPE(c_int, c_void_p)
+PREUPDATE = ctypes.CFUNCTYPE(None, c_void_p, c_void_p, c_int, c_char_p, c_char_p, c_longlong, c_longlong)
 
 SIGNATURES = {
     "sqlite3_commit_hook": ([c_void_p, c_void_p, c_void_p], c_void_p),
     "sqlite3_rollback_hook": ([c_void_p, c_void_p, c_void_p], c_void_p),
     "sqlite3_update_hook": ([c_void_p, c_void_p, c_void_p], c_void_p),
     "sqlite3_progress_handler": ([c_void_p, c_int, c_void_p, c_void_p], None),
+    "sqlite3_preupdate_hook": ([c_void_p, c_void_p, c_void_p], c_void_p),
+    "sqlite3_preupdate_old": ([c_void_p, c_int, ctypes.POINTER(c_void_p)], c_int),
+    "sqlite3_preupdate_new": ([c_void_p, c_int, ctypes.POINTER(c_void_p)], c_int),
+    "sqlite3_preupdate_count": ([c_void_p], c_int),
+    "sqlite3_preupdate_depth": ([c_void_p], c_int),
+    "sqlite3_preupdate_blobwrite": ([c_void_p], c_int),
 }
 
 
@@ -126,6 +133,62 @@ def observe(lib, db, seen: dict) -> None:
     calls[0] = 0
     lib.sqlite3_exec(db, b"SELECT count(*) FROM p WHERE x % 3 = 0", None, None, None)
     seen["progress: removed"] = calls[0]
+
+
+def observe_preupdate(lib, db, seen: dict) -> None:
+    """The pre-update hook (DE-02): for each row a statement is about to change,
+    the operation, the table, both rowids, the trigger depth, the column count,
+    the row before and after as sqlite3_preupdate_old/new read them, and what
+    they answer for the side the change has not. The order includes the BEFORE
+    triggers' own rows and the rows a REPLACE removes."""
+    events: list = []
+
+    def value(read, index):
+        out = c_void_p()
+        code = read(db, index, ctypes.byref(out))
+        if code != 0:
+            return ("code", code)
+        kind = lib.sqlite3_value_type(out)
+        if kind == 1:
+            return lib.sqlite3_value_int64(out)
+        if kind == 2:
+            return lib.sqlite3_value_double(out)
+        if kind == 5:
+            return None
+        return lib.sqlite3_value_text(out)
+
+    def on_preupdate(arg, handle, op, database, table, key1, key2):
+        count = lib.sqlite3_preupdate_count(db)
+        old = [value(lib.sqlite3_preupdate_old, i) for i in range(count)] if op != 18 else value(lib.sqlite3_preupdate_old, 0)
+        new = [value(lib.sqlite3_preupdate_new, i) for i in range(count)] if op != 9 else value(lib.sqlite3_preupdate_new, 0)
+        events.append((op, database, table, key1, key2, lib.sqlite3_preupdate_depth(db), count, old, new,
+                       value(lib.sqlite3_preupdate_new if op != 9 else lib.sqlite3_preupdate_old, count),
+                       lib.sqlite3_preupdate_blobwrite(db)))
+
+    callback = PREUPDATE(on_preupdate)
+    lib._preupdate_callback = callback
+    seen["preupdate: first registration answers NULL"] = lib.sqlite3_preupdate_hook(db, ctypes.cast(callback, c_void_p), c_void_p(5))
+    seen["preupdate: count and depth outside a call"] = (lib.sqlite3_preupdate_count(db), lib.sqlite3_preupdate_depth(db))
+    outside = c_void_p()
+    seen["preupdate: old outside a call"] = lib.sqlite3_preupdate_old(db, 0, ctypes.byref(outside))
+
+    def run(label: str, sql: bytes) -> None:
+        events.clear()
+        code = lib.sqlite3_exec(db, sql, None, None, None)
+        seen[f"preupdate: {label}"] = (code, list(events))
+
+    run("create", b"CREATE TABLE pu (id INTEGER PRIMARY KEY, a TEXT UNIQUE, b REAL); CREATE TABLE pl (x)")
+    run("trigger", b"CREATE TRIGGER pu_bi BEFORE INSERT ON pu BEGIN INSERT INTO pl VALUES (NEW.a); END")
+    run("insert", b"INSERT INTO pu (a, b) VALUES ('x', 1.5), ('y', NULL)")
+    run("insert at a rowid", b"INSERT INTO pu VALUES (10, 'z', 2)")
+    run("update", b"UPDATE pu SET b = 3, a = 'X' WHERE id = 1")
+    run("update the rowid", b"UPDATE pu SET id = 20 WHERE id = 10")
+    run("delete", b"DELETE FROM pu WHERE id = 2")
+    run("replace", b"INSERT OR REPLACE INTO pu (id, a, b) VALUES (5, 'X', 9)")
+    run("update or replace", b"UPDATE OR REPLACE pu SET a = 'z' WHERE id = 5")
+    run("no rowid alias", b"CREATE TABLE pn (s TEXT); INSERT INTO pn VALUES ('p'); UPDATE pn SET s = 'q'; DELETE FROM pn")
+    seen["preupdate: removing answers the previous argument"] = lib.sqlite3_preupdate_hook(db, None, None)
+    run("no hook left", b"INSERT INTO pu (a) VALUES ('after')")
 
 
 TRACE = ctypes.CFUNCTYPE(c_int, ctypes.c_uint, c_void_p, c_void_p, c_void_p)

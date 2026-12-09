@@ -400,6 +400,7 @@ def observe(lib) -> dict[str, object]:
     sqlite_abi_functions.observe(lib, db, seen)
     sqlite_abi_hooks.observe(lib, db, seen)
     sqlite_abi_hooks.observe_trace(lib, db, seen)
+    sqlite_abi_hooks.observe_preupdate(lib, db, seen)
     sqlite_abi_authorizer.observe(lib, seen)
     sqlite_abi_affinity.observe(lib, seen)
     sqlite_abi_collations.observe(lib, seen)

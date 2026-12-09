@@ -507,7 +507,7 @@ than 1000 bytes cannot be indexed and the insert says so.
   the same thing across the C boundary, with text copied in both directions
   (`test_host_functions`, `scripts/capi_smoke.py`).
 - **The C ABI reaches every lever the engine has.** 33 `miraidb_*` exports and
-  the `sqlite3_*` facade (233 of SQLite's functions, S8 in the backlog): open with flags (read-only, in-memory, no-sync, paged),
+  the `sqlite3_*` facade (239 of SQLite's functions, S8 in the backlog): open with flags (read-only, in-memory, no-sync, paged),
   interrupt, the row quota and work budget with `miraidb_work_used`, an identity
   and a token (`miraidb_set_identity`, `miraidb_identity`, `miraidb_issue_token`,
   `miraidb_authenticate`, which answers `MIRAIDB_DENIED` for an unknown or expired

@@ -90,6 +90,13 @@ Database :: struct {
 	rollback_arg:    rawptr,
 	update_hook:     Update_Callback,
 	update_arg:      rawptr,
+	// The pre-update hook (hooks.odin): its callback and argument, the row
+	// event it is being called for (nil outside the call), and the value
+	// objects sqlite3_preupdate_old/new handed out during that call.
+	preupdate_hook:  Preupdate_Callback,
+	preupdate_arg:   rawptr,
+	preupdate_event: ^engine.Row_Event,
+	preupdate_boxes: [dynamic]^Value_Box,
 	progress_hook:   Progress_Callback,
 	progress_arg:    rawptr,
 	// trace_mask is which events sqlite3_trace_v2 asked for.
@@ -636,6 +643,7 @@ sqlite3_close :: proc "c" (handle: rawptr) -> c.int {
 	engine.embed_close(db.conn)
 	delete(db.last_error)
 	delete(db.last_error16)
+	delete(db.preupdate_boxes)
 	free(db)
 	return SQLITE_OK
 }
