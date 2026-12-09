@@ -91,3 +91,35 @@ test_a_policy_is_parsed_once_per_catalog :: proc(t: ^testing.T) {
 	testing.expect_value(t, scalar(t, store, "SELECT count(*) FROM t").i, 1)
 	testing.expect_value(t, tc_parses(t, store, "SELECT count(*) FROM t", 1), 0)
 }
+
+// A tree the store keeps is the store's memory, whatever the context's
+// allocator is when it is parsed. Inside a function call the context's
+// allocator is the transaction's arena: a policy's predicate parsed there was
+// kept in the arena, the arena was reused by the next statement, and the
+// policy read as "not a predicate", leaking its tree (DE-25).
+@(test)
+test_a_tree_parsed_inside_a_function_call_is_kept_whole :: proc(t: ^testing.T) {
+	conn, err := db.embed_open(":memory:", {})
+	if !testing.expectf(t, db.error_ok(err), "open: %s", err.message) do return
+	defer db.embed_close(conn)
+	for sql in ([]string {
+		"CREATE TABLE o (id INTEGER PRIMARY KEY, k INT)",
+		"CREATE TABLE p (id INTEGER PRIMARY KEY, v INT, tag TEXT)",
+		"INSERT INTO o VALUES (1, 10), (2, 20), (3, 30)",
+		"INSERT INTO p VALUES (10, 100, 'x'), (20, 200, 'y')",
+		"CREATE POLICY only_x ON p USING (tag = 'x')",
+	}) {
+		run_err := db.embed_exec(conn, sql)
+		testing.expectf(t, db.error_ok(run_err), "%s: %s", sql, run_err.message)
+		db.error_free(&run_err)
+	}
+	for _ in 0 ..< 3 {
+		stmt := db.embed_prepare(conn, "SELECT group_concat(coalesce((SELECT v FROM p WHERE p.id = o.k), 'none'), ',') FROM o")
+		if !testing.expectf(t, stmt != nil, "prepare: %s", db.embed_error(conn)) do return
+		has_row, step_err := db.embed_step(stmt)
+		testing.expectf(t, db.error_ok(step_err), "step: %s", step_err.message)
+		db.error_free(&step_err)
+		if has_row do testing.expect_value(t, db.embed_column_text(stmt, 0), "100,none,none")
+		db.embed_finalize(stmt)
+	}
+}

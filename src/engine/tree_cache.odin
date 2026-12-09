@@ -1,5 +1,6 @@
 package engine
 
+import "core:mem"
 import "core:strings"
 import "core:sync"
 
@@ -56,6 +57,10 @@ Kept_Tree :: struct {
 	// its own (a connection with functions or collations of its own resolves
 	// to them, so its trees are not the store's to keep).
 	store: ^Store,
+	// alloc is what the key and the Query were allocated with, and are freed
+	// with: the store's, never the context's, which inside a function call is
+	// the transaction's arena (DE-25).
+	alloc: mem.Allocator,
 }
 
 // tree_cache_store is the store whose cache a transaction's trees come from
@@ -82,7 +87,13 @@ tree_key :: proc(use: Tree_Use, text: string, scope := "", alloc := context.allo
 // there for the transaction's generation and nobody holds it, else a parse of
 // its own. The caller gives it back with tree_give, under the same key.
 tree_parse :: proc(tx: ^Tx, use: Tree_Use, text: string, scope := "") -> (tree: Kept_Tree, err: Error) {
-	tree.key = tree_key(use, text, scope)
+	// A tree the store keeps outlives the statement, and a statement may parse
+	// one inside a function call, where context.allocator is the transaction's
+	// arena: the key, the Query and the cache's map are the store's. A kept
+	// tree allocated in the arena was overwritten when the arena was reused,
+	// and a policy then read as "not a predicate" (DE-25).
+	tree.alloc = tx != nil && tx.store != nil ? tx.store.alloc : context.allocator
+	tree.key = tree_key(use, text, scope, tree.alloc)
 	store := tree_cache_store(tx)
 	tree.store = store
 	if generation, holds := tx_catalog_generation(tx); holds && store != nil {
@@ -97,19 +108,19 @@ tree_parse :: proc(tx: ^Tx, use: Tree_Use, text: string, scope := "") -> (tree: 
 			}
 			// Kept for another catalog: what a resolution wrote in it is stale.
 			key, dropped := delete_key(&store.tree_cache, tree.key)
-			delete(key)
+			delete(key, store.alloc)
 			query_destroy(dropped.query)
-			free(dropped.query)
+			free(dropped.query, store.alloc)
 		}
 		sync.mutex_unlock(&store.tree_cache_mutex)
 	}
 	parsed, parse_err := sql_parse(text)
 	if parse_err.kind != .None {
 		query_destroy(&parsed)
-		delete(tree.key)
+		delete(tree.key, tree.alloc)
 		return {}, parse_err
 	}
-	tree.query = new(Query)
+	tree.query = new(Query, tree.alloc)
 	tree.query^ = parsed
 	return tree, ERROR_NONE
 }
@@ -119,7 +130,7 @@ tree_parse :: proc(tx: ^Tx, use: Tree_Use, text: string, scope := "") -> (tree: 
 // own, a tree another holder's parse took the place of).
 tree_give :: proc(tx: ^Tx, tree: Kept_Tree) {
 	if tree.query == nil {
-		delete(tree.key)
+		delete(tree.key, tree.alloc)
 		return
 	}
 	store := tree.store
@@ -131,22 +142,23 @@ tree_give :: proc(tx: ^Tx, tree: Kept_Tree) {
 			if holds && entry.generation == generation {
 				entry.running = false
 				sync.mutex_unlock(&store.tree_cache_mutex)
-				delete(tree.key)
+				delete(tree.key, tree.alloc)
 				return
 			}
 			key, _ := delete_key(&store.tree_cache, tree.key)
-			delete(key)
-		} else if !found && holds && len(store.tree_cache) < TREE_CACHE_SIZE {
-			// The map takes the holder's key.
+			delete(key, store.alloc)
+		} else if !found && holds && len(store.tree_cache) < TREE_CACHE_SIZE && tree.alloc == store.alloc {
+			// The map takes the holder's key, and is the store's too.
+			if store.tree_cache == nil do store.tree_cache = make(map[string]Tree_Entry, 8, store.alloc)
 			store.tree_cache[tree.key] = Tree_Entry{query = tree.query, generation = generation}
 			sync.mutex_unlock(&store.tree_cache_mutex)
 			return
 		}
 		sync.mutex_unlock(&store.tree_cache_mutex)
 	}
-	delete(tree.key)
+	delete(tree.key, tree.alloc)
 	query_destroy(tree.query)
-	free(tree.query)
+	free(tree.query, tree.alloc)
 }
 
 // tree_cache_clear frees every tree the store keeps.
@@ -154,9 +166,9 @@ tree_cache_clear :: proc(store: ^Store) {
 	sync.mutex_lock(&store.tree_cache_mutex)
 	defer sync.mutex_unlock(&store.tree_cache_mutex)
 	for key, entry in store.tree_cache {
-		delete(key)
+		delete(key, store.alloc)
 		query_destroy(entry.query)
-		free(entry.query)
+		free(entry.query, store.alloc)
 	}
 	delete(store.tree_cache)
 	store.tree_cache = nil
