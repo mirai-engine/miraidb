@@ -1846,7 +1846,9 @@ mirror_apply_commit :: proc(store: ^Store, m: ^Sqlite_Mirror, changes: ^Commit_C
 			leaves[i] = index
 		}
 		// Sort the edit indices by leaf, descending (an Odin closure cannot
-		// capture locals, so the leaf travels with the index).
+		// capture locals, so the leaf travels with the index). Within a leaf
+		// the edits keep the commit's order: a delete and an insert of the
+		// same rowid are applied in that order, or the row is lost.
 		Mirror_Order :: struct {
 			leaf:  int,
 			index: int,
@@ -1854,7 +1856,9 @@ mirror_apply_commit :: proc(store: ^Store, m: ^Sqlite_Mirror, changes: ^Commit_C
 		sorted := make([]Mirror_Order, len(edits), m.alloc)
 		defer delete(sorted, m.alloc)
 		for i in 0 ..< len(sorted) do sorted[i] = Mirror_Order{leaf = leaves[i], index = i}
-		slice.sort_by(sorted, proc(a, b: Mirror_Order) -> bool { return a.leaf > b.leaf })
+		slice.sort_by(sorted, proc(a, b: Mirror_Order) -> bool {
+			return a.leaf > b.leaf || (a.leaf == b.leaf && a.index < b.index)
+		})
 		order := sorted
 		i := 0
 		for i < len(order) {

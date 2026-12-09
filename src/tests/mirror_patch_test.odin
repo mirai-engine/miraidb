@@ -164,3 +164,38 @@ test_the_mirror_hears_the_row_each_change_replaced :: proc(t: ^testing.T) {
 	testing.expect_value(t, scalar(t, again.store, "SELECT group_concat(rowid || ':' || y) FROM (SELECT rowid, y FROM r ORDER BY rowid)").s, "3:a,8:B")
 	testing.expect_value(t, scalar(t, again.store, "SELECT count(*) FROM k").i, i64(45))
 }
+
+// A commit that deletes rows and inserts rows under the same rowids edits a
+// leaf twice for each of them, and the delete must land first. The edits were
+// grouped by leaf with an unstable sort, which put some inserts before the
+// delete of their own rowid and lost the rows: 27 of 356 here, a file SQLite's
+// integrity_check still called sound. The index fuzz found it once A4.3 stopped
+// re-encoding such commits for their indexes.
+@(test)
+test_a_rowid_deleted_and_taken_again_in_one_commit_stays :: proc(t: ^testing.T) {
+	path := "_test_mirror_rowid_reuse.db"
+	defer os.remove(path)
+	setup := []string {
+		"CREATE TABLE k (id INTEGER PRIMARY KEY, v TEXT)",
+		"WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 351) INSERT INTO k SELECT i, 'old' || i FROM s",
+	}
+	if !mp_export(t, path, setup) do return
+	conn, open_err := db.embed_open(path, {persistent = true, create = false, durable = false})
+	if !testing.expectf(t, db.error_ok(open_err), "open: %s", open_err.message) do return
+	for sql in ([]string {
+		"BEGIN",
+		"DELETE FROM k WHERE id > 291",
+		"WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 65) INSERT INTO k (v) SELECT 'new' || i FROM s",
+		"COMMIT",
+	}) {
+		mp_exec(t, conn, sql)
+	}
+	testing.expect_value(t, conn.store.mirror_full_writes, 0)
+	db.embed_close(conn)
+	mp_valid(t, path)
+
+	again, again_err := db.embed_open(path, {persistent = true, create = false, durable = false})
+	if !testing.expectf(t, db.error_ok(again_err), "reopen: %s", again_err.message) do return
+	defer db.embed_close(again)
+	testing.expect_value(t, scalar(t, again.store, "SELECT count(*) || ':' || max(id) || ':' || sum(v LIKE 'new%') FROM k").s, "356:356:65")
+}
