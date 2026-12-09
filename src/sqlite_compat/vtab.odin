@@ -137,7 +137,7 @@ module_connect :: proc(ctx: rawptr, create: bool, table: string, args: []string)
 	argv[2] = strings.clone_to_cstring(table, context.temp_allocator)
 	for arg, i in args do argv[i + 3] = strings.clone_to_cstring(arg, context.temp_allocator)
 	delete(db.pending_declaration)
-	db.pending_declaration = ""
+	db.pending_declaration = {}
 	vtab: ^Sqlite3_Vtab
 	message: cstring
 	db.in_vtab_constructor = true
@@ -155,7 +155,7 @@ module_connect :: proc(ctx: rawptr, create: bool, table: string, args: []string)
 	}
 	vtab.pModule = entry.module
 	declaration := db.pending_declaration
-	db.pending_declaration = ""
+	db.pending_declaration = {}
 	return rawptr(vtab), declaration, engine.ERROR_NONE
 }
 

@@ -484,7 +484,7 @@ facade_final :: proc(group: ^engine.Aggregate_Group) -> (engine.Value, engine.Er
 		ctx.has_error = false
 		ctx.error_code = 0
 		delete(ctx.error_message)
-		ctx.error_message = ""
+		ctx.error_message = {}
 		ctx.function.final(rawptr(&ctx))
 		engine.value_deep_free(ctx.result, context.allocator)
 		if group.state != nil {

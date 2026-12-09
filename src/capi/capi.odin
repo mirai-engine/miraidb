@@ -107,6 +107,26 @@ Capi_Connection :: struct {
 Capi_Statement :: struct {
 	conn:  ^Capi_Connection,
 	embed: ^engine.Embed_Statement,
+	// texts are the terminated copies miraidb_column_text and
+	// miraidb_column_name handed out: the engine's text has no terminator.
+	// They last until the statement steps, resets or is finalized.
+	texts: [dynamic]cstring,
+}
+
+// capi_texts_free lets go of the copies a statement handed out.
+@(private)
+capi_texts_free :: proc(stmt: ^Capi_Statement) {
+	for text in stmt.texts do delete(text)
+	delete(stmt.texts)
+	stmt.texts = nil
+}
+
+// capi_text keeps a terminated copy of `text` for the statement.
+@(private)
+capi_text :: proc(stmt: ^Capi_Statement, text: string) -> cstring {
+	copy := strings.clone_to_cstring(text)
+	append(&stmt.texts, copy)
+	return copy
 }
 
 // last_open_error is the reason the last miraidb_open failed. The connection
@@ -128,7 +148,7 @@ set_misuse :: proc(message: string) {
 	sync.lock(&misuse_mutex)
 	defer sync.unlock(&misuse_mutex)
 	delete(last_misuse)
-	last_misuse = strings.clone(message)
+	last_misuse = string(strings.clone_to_cstring(message))
 }
 
 @(export)
@@ -158,11 +178,12 @@ miraidb_open_ex :: proc "c" (path: cstring, flags: c.int) -> rawptr {
 		if conn != nil do engine.embed_close(conn)
 		// The message moves into last_open_error: the error is ours to keep.
 		delete(last_open_error)
-		last_open_error = err.message
+		last_open_error = string(strings.clone_to_cstring(err.message))
+		engine.error_free(&err)
 		return nil
 	}
 	delete(last_open_error)
-	last_open_error = ""
+	last_open_error = {}
 	// An embedded process keeps the history a pinned read needs, unless PRAGMA
 	// history_retention asks for more (D3).
 	if conn.store.retention.kind == .Everything do engine.store_set_retention(conn.store, {kind = .Readers})
@@ -198,6 +219,7 @@ miraidb_close :: proc "c" (handle: rawptr) {
 		if stmt, found := conn.statements[key]; found {
 			engine.embed_finalize(stmt.embed)
 			engine.handle_forget(key)
+			capi_texts_free(stmt)
 			free(stmt)
 		}
 	}
@@ -232,7 +254,7 @@ miraidb_errmsg :: proc "c" (handle: rawptr) -> cstring {
 		return cstring(raw_data(last_open_error))
 	}
 	delete(conn.last)
-	conn.last = strings.clone(engine.embed_error(conn.embed))
+	conn.last = string(strings.clone_to_cstring(engine.embed_error(conn.embed)))
 	if len(conn.last) > 0 do return cstring(raw_data(conn.last))
 	// A dead handle has no connection to explain itself, so the reason is the one
 	// the misuse path kept.
@@ -299,6 +321,7 @@ miraidb_finalize :: proc "c" (handle: rawptr) {
 	if stmt.conn != nil do delete_key(&stmt.conn.statements, handle)
 	engine.handle_forget(handle)
 	engine.embed_finalize(stmt.embed)
+	capi_texts_free(stmt)
 	free(stmt)
 }
 
@@ -310,6 +333,7 @@ miraidb_reset :: proc "c" (handle: rawptr) {
 		set_misuse("statement handle is closed")
 		return
 	}
+	capi_texts_free(stmt)
 	engine.embed_reset(stmt.embed)
 }
 
@@ -371,6 +395,7 @@ miraidb_step :: proc "c" (handle: rawptr) -> c.int {
 	context = engine.oom_context()
 	stmt := capi_stmt(handle)
 	if stmt == nil do return MIRAIDB_MISUSE
+	capi_texts_free(stmt)
 	has_row, err := engine.embed_step(stmt.embed)
 	defer engine.error_free(&err)
 	if err.kind != .None do return MIRAIDB_ERROR
@@ -400,7 +425,7 @@ miraidb_column_name :: proc "c" (handle: rawptr, index: c.int) -> cstring {
 	if stmt == nil do return ""
 	name := engine.embed_column_name(stmt.embed, int(index))
 	if len(name) == 0 do return ""
-	return cstring(raw_data(name))
+	return capi_text(stmt, name)
 }
 
 @(export)
@@ -448,7 +473,7 @@ miraidb_column_text :: proc "c" (handle: rawptr, index: c.int) -> cstring {
 	if stmt == nil do return ""
 	text := engine.embed_column_text(stmt.embed, int(index))
 	if len(text) == 0 do return ""
-	return cstring(raw_data(text))
+	return capi_text(stmt, text)
 }
 
 @(export)

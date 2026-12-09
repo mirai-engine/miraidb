@@ -321,7 +321,10 @@ blob_of :: proc(handle: rawptr) -> ^Blob {
 @(private)
 set_error :: proc(db: ^Database, text: string) {
 	if db == nil do return
-	copy := strings.clone(text)
+	// Kept with its terminator: sqlite3_errmsg hands its bytes out as a C
+	// string. A plain clone has none, and read on into whatever the heap left
+	// after it.
+	copy := string(strings.clone_to_cstring(text))
 	delete(db.last_error)
 	db.last_error = copy
 	// sqlite3_errmsg reads the connection, so a refusal this layer makes on its
@@ -672,7 +675,7 @@ sqlite3_errmsg :: proc "c" (handle: rawptr) -> cstring {
 	if db == nil do return "out of memory"
 	if db.conn == nil do return cstring(raw_data(db.last_error))
 	delete(db.last_error)
-	db.last_error = strings.clone(engine.embed_error(db.conn))
+	db.last_error = string(strings.clone_to_cstring(engine.embed_error(db.conn)))
 	// SQLite names success too: errmsg after a call that worked is "not an
 	// error", and after a step the code it answered.
 	if len(db.last_error) == 0 {
