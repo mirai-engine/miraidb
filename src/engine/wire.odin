@@ -174,15 +174,29 @@ wire_decode_error :: proc(data: []u8, alloc: mem.Allocator) -> (Error, bool) {
 
 // --- Decoding --------------------------------------------------------------
 
-wire_read_values :: proc(r: ^Byte_Reader, alloc: mem.Allocator) -> []Value {
+// wire_read_count reads how many items follow, refusing a count the bytes left
+// cannot hold (each item takes at least one): a message that is not what it
+// claims, a server's error read as a result, used to allocate and loop on
+// billions of empty items for minutes.
+@(private)
+wire_read_count :: proc(r: ^Byte_Reader) -> int {
 	count := int(br_read_u32(r))
+	if r.bad || count > len(r.data) - r.pos {
+		r.bad = true
+		return 0
+	}
+	return count
+}
+
+wire_read_values :: proc(r: ^Byte_Reader, alloc: mem.Allocator) -> []Value {
+	count := wire_read_count(r)
 	values := make([]Value, count, alloc)
 	for i in 0 ..< count do values[i] = value_decode(r, alloc)
 	return values
 }
 
 wire_read_rows :: proc(r: ^Byte_Reader, alloc: mem.Allocator) -> [][]Value {
-	count := int(br_read_u32(r))
+	count := wire_read_count(r)
 	rows := make([][]Value, count, alloc)
 	for i in 0 ..< count do rows[i] = wire_read_values(r, alloc)
 	return rows
@@ -191,6 +205,9 @@ wire_read_rows :: proc(r: ^Byte_Reader, alloc: mem.Allocator) -> [][]Value {
 // wire_decode_result parses a RESULT message. The caller owns the rows.
 wire_decode_result :: proc(data: []u8, alloc: mem.Allocator) -> (Sql_Result, Error) {
 	if len(data) < 4 do return {}, errf(.Invalid_Argument, "truncated message")
+	// An error answers with its own message, which is the caller's error.
+	if refused, is_error := wire_decode_error(data, alloc); is_error do return {}, refused
+	if wire_message_kind(data) != WIRE_RESULT do return {}, errf(.Invalid_Argument, "not a result message")
 	r: Byte_Reader
 	br_init(&r, data[4:])
 	result := Sql_Result {
@@ -199,7 +216,7 @@ wire_decode_result :: proc(data: []u8, alloc: mem.Allocator) -> (Sql_Result, Err
 		affected   = int(br_read_u32(&r)),
 		kind       = Sql_Result_Kind(br_read_u32(&r)),
 	}
-	column_count := int(br_read_u32(&r))
+	column_count := wire_read_count(&r)
 	result.columns = make([]string, column_count, alloc)
 	for i in 0 ..< column_count do result.columns[i] = br_read_string(&r, alloc)
 	result.rows = wire_read_rows(&r, alloc)
