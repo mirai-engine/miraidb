@@ -59,8 +59,8 @@ sql_text_of :: proc(tx: ^Tx, name: string) -> (string, bool) {
 sql_text_set :: proc(tx: ^Tx, name, text: string) -> Error {
 	// The engine's own rows are not the program's changes: changes() and
 	// total_changes() do not count them.
-	saved_last, saved_total := tx.store.last_changes, tx.store.total_changes
-	defer tx.store.last_changes, tx.store.total_changes = saved_last, saved_total
+	saved_last, saved_total := tx_session(tx).last_changes, tx_session(tx).total_changes
+	defer tx_session(tx).last_changes, tx_session(tx).total_changes = saved_last, saved_total
 	if tx_table_probe(tx, SQL_TEXT_TABLE) == nil {
 		created, create_err := sql_execute_in_tx(tx, "CREATE TABLE _sqlite_sql (name TEXT PRIMARY KEY NOT NULL, sql TEXT NOT NULL)")
 		if create_err.kind != .None do return create_err
@@ -80,8 +80,8 @@ sql_text_set :: proc(tx: ^Tx, name, text: string) -> Error {
 sql_text_forget :: proc(tx: ^Tx, name: string) -> Error {
 	// The engine's own rows are not the program's changes: changes() and
 	// total_changes() do not count them.
-	saved_last, saved_total := tx.store.last_changes, tx.store.total_changes
-	defer tx.store.last_changes, tx.store.total_changes = saved_last, saved_total
+	saved_last, saved_total := tx_session(tx).last_changes, tx_session(tx).total_changes
+	defer tx_session(tx).last_changes, tx_session(tx).total_changes = saved_last, saved_total
 	if tx_table_probe(tx, SQL_TEXT_TABLE) == nil do return ERROR_NONE
 	result, err := sql_execute_in_tx_params(tx, "DELETE FROM _sqlite_sql WHERE name = ?", []Value{value_string(name)})
 	if err.kind != .None do return err

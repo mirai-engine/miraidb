@@ -403,7 +403,6 @@ sqlite_share_refresh :: proc(conn: ^Embed_Conn, attempt := 0) -> Error {
 	}
 	// What the connection set for itself stays; the content is the file's.
 	foreign_keys_off, sqlite_rules := store.foreign_keys_off, store.sqlite_rules
-	last_changes, total_changes, last_row_id := store.last_changes, store.total_changes, store.last_row_id
 	// Most commits change a table or two: those are reloaded, and the store
 	// keeps the rest. Anything else (a schema change, a file this cannot hash)
 	// reads the whole file again, as before.
@@ -453,7 +452,6 @@ sqlite_share_refresh :: proc(conn: ^Embed_Conn, attempt := 0) -> Error {
 		sqlite_share_hashes_clear(conn)
 	}
 	store.foreign_keys_off, store.sqlite_rules = foreign_keys_off, sqlite_rules
-	store.last_changes, store.total_changes, store.last_row_id = last_changes, total_changes, last_row_id
 	if stale {
 		if shared {
 			sqlite_share_read_end(share)

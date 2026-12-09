@@ -120,11 +120,6 @@ Store :: struct {
 	commit_count:   u64,
 	query_count:    u64,
 	next_table_id: u32,
-	// last_changes and last_row_id answer changes() and last_insert_rowid():
-	// the row count of the last mutation and the row id of the last insert.
-	last_changes:  i64,
-	last_row_id:   i64,
-	total_changes: i64,
 	path:          string,
 	// alloc is the allocator the store was opened with. A worker thread (the
 	// background compactor) has its own context, so it must allocate and free

@@ -995,8 +995,8 @@ header_value :: proc(tx: ^Tx, name: string) -> i64 {
 header_set :: proc(tx: ^Tx, name: string, value: i64) -> Error {
 	// The engine's own rows are not the program's changes: changes() and
 	// total_changes() do not count them.
-	saved_last, saved_total := tx.store.last_changes, tx.store.total_changes
-	defer tx.store.last_changes, tx.store.total_changes = saved_last, saved_total
+	saved_last, saved_total := tx_session(tx).last_changes, tx_session(tx).total_changes
+	defer tx_session(tx).last_changes, tx_session(tx).total_changes = saved_last, saved_total
 	if tx_table_probe(tx, HEADER_TABLE) == nil {
 		created, create_err := sql_execute_in_tx(tx, "CREATE TABLE _sqlite_header (name TEXT PRIMARY KEY NOT NULL, value INTEGER NOT NULL)")
 		if create_err.kind != .None do return create_err

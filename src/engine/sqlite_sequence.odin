@@ -106,8 +106,8 @@ sequence_set :: proc(tx: ^Tx, name: string, seq: i64, deleted := false) -> Error
 	// the table hands that value out.
 	recorded := deleted ? -writes.next_sequence : seq
 	// The write is data: logged, replayed, undone by a rollback.
-	saved_last, saved_total := tx.store.last_changes, tx.store.total_changes
-	defer tx.store.last_changes, tx.store.total_changes = saved_last, saved_total
+	saved_last, saved_total := tx_session(tx).last_changes, tx_session(tx).total_changes
+	defer tx_session(tx).last_changes, tx_session(tx).total_changes = saved_last, saved_total
 	if tx_table_probe(tx, SEQUENCE_TABLE) == nil {
 		created, create_err := sql_execute_in_tx(tx, "CREATE TABLE _sqlite_sequence (name TEXT PRIMARY KEY NOT NULL, seq INTEGER NOT NULL)")
 		if create_err.kind != .None do return create_err
@@ -216,7 +216,7 @@ sqlite_sequence_write :: proc(tx: ^Tx, statement: Statement, params: []Value) ->
 			affected += 1
 		}
 	}
-	tx.store.last_changes = i64(affected)
-	tx.store.total_changes += i64(affected)
+	tx_session(tx).last_changes = i64(affected)
+	tx_session(tx).total_changes += i64(affected)
 	return Sql_Result{kind = .Affected, affected = affected, commit_seq = tx.store.commit_seq}, ERROR_NONE
 }

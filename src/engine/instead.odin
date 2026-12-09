@@ -169,7 +169,7 @@ view_write :: proc(tx: ^Tx, name: string, statement: Statement, params: []Value)
 			if err := returning_append(tx, &result, &returned, returning, view, new_row); err.kind != .None do return {}, err
 		}
 	}
-	tx.store.last_changes = 0
+	tx_session(tx).last_changes = 0
 	if returning != nil {
 		if prepare_err := returning_prepare(&result, returning, view); prepare_err.kind != .None do return {}, prepare_err
 		result.rows = returned[:]

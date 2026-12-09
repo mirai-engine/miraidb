@@ -523,13 +523,13 @@ sql_exec_insert :: proc(tx: ^Tx, stmt: Insert_Stmt, params: []Value) -> (Sql_Res
 		// last_insert_rowid reports the INTEGER PRIMARY KEY when there is one,
 		// and the internal row id otherwise. The staged row carries the key the
 		// engine assigned, which the proposed values may not.
-		tx.store.last_row_id = i64(row_id)
+		tx_session(tx).last_row_id = i64(row_id)
 		if len(table.schema.primary_key) == 1 {
 			pk := table.schema.primary_key[0]
 			if staged, exists := tx_get(tx, stmt.table, row_id); exists {
 				if pk < len(staged.values) && table.schema.columns[pk].type.kind == .Int {
 					if pk_value, pk_ok := value_to_i64(staged.values[pk]); pk_ok {
-						tx.store.last_row_id = pk_value
+						tx_session(tx).last_row_id = pk_value
 					}
 				}
 			}
@@ -560,8 +560,8 @@ sql_exec_insert :: proc(tx: ^Tx, stmt: Insert_Stmt, params: []Value) -> (Sql_Res
 		result.rows = returned[:]
 	}
 	if counts_changes(stmt.table) {
-		tx.store.last_changes = i64(result.affected)
-		tx.store.total_changes += i64(result.affected)
+		tx_session(tx).last_changes = i64(result.affected)
+		tx_session(tx).total_changes += i64(result.affected)
 	}
 	return result, ERROR_NONE
 }
@@ -794,8 +794,8 @@ sql_exec_merge :: proc(tx: ^Tx, stmt: Merge_Stmt, params: []Value) -> (Sql_Resul
 		affected += 1
 	}
 	if counts_changes(stmt.target) {
-		tx.store.last_changes = i64(affected)
-		tx.store.total_changes += i64(affected)
+		tx_session(tx).last_changes = i64(affected)
+		tx_session(tx).total_changes += i64(affected)
 	}
 	return Sql_Result{kind = .Affected, affected = affected, commit_seq = tx.store.commit_seq}, ERROR_NONE
 }
@@ -990,8 +990,8 @@ sql_exec_update :: proc(tx: ^Tx, stmt: Update_Stmt, params: []Value) -> (Sql_Res
 	}
 	result.affected = affected
 	if counts_changes(stmt.table) {
-		tx.store.last_changes = i64(affected)
-		tx.store.total_changes += i64(affected)
+		tx_session(tx).last_changes = i64(affected)
+		tx_session(tx).total_changes += i64(affected)
 	}
 	if stmt.returning != nil {
 		if prepare_err := returning_prepare(&result, stmt.returning, table); prepare_err.kind != .None do return {}, prepare_err
@@ -1081,8 +1081,8 @@ sql_exec_delete :: proc(tx: ^Tx, stmt: Delete_Stmt, params: []Value) -> (Sql_Res
 	}
 	result.affected = affected
 	if counts_changes(stmt.table) {
-		tx.store.last_changes = i64(affected)
-		tx.store.total_changes += i64(affected)
+		tx_session(tx).last_changes = i64(affected)
+		tx_session(tx).total_changes += i64(affected)
 	}
 	if stmt.returning != nil {
 		if prepare_err := returning_prepare(&result, stmt.returning, table); prepare_err.kind != .None do return {}, prepare_err

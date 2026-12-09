@@ -309,9 +309,9 @@ host_init :: proc(store: ^Store) -> ^Host {
 	error_drop(host_replay_extensions(host))
 	// Setup writes through the SQL path; those are not user changes, so the
 	// counters changes()/total_changes() report start clean.
-	store.last_changes = 0
-	store.last_row_id = 0
-	store.total_changes = 0
+	store.default_session.last_changes = 0
+	store.default_session.last_row_id = 0
+	store.default_session.total_changes = 0
 	return host
 }
 

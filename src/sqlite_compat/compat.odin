@@ -1566,7 +1566,7 @@ sqlite3_last_insert_rowid :: proc "c" (handle: rawptr) -> c.longlong {
 	context = engine.oom_context()
 	db := db_of(handle)
 	if db == nil do return 0
-	return c.longlong(db.conn.store.last_row_id)
+	return c.longlong(db.conn.session.last_row_id)
 }
 
 @(export)
@@ -1574,7 +1574,7 @@ sqlite3_set_last_insert_rowid :: proc "c" (handle: rawptr, rowid: c.longlong) {
 	context = engine.oom_context()
 	db := db_of(handle)
 	if db == nil do return
-	db.conn.store.last_row_id = i64(rowid)
+	db.conn.session.last_row_id = i64(rowid)
 }
 
 @(export)
@@ -1592,7 +1592,7 @@ sqlite3_total_changes64 :: proc "c" (handle: rawptr) -> c.longlong {
 	context = engine.oom_context()
 	db := db_of(handle)
 	if db == nil do return 0
-	return c.longlong(db.conn.store.total_changes)
+	return c.longlong(db.conn.session.total_changes)
 }
 
 // sqlite3_get_autocommit is 0 while a BEGIN or a SAVEPOINT holds a transaction

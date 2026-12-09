@@ -700,13 +700,13 @@ eval_call_builtin :: proc(ctx: ^Eval_Ctx, call: Call_Expr, lowered: string, disp
 		return value_string(strings.clone(strings.to_string(builder))), ERROR_NONE
 	case "changes":
 		if len(args) != 0 do return {}, errf(.Invalid_Argument, "changes() takes no arguments")
-		return value_int(ctx.tx.store.last_changes), ERROR_NONE
+		return value_int(tx_session(ctx.tx).last_changes), ERROR_NONE
 	case "last_insert_rowid":
 		if len(args) != 0 do return {}, errf(.Invalid_Argument, "last_insert_rowid() takes no arguments")
-		return value_int(ctx.tx.store.last_row_id), ERROR_NONE
+		return value_int(tx_session(ctx.tx).last_row_id), ERROR_NONE
 	case "total_changes":
 		if len(args) != 0 do return {}, errf(.Invalid_Argument, "total_changes() takes no arguments")
-		return value_int(ctx.tx.store.total_changes), ERROR_NONE
+		return value_int(tx_session(ctx.tx).total_changes), ERROR_NONE
 	case "log", "log10", "log2", "exp", "sin", "cos", "tan", "asin", "acos", "atan", "degrees", "radians", "trunc":
 		if len(args) != 1 do return {}, errf(.Invalid_Argument, "%s() takes one argument", call.name)
 		if args[0].kind == .Null do return value_null(), ERROR_NONE

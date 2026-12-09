@@ -138,8 +138,8 @@ sql_rename_column_refs :: proc(tx: ^Tx, text, table, from, to: string, own: bool
 // alter_follow_rename_table moves the triggers of a renamed table and
 // rewrites the views and trigger bodies that read it.
 alter_follow_rename_table :: proc(tx: ^Tx, from, to: string) -> Error {
-	saved_last, saved_total := tx.store.last_changes, tx.store.total_changes
-	defer tx.store.last_changes, tx.store.total_changes = saved_last, saved_total
+	saved_last, saved_total := tx_session(tx).last_changes, tx_session(tx).total_changes
+	defer tx_session(tx).last_changes, tx_session(tx).total_changes = saved_last, saved_total
 	for trigger in tx_triggers(tx, context.temp_allocator) {
 		table_name := strings.equal_fold(trigger.table, from) ? to : trigger.table
 		body := sql_rename_table_refs(trigger.body, from, to, context.temp_allocator)
@@ -166,8 +166,8 @@ alter_follow_rename_table :: proc(tx: ^Tx, from, to: string) -> Error {
 // alter_follow_rename_column rewrites the trigger bodies, UPDATE OF lists and
 // views that name a renamed column.
 alter_follow_rename_column :: proc(tx: ^Tx, table, from, to: string) -> Error {
-	saved_last, saved_total := tx.store.last_changes, tx.store.total_changes
-	defer tx.store.last_changes, tx.store.total_changes = saved_last, saved_total
+	saved_last, saved_total := tx_session(tx).last_changes, tx_session(tx).total_changes
+	defer tx_session(tx).last_changes, tx_session(tx).total_changes = saved_last, saved_total
 	// A trigger catalog from before UPDATE OF gains its column first.
 	if tx_table_probe(tx, TRIGGER_TABLE) != nil {
 		if ensure_err := trigger_ensure(tx); ensure_err.kind != .None do return ensure_err

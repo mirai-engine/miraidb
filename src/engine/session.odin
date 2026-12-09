@@ -27,6 +27,14 @@ Session :: struct {
 	owner:     u64,
 	// variables are its SET values, by lowercased name.
 	variables: map[string]Value,
+	// The counters answer changes(), last_insert_rowid() and total_changes():
+	// the rows the connection's last INSERT, UPDATE or DELETE changed, the row
+	// id of its last insert, and every row it changed since it opened. In
+	// SQLite they are the connection's, so another connection's write leaves
+	// them as they were.
+	last_changes:  i64,
+	last_row_id:   i64,
+	total_changes: i64,
 }
 
 // session_init makes a session on a store. A front embeds it in its

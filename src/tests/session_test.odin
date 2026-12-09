@@ -77,3 +77,33 @@ test_two_connections_keep_their_own_identity_and_variables :: proc(t: ^testing.T
 	db.host_client_disconnect(host, 1)
 	db.host_client_disconnect(host, 2)
 }
+
+// changes(), last_insert_rowid() and total_changes() are the connection's (A5),
+// as in SQLite: another connection's write to the same store leaves them as
+// they were. They used to live on the store, so b's insert changed what a read.
+@(test)
+test_two_connections_keep_their_own_change_counters :: proc(t: ^testing.T) {
+	a, err := db.embed_open(":memory:", {})
+	if !testing.expectf(t, db.error_ok(err), "open: %s", err.message) do return
+	defer db.embed_close(a)
+	b := db.embed_wrap(a.store)
+	defer db.embed_close(b)
+	ask :: proc(t: ^testing.T, conn: ^db.Embed_Conn, sql: string) -> i64 {
+		stmt := db.embed_prepare(conn, sql)
+		if !testing.expect(t, stmt != nil) do return -1
+		defer db.embed_finalize(stmt)
+		has_row, step_err := db.embed_step(stmt)
+		if !testing.expect(t, db.error_ok(step_err) && has_row) do return -1
+		return db.embed_column_int(stmt, 0)
+	}
+	testing.expect(t, db.error_ok(db.embed_exec(a, "CREATE TABLE t (id INTEGER PRIMARY KEY, v INT)")))
+	testing.expect(t, db.error_ok(db.embed_exec(a, "INSERT INTO t (id, v) VALUES (7, 1), (8, 1)")))
+	testing.expect(t, db.error_ok(db.embed_exec(b, "INSERT INTO t (id, v) VALUES (20, 2)")))
+	testing.expect(t, db.error_ok(db.embed_exec(b, "UPDATE t SET v = 3")))
+	testing.expect_value(t, ask(t, a, "SELECT changes()"), 2)
+	testing.expect_value(t, ask(t, a, "SELECT last_insert_rowid()"), 8)
+	testing.expect_value(t, ask(t, a, "SELECT total_changes()"), 2)
+	testing.expect_value(t, ask(t, b, "SELECT changes()"), 3)
+	testing.expect_value(t, ask(t, b, "SELECT last_insert_rowid()"), 20)
+	testing.expect_value(t, ask(t, b, "SELECT total_changes()"), 4)
+}
