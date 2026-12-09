@@ -267,6 +267,9 @@ def build_gates(args: argparse.Namespace) -> list[Gate]:
     # What recomputes a commit's changes instead of reading them, held to a
     # baseline that only goes down (A3).
     gates.append(Gate("change consumers", [sys.executable, "scripts/change_consumers.py"]))
+    # A connection's state that lives outside its session (the Store, the
+    # fronts' own structs), held to a baseline that only goes down (A5).
+    gates.append(Gate("session state", [sys.executable, "scripts/session_state.py"]))
     return gates
 
 

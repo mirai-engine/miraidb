@@ -91,6 +91,7 @@ normative description of the invariants; the code follows it.
 | `foreign.odin` | Foreign key enforcement (`integrity.odin` for the integrity check) |
 | `policies.odin` | Row-level security |
 | `roles.odin` | Roles and permissions |
+| `session.odin` | One connection's state, which every front holds one of and every transaction runs in (A5): the fields move into it from the Store and the fronts, counted by `scripts/session_state.py` |
 | `fts.odin` | Full-text search over a shadow inverted index |
 | `vtab.odin` | Virtual tables a program implements |
 | `system_tables.odin` | System tables over the live schema |

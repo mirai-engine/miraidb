@@ -69,6 +69,10 @@ Cached_Expression :: struct {
 }
 
 Store :: struct {
+	// default_session is the session of the calls that come with no connection
+	// (session.odin): the engine's own reads, and the tests and tools that run
+	// SQL on a store.
+	default_session: Session,
 	// recursion_limit, when set, lowers the steps a WITH RECURSIVE may take
 	// below RECURSION_LIMIT for this store alone.
 	recursion_limit: int,
@@ -439,6 +443,7 @@ store_open :: proc(path: string, options: Store_Options) -> (^Store, Error) {
 		open_path = ""
 	}
 	store := new(Store)
+	session_init(&store.default_session, store)
 	store.alloc = context.allocator
 	store.tables = make(map[string]^Table)
 	store.attached = make(map[string]^Store)

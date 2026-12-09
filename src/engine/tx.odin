@@ -15,6 +15,10 @@ import "base:intrinsics"
 // nothing reaches the committed state (or the log) until commit succeeds.
 Tx :: struct {
 	store:     ^Store,
+	// session is the connection the transaction runs in (session.odin, A5);
+	// nil for one begun without a connection, which tx_session answers with
+	// the store's own.
+	session:   ^Session,
 	active:    bool,
 	read_only: bool,
 	// temp_only is a write transaction on a read-only store: it writes TEMP tables
@@ -620,7 +624,14 @@ tx_arena_give :: proc(store: ^Store, arena: ^virtual.Arena) {
 }
 
 tx_begin_write :: proc(store: ^Store) -> ^Tx {
+	return tx_begin_write_in(&store.default_session)
+}
+
+// tx_begin_write_in begins a write transaction in a connection's session.
+tx_begin_write_in :: proc(session: ^Session) -> ^Tx {
+	store := session.store
 	tx := new(Tx)
+	tx.session = session
 	// A read-only store writes its TEMP tables: every write path asks
 	// tx_write_refused, which refuses any other table with the read error.
 	tx.temp_only = store.read_only
@@ -644,7 +655,14 @@ tx_begin_write :: proc(store: ^Store) -> ^Tx {
 }
 
 tx_begin_read :: proc(store: ^Store) -> ^Tx {
+	return tx_begin_read_in(&store.default_session)
+}
+
+// tx_begin_read_in begins a read transaction in a connection's session.
+tx_begin_read_in :: proc(session: ^Session) -> ^Tx {
+	store := session.store
 	tx := new(Tx)
+	tx.session = session
 	tx.store = store
 	tx.active = true
 	tx.read_only = true

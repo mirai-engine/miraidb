@@ -57,6 +57,9 @@ Embed_Statement :: struct {
 
 Embed_Conn :: struct {
 	store:      ^Store,
+	// session is this connection's (session.odin, A5): its transactions run
+	// in it.
+	session:    Session,
 	owns_store: bool,
 	last_error: Error,
 	// changes is the rows the most recent statement affected, whichever way it
@@ -137,6 +140,7 @@ embed_open :: proc(path: string, options := Store_Options{persistent = true, cre
 		store = opened
 	}
 	conn.store = store
+	session_init(&conn.session, conn.store)
 	conn.owns_store = true
 	if len(store.sqlite_mirror) > 0 do sqlite_share_join(conn, path)
 	return conn, ERROR_NONE
@@ -153,6 +157,7 @@ embed_open_sqlite :: proc(conn: ^Embed_Conn, path: string) -> (^Embed_Conn, Erro
 		if open_err.kind != .None do return nil, open_err
 		store_set_sqlite_mirror(opened, path)
 		conn.store = opened
+		session_init(&conn.session, conn.store)
 		conn.owns_store = true
 		return conn, ERROR_NONE
 	}
@@ -168,6 +173,7 @@ embed_open_sqlite :: proc(conn: ^Embed_Conn, path: string) -> (^Embed_Conn, Erro
 	// The file stays the user's database: every commit mirrors back to it.
 	store_set_sqlite_mirror(opened, path)
 	conn.store = opened
+	session_init(&conn.session, conn.store)
 	conn.owns_store = true
 	// The tables as this read found them: the first catch-up after another
 	// connection's commit reloads only what that commit changed.
@@ -198,6 +204,7 @@ embed_set_busy_handler :: proc(conn: ^Embed_Conn, handler: Busy_Handler, user: r
 embed_wrap :: proc(store: ^Store) -> ^Embed_Conn {
 	conn := new(Embed_Conn)
 	conn.store = store
+	session_init(&conn.session, conn.store)
 	return conn
 }
 
@@ -213,6 +220,7 @@ embed_close :: proc(conn: ^Embed_Conn) {
 		store_close(conn.store)
 	}
 	error_free(&conn.last_error)
+	session_destroy(&conn.session)
 	free(conn)
 }
 
@@ -349,7 +357,7 @@ embed_authorize :: proc(conn: ^Embed_Conn, prepared: ^Stmt_Prepared) -> Error {
 	if prepared.is_pragma do return embed_authorize_only(conn, prepared)
 	tx := embed_current_tx(conn)
 	own := tx == nil
-	if own do tx = tx_begin_read(conn.store)
+	if own do tx = tx_begin_read_in(&conn.session)
 	defer if own do tx_end(tx)
 	if resolve_err := sql_resolve_names(tx, &prepared.query.statement, arena_allocator_guarded(&prepared.query.arena)); resolve_err.kind != .None do return resolve_err
 	if conn.store.hooks.authorizer == nil do return ERROR_NONE
@@ -363,7 +371,7 @@ embed_authorize_only :: proc(conn: ^Embed_Conn, prepared: ^Stmt_Prepared) -> Err
 	if conn.store.hooks.authorizer == nil do return ERROR_NONE
 	tx := embed_current_tx(conn)
 	own := tx == nil
-	if own do tx = tx_begin_read(conn.store)
+	if own do tx = tx_begin_read_in(&conn.session)
 	defer if own do tx_end(tx)
 	ignored, err := sql_authorize(conn.store, tx, prepared)
 	prepared.ignored = ignored
@@ -394,7 +402,7 @@ embed_run_statement :: proc(conn: ^Embed_Conn, prepared: ^Stmt_Prepared, params:
 		#partial switch stmt in prepared.query.statement {
 		case Begin_Stmt:
 			if conn.tx != nil do return {}, errf(.Sql_Not_A_Query, "cannot start a transaction within a transaction")
-			conn.tx = tx_begin_write(conn.store)
+			conn.tx = tx_begin_write_in(&conn.session)
 			conn.savepoint_began = false
 			return ack(conn)
 		case Commit_Stmt:
@@ -413,7 +421,7 @@ embed_run_statement :: proc(conn: ^Embed_Conn, prepared: ^Stmt_Prepared, params:
 			switch stmt.kind {
 			case .Set:
 				if conn.tx == nil {
-					conn.tx = tx_begin_write(conn.store)
+					conn.tx = tx_begin_write_in(&conn.session)
 					conn.savepoint_began = true
 				}
 				if err := tx_savepoint(conn.tx, stmt.name); err.kind != .None do return {}, err
@@ -647,7 +655,7 @@ embed_column_origins :: proc(stmt: ^Embed_Statement, alloc := context.allocator)
 	if stmt == nil || stmt.prepared == nil || stmt.prepared.is_pragma do return nil
 	tx := stmt.conn.tx
 	own := tx == nil
-	if own do tx = tx_begin_read(stmt.conn.store)
+	if own do tx = tx_begin_read_in(&stmt.conn.session)
 	defer if own do tx_end(tx)
 	origins, ok := sql_describe_origins(tx, stmt.prepared.query.statement, alloc)
 	if !ok do return nil
