@@ -26,6 +26,8 @@ import sqlite_abi_collations
 import sqlite_abi_database
 import sqlite_abi_semantics
 import sqlite_abi_hooks
+import sqlite_abi_memory
+import sqlite_abi_uri
 import sqlite_abi_values
 import sqlite_abi_vtab
 
@@ -408,6 +410,9 @@ def observe(lib) -> dict[str, object]:
     sqlite_abi_values.observe(lib, seen)
     sqlite_abi_vtab.observe(lib, seen)
     sqlite_abi_database.observe(lib, seen)
+    sqlite_abi_memory.observe(lib, seen)
+    sqlite_abi_memory.observe_mutexes(lib, seen)
+    sqlite_abi_uri.observe(lib, seen)
     sqlite_abi_semantics.observe(lib, seen)
 
     seen["errstr"] = [lib.sqlite3_errstr(code) for code in (*range(0, 30), 100, 101, 516, 19 | 8 << 8, 9999)]

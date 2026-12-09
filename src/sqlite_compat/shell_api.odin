@@ -110,22 +110,28 @@ sqlite3_config :: proc "c" (op: c.int, #c_vararg args: ..any) -> c.int {
 }
 
 // sqlite3_status64 reports the library's memory and page-cache counters:
-// the engine keeps none of SQLite's, so each is zero.
+// SQLITE_STATUS_MEMORY_USED (0) is the engine's counted heap (A6); the
+// engine keeps none of the others, so each is zero.
 @(export)
 sqlite3_status64 :: proc "c" (op: c.int, current: ^i64, highwater: ^i64, reset: c.int) -> c.int {
 	if op < 0 || op > 9 do return SQLITE_MISUSE
-	if current != nil do current^ = 0
-	if highwater != nil do highwater^ = 0
+	used, peak: i64
+	if op == SQLITE_STATUS_MEMORY_USED do used, peak = engine.memory_used(), engine.memory_highwater(reset != 0)
+	if current != nil do current^ = used
+	if highwater != nil do highwater^ = peak
 	return SQLITE_OK
 }
 
 @(export)
 sqlite3_status :: proc "c" (op: c.int, current: ^c.int, highwater: ^c.int, reset: c.int) -> c.int {
-	if op < 0 || op > 9 do return SQLITE_MISUSE
-	if current != nil do current^ = 0
-	if highwater != nil do highwater^ = 0
+	used, peak: i64
+	if rc := sqlite3_status64(op, &used, &peak, reset); rc != SQLITE_OK do return rc
+	if current != nil do current^ = c.int(used)
+	if highwater != nil do highwater^ = c.int(peak)
 	return SQLITE_OK
 }
+
+SQLITE_STATUS_MEMORY_USED :: 0
 
 // sqlite3_db_status reports a connection's lookaside, cache and statement
 // counters, which SQLite keeps and the engine does not: zero, SQLITE_OK.
@@ -577,13 +583,6 @@ sqlite3_table_column_metadata :: proc "c" (
 	if primary_key != nil do primary_key^ = meta.primary_key ? 1 : 0
 	if auto_increment != nil do auto_increment^ = meta.auto_increment ? 1 : 0
 	return SQLITE_OK
-}
-
-// sqlite3_filename_database is the database file a filename names. The
-// filenames the facade hands to a VFS are plain paths, so it is the path.
-@(export)
-sqlite3_filename_database :: proc "c" (filename: cstring) -> cstring {
-	return filename
 }
 
 // --- Windows text ---------------------------------------------------------------

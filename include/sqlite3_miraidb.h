@@ -695,8 +695,9 @@ char        *sqlite3_str_value(sqlite3_str *s);
 /* What SQLite's command-line shell links besides the statement loop. A value
 ** from sqlite3_column_value lives until the statement steps, resets or is
 ** finalized; sqlite3_result_str takes the text with SQLITE_COPY (0),
-** SQLITE_XFER (1) or SQLITE_FINISH (2). The status counters SQLite keeps for
-** its page cache and lookaside are zero here, sqlite3_config accepts every
+** SQLITE_XFER (1) or SQLITE_FINISH (2). SQLITE_STATUS_MEMORY_USED is the
+** engine's counted heap; the counters SQLite keeps for its page cache and
+** lookaside are zero here, sqlite3_config accepts every
 ** option it knows, and sqlite3_file_control answers SQLITE_FCNTL_DATA_VERSION
 ** and SQLITE_NOTFOUND for the rest. The default VFS names the system and
 ** opens no file: the engine's files are its own. */
@@ -713,6 +714,25 @@ int           sqlite3_file_control(sqlite3 *db, const char *schema, int op, void
 int           sqlite3_test_control(int op, ...);
 void          sqlite3_reset_auto_extension(void);
 int           sqlite3_keyword_count(void);
+
+/* Memory (A6). The engine counts what it holds on its heap, for the whole
+** process as SQLite does: sqlite3_memory_used and sqlite3_memory_highwater
+** read it. Past the soft limit what the open databases keep and nothing holds
+** is released; past the hard one an allocation is refused and the statement
+** answers SQLITE_NOMEM. A negative limit only asks for the current one.
+** sqlite3_release_memory answers the bytes it gave back (SQLite built without
+** SQLITE_ENABLE_MEMORY_MANAGEMENT answers zero); sqlite3_memory_alarm is the
+** deprecated no-op. sqlite3_is_interrupted reports an interrupt the
+** connection's next statement has not cleared yet. */
+sqlite3_int64 sqlite3_memory_used(void);
+sqlite3_int64 sqlite3_memory_highwater(int reset);
+sqlite3_int64 sqlite3_soft_heap_limit64(sqlite3_int64 limit);
+void          sqlite3_soft_heap_limit(int limit);
+sqlite3_int64 sqlite3_hard_heap_limit64(sqlite3_int64 limit);
+int           sqlite3_release_memory(int wanted);
+int           sqlite3_db_release_memory(sqlite3 *db);
+int           sqlite3_memory_alarm(void (*callback)(void *arg, sqlite3_int64 used, int size), void *arg, sqlite3_int64 threshold);
+int           sqlite3_is_interrupted(sqlite3 *db);
 int           sqlite3_keyword_name(int index, const char **name, int *length);
 int           sqlite3_keyword_check(const char *text, int n);
 void          sqlite3_randomness(int n, void *buffer);
@@ -727,6 +747,37 @@ int           sqlite3_table_column_metadata(sqlite3 *db, const char *schema, con
                                             const char **decltype, const char **collation, int *not_null,
                                             int *primary_key, int *auto_increment);
 const char   *sqlite3_filename_database(const char *filename);
+
+/* Filenames as SQLite lays them out for a VFS (A6, S8): the name, then the
+** URI's parameters as keys and values, then the journal's and the WAL's
+** names. sqlite3_db_filename answers one, so a program reads the parameters
+** of the URI it opened; sqlite3_create_filename makes one, which
+** sqlite3_free_filename frees. The engine opens its files through no VFS:
+** sqlite3_database_file_object answers NULL. */
+const char   *sqlite3_create_filename(const char *database, const char *journal, const char *wal, int count, const char **params);
+void          sqlite3_free_filename(const char *filename);
+const char   *sqlite3_filename_journal(const char *filename);
+const char   *sqlite3_filename_wal(const char *filename);
+const char   *sqlite3_uri_parameter(const char *filename, const char *key);
+const char   *sqlite3_uri_key(const char *filename, int index);
+int           sqlite3_uri_boolean(const char *filename, const char *key, int default_value);
+sqlite3_int64 sqlite3_uri_int64(const char *filename, const char *key, sqlite3_int64 default_value);
+void         *sqlite3_database_file_object(const char *filename);
+
+/* Mutexes, as a serialized build hands them out (S8): a dynamic one of either
+** kind (SQLITE_MUTEX_FAST, SQLITE_MUTEX_RECURSIVE) and the static ones by id,
+** the same one for an id every time. sqlite3_mutex_held answers as SQLite's
+** debugging build does. sqlite3_db_mutex is the connection's, for the program
+** to serialize its own use of it: the engine's statements do not take it. */
+typedef struct sqlite3_mutex sqlite3_mutex;
+sqlite3_mutex *sqlite3_mutex_alloc(int kind);
+void          sqlite3_mutex_free(sqlite3_mutex *mutex);
+void          sqlite3_mutex_enter(sqlite3_mutex *mutex);
+int           sqlite3_mutex_try(sqlite3_mutex *mutex);
+void          sqlite3_mutex_leave(sqlite3_mutex *mutex);
+int           sqlite3_mutex_held(sqlite3_mutex *mutex);
+int           sqlite3_mutex_notheld(sqlite3_mutex *mutex);
+sqlite3_mutex *sqlite3_db_mutex(sqlite3 *db);
 void         *sqlite3_win32_utf8_to_unicode(const char *text);
 
 #ifdef __cplusplus

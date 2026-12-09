@@ -60,6 +60,8 @@ SQLITE_NULL :: c.int(5)
 
 Database :: struct {
 	conn:         ^engine.Embed_Conn,
+	// mutex is sqlite3_db_mutex's (mutex.odin).
+	mutex:        Sqlite3_Mutex,
 	// clientdata is what sqlite3_set_clientdata keeps, by name; the strings
 	// are sqlite3_table_column_metadata's last answer (shell_api.odin).
 	clientdata:         map[string]Client_Data,
@@ -451,7 +453,7 @@ SQLITE_CANTOPEN_ISDIR :: c.int(14 | (2 << 8))
 // open_uri reads a `file:` URI as SQLite does: the path after an empty or
 // `localhost` authority, percent-decoded, and the mode its query asks for.
 @(private)
-open_uri :: proc(uri: string, flags: c.int) -> (path: string, out_flags: c.int, ok: bool) {
+open_uri :: proc(uri: string, flags: c.int) -> (path: string, out_flags: c.int, params: []string, ok: bool) {
 	out_flags = flags
 	rest := uri[len("file:"):]
 	query := ""
@@ -465,7 +467,7 @@ open_uri :: proc(uri: string, flags: c.int) -> (path: string, out_flags: c.int, 
 	if strings.has_prefix(rest, "//") {
 		authority_end := strings.index_byte(rest[2:], '/')
 		authority := authority_end < 0 ? rest[2:] : rest[2:2 + authority_end]
-		if authority != "" && !strings.equal_fold(authority, "localhost") do return "", flags, false
+		if authority != "" && !strings.equal_fold(authority, "localhost") do return "", flags, nil, false
 		rest = authority_end < 0 ? "" : rest[2 + authority_end:]
 	}
 	decoded := strings.builder_make(context.temp_allocator)
@@ -484,8 +486,13 @@ open_uri :: proc(uri: string, flags: c.int) -> (path: string, out_flags: c.int, 
 	when ODIN_OS == .Windows {
 		if len(path) >= 3 && path[0] == '/' && path[2] == ':' do path = path[1:]
 	}
+	// Every parameter is kept, decoded, for the filename SQLite lays out
+	// (sqlite3_uri_parameter reads it); mode also decides how to open.
+	kept := make([dynamic]string, 0, 4, context.temp_allocator)
 	for pair in strings.split(query, "&", context.temp_allocator) {
+		if len(pair) == 0 do continue
 		key, _, value := strings.partition(pair, "=")
+		append(&kept, uri_decode(key), uri_decode(value))
 		if key != "mode" do continue
 		mode := flags &~ (SQLITE_OPEN_READONLY | SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE)
 		switch value {
@@ -498,10 +505,27 @@ open_uri :: proc(uri: string, flags: c.int) -> (path: string, out_flags: c.int, 
 		case "memory":
 			out_flags = flags | SQLITE_OPEN_MEMORY
 		case:
-			return "", flags, false
+			return "", flags, nil, false
 		}
 	}
-	return path, out_flags, true
+	return path, out_flags, kept[:], true
+}
+
+// uri_decode undoes a URI's %XX escapes.
+@(private)
+uri_decode :: proc(text: string) -> string {
+	decoded := strings.builder_make(context.temp_allocator)
+	for i := 0; i < len(text); i += 1 {
+		if text[i] == '%' && i + 2 < len(text) {
+			if value, parsed := strconv.parse_int(text[i + 1:i + 3], 16); parsed {
+				strings.write_byte(&decoded, u8(value))
+				i += 2
+				continue
+			}
+		}
+		strings.write_byte(&decoded, text[i])
+	}
+	return strings.to_string(decoded)
 }
 
 // open_failed answers a failed open as SQLite does: a handle all the same,
@@ -513,7 +537,7 @@ open_failed :: proc(ppDb: ^rawptr, code: c.int, message: string) -> c.int {
 	db.last_code = code & 0xff
 	db.last_extended = code
 	db.last_error = string(strings.clone_to_cstring(message))
-	db.filename = strings.clone_to_cstring("")
+	db.filename = filename_make("", nil)
 	db.statements = make(map[rawptr]^Statement)
 	engine.handle_register(rawptr(db))
 	ppDb^ = rawptr(db)
@@ -539,10 +563,11 @@ open_database :: proc(filename: cstring, ppDb: ^rawptr, open_flags: c.int) -> c.
 	}
 	path := string(filename)
 	flags := open_flags
+	params: []string
 	if !engine.store_path_is_memory(path) && flags & SQLITE_OPEN_URI != 0 && strings.has_prefix(path, "file:") {
-		decoded, uri_flags, uri_ok := open_uri(path, flags)
+		decoded, uri_flags, uri_params, uri_ok := open_uri(path, flags)
 		if !uri_ok do return open_failed(ppDb, SQLITE_ERROR, "invalid uri")
-		path, flags = decoded, uri_flags
+		path, flags, params = decoded, uri_flags, uri_params
 		if flags & SQLITE_OPEN_MEMORY != 0 do path = ":memory:"
 	}
 	unable :: "unable to open database file"
@@ -579,13 +604,13 @@ open_database :: proc(filename: cstring, ppDb: ^rawptr, open_flags: c.int) -> c.
 	conn.store.default_session.foreign_keys_off = true
 	conn.store.sqlite_rules = true
 	db.in_memory = in_memory
-	db.filename = strings.clone_to_cstring("")
+	// The name is laid out as SQLite lays it out, with the URI's parameters
+	// after it (filename.odin).
+	name := ""
 	if !engine.store_path_is_memory(path) {
-		if absolute, abs_err := filepath.abs(path, context.temp_allocator); abs_err == nil {
-			delete(db.filename)
-			db.filename = strings.clone_to_cstring(absolute)
-		}
+		if absolute, abs_err := filepath.abs(path, context.temp_allocator); abs_err == nil do name = absolute
 	}
+	db.filename = filename_make(name, params)
 	db.statements = make(map[rawptr]^Statement)
 	engine.handle_register(rawptr(db))
 	ppDb^ = rawptr(db)
@@ -609,7 +634,7 @@ sqlite3_close :: proc "c" (handle: rawptr) -> c.int {
 	if db.conn == nil {
 		engine.handle_forget(rawptr(db))
 		delete(db.statements)
-		delete(db.filename)
+		filename_free(db.filename)
 		delete(db.last_error)
 		free(db)
 		return SQLITE_OK
@@ -642,7 +667,7 @@ sqlite3_close :: proc "c" (handle: rawptr) -> c.int {
 	// Every virtual table disconnects while the connection can still be named.
 	engine.store_vtab_close(db.conn.store)
 	delete(db.pending_declaration)
-	delete(db.filename)
+	filename_free(db.filename)
 	delete(db.attached_name)
 	engine.embed_close(db.conn)
 	delete(db.last_error)

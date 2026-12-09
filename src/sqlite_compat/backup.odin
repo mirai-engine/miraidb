@@ -102,8 +102,8 @@ sqlite3_deserialize :: proc "c" (handle: rawptr, schema: cstring, data: [^]u8, d
 	}
 	if flags & SQLITE_DESERIALIZE_READONLY != 0 do store.read_only = true
 	db.in_memory = true
-	delete(db.filename)
-	db.filename = strings.clone_to_cstring("")
+	filename_free(db.filename)
+	db.filename = filename_make("", nil)
 	return SQLITE_OK
 }
 
