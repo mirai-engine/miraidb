@@ -36,6 +36,9 @@ Session :: struct {
 	last_changes:  i64,
 	last_row_id:   i64,
 	total_changes: i64,
+	// hooks are the row-change, pre-update, commit, rollback and authorizer
+	// callbacks a program installs on its connection (hooks.odin).
+	hooks:         Session_Hooks,
 	// cancelled asks the connection's statement to stop at its next row
 	// (sqlite3_interrupt): another thread sets it, so it is atomic. The store's
 	// own flag (Store.cancelled) stops every connection's.

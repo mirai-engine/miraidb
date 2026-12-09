@@ -37,8 +37,8 @@ test_authorizer :: proc(t: ^testing.T) {
 	testing.expect(t, db.error_drop(db.embed_exec(conn, "INSERT INTO t (a, b) VALUES ('p', 1)")))
 
 	rule := Auth_Rule{action = .Read, column = "b", answer = .Deny}
-	conn.store.hooks.authorizer = auth_rule
-	conn.store.hooks.authorizer_ctx = &rule
+	conn.session.hooks.authorizer = auth_rule
+	conn.session.hooks.authorizer_ctx = &rule
 
 	denied := db.embed_prepare(conn, "SELECT a FROM t WHERE b = 1")
 	testing.expect(t, denied == nil)
@@ -57,7 +57,7 @@ test_authorizer :: proc(t: ^testing.T) {
 
 	rule = Auth_Rule{action = .Insert, answer = .Ignore}
 	testing.expect(t, db.error_drop(db.embed_exec(conn, "INSERT INTO t (a, b) VALUES ('q', 2)")))
-	conn.store.hooks.authorizer = nil
+	conn.session.hooks.authorizer = nil
 	count := db.embed_prepare(conn, "SELECT count(*) FROM t")
 	if testing.expect(t, count != nil) {
 		_, err := db.embed_step(count)
@@ -126,8 +126,8 @@ test_authorizer_star_view_trigger :: proc(t: ^testing.T) {
 		testing.expectf(t, db.error_drop(db.embed_exec(conn, sql)), "%s: %s", sql, db.embed_error(conn))
 	}
 	rule := Auth_Inner_Rule{column = "b", answer = .Ignore}
-	conn.store.hooks.authorizer = auth_inner_rule
-	conn.store.hooks.authorizer_ctx = &rule
+	conn.session.hooks.authorizer = auth_inner_rule
+	conn.session.hooks.authorizer_ctx = &rule
 
 	star := auth_text(t, conn, "SELECT * FROM t")
 	testing.expect(t, len(star) == 3 && star[2] == "NULL")
@@ -140,7 +140,7 @@ test_authorizer_star_view_trigger :: proc(t: ^testing.T) {
 
 	rule = Auth_Inner_Rule{inner = "tr", column = "a", answer = .Ignore}
 	testing.expect(t, db.error_drop(db.embed_exec(conn, "INSERT INTO t (a, b) VALUES ('q', 2)")))
-	conn.store.hooks.authorizer = nil
+	conn.session.hooks.authorizer = nil
 	logged := auth_text(t, conn, "SELECT x FROM log ORDER BY rowid")
 	testing.expect(t, len(logged) == 2 && logged[0] == "p" && logged[1] == "NULL")
 	auth_texts_delete(logged)

@@ -1619,7 +1619,7 @@ tx_discard_writes :: proc(tx: ^Tx, name: string) {
 // default; pass a value vector of exactly one entry per column.
 tx_insert :: proc(tx: ^Tx, name: string, values: []Value) -> (Row_Id, Error) {
 	id, err := tx_insert_row(tx, name, values)
-	if err.kind == .None && tx.store.hooks.row_change != nil {
+	if err.kind == .None && tx_session(tx).hooks.row_change != nil {
 		hook_row_change(tx, .Insert, name, hook_rowid(tx, name, id))
 	}
 	return id, err
@@ -1815,7 +1815,7 @@ tx_insert_row :: proc(tx: ^Tx, name: string, values: []Value) -> (Row_Id, Error)
 	if err := tx_check_unique(tx, name, table, row_values, INVALID_ROW_ID, &keys, &unique); err.kind != .None {
 		return 0, err
 	}
-	if tx.store.hooks.row_event != nil do hook_row_event(tx, .Insert, name, table, Row{}, Row{id = id, values = row_values})
+	if tx_session(tx).hooks.row_event != nil do hook_row_event(tx, .Insert, name, table, Row{}, Row{id = id, values = row_values})
 	tx.row_staged = true
 	undo_note_insert(tx, writes, id)
 	undo_note_counters(tx, writes)
@@ -1842,7 +1842,7 @@ ROW_ID_NOT_CHOSEN :: Row_Id(max(u64) - 1)
 // tx_update replaces the whole row. `values` must have one entry per column.
 tx_update :: proc(tx: ^Tx, name: string, id: Row_Id, values: []Value) -> Error {
 	err := tx_update_row(tx, name, id, values)
-	if err.kind == .None && tx.store.hooks.row_change != nil {
+	if err.kind == .None && tx_session(tx).hooks.row_change != nil {
 		hook_row_change(tx, .Update, name, hook_rowid(tx, name, id))
 	}
 	return err
@@ -1962,7 +1962,7 @@ tx_update_row :: proc(tx: ^Tx, name: string, id: Row_Id, values: []Value) -> Err
 			return err
 		}
 	}
-	if tx.store.hooks.row_event != nil do hook_row_event(tx, .Update, name, table, previous, Row{id = id, values = row_values})
+	if tx_session(tx).hooks.row_event != nil do hook_row_event(tx, .Update, name, table, previous, Row{id = id, values = row_values})
 	tx.row_staged = true
 	if srows_has(&writes.inserts, id) {
 		undo_note_insert(tx, writes, id)
@@ -1983,7 +1983,7 @@ tx_update_row :: proc(tx: ^Tx, name: string, id: Row_Id, values: []Value) -> Err
 }
 
 tx_delete :: proc(tx: ^Tx, name: string, id: Row_Id) -> Error {
-	if tx.store.hooks.row_change == nil do return tx_delete_impl(tx, name, id, true)
+	if tx_session(tx).hooks.row_change == nil do return tx_delete_impl(tx, name, id, true)
 	// The row's id is read before the row is gone.
 	rowid := hook_rowid(tx, name, id)
 	err := tx_delete_impl(tx, name, id, true)
@@ -2024,7 +2024,7 @@ tx_delete_impl :: proc(tx: ^Tx, name: string, id: Row_Id, fire_triggers: bool) -
 	}
 	// A REPLACE removes its rows without triggers, and the hook sees them: as
 	// SQLite's preupdate hook does, unlike its update hook.
-	if tx.store.hooks.row_event != nil do hook_row_event(tx, .Delete, name, table, previous, Row{}, !fire_triggers)
+	if tx_session(tx).hooks.row_event != nil do hook_row_event(tx, .Delete, name, table, previous, Row{}, !fire_triggers)
 	writes := tx_writes(tx, name, table)
 	tx_unregister_unique(tx, name, table, previous.values, id)
 	if srows_has(&writes.inserts, id) {
@@ -2553,11 +2553,11 @@ tx_commit :: proc(tx: ^Tx) -> Error {
 	defer delete(ops)
 	// A commit hook may turn the commit of a transaction that changed something
 	// into a rollback, which SQLite reports as a failed constraint.
-	if (len(ops) > 0 || tx.wrote) && tx.store.hooks.commit != nil && tx.store.hooks.commit(tx.store.hooks.commit_ctx) {
-		// The discard frees the transaction, so the store is read before it.
-		store := tx.store
+	if (len(ops) > 0 || tx.wrote) && tx_session(tx).hooks.commit != nil && tx_session(tx).hooks.commit(tx_session(tx).hooks.commit_ctx) {
+		// The discard frees the transaction, so the session is read before it.
+		session := tx_session(tx)
 		tx_discard(tx)
-		store_fire_rollback(store)
+		session_fire_rollback(session)
 		return errf(.Check_Violation, "constraint failed")
 	}
 	// Ephemeral operations are applied to the live store but never logged, so
@@ -2985,7 +2985,7 @@ tx_prepare :: proc(tx: ^Tx) -> (^Prepared_Tx, Error) {
 	// may refuse it, a .sqlite file kept current, virtual tables that commit
 	// their part. A transaction that needs one commits by itself; it used to be
 	// grouped and skip them.
-	if tx.store.hooks.commit != nil || len(tx.store.sqlite_mirror) > 0 || len(tx.vtabs_written) > 0 {
+	if tx_session(tx).hooks.commit != nil || len(tx.store.sqlite_mirror) > 0 || len(tx.vtabs_written) > 0 {
 		tx_discard(tx)
 		return nil, errf(.Sql_Unsupported, "a transaction with a commit hook, a .sqlite file or virtual tables commits by itself, not in a group")
 	}

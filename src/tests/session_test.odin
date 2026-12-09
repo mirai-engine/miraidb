@@ -158,3 +158,47 @@ test_one_connections_interrupt_and_limits_leave_another_alone :: proc(t: ^testin
 	testing.expect_value(t, b.session.max_rows_per_query, u64(0))
 	testing.expect_value(t, run(&c.session), db.Error_Kind.Quota_Exceeded)
 }
+
+// A connection's hooks hear its own changes (A5), as in SQLite: they used to be
+// the store's, so a second connection's writes reached the first one's update,
+// pre-update and commit hooks.
+@(test)
+test_a_connections_hooks_hear_its_own_changes :: proc(t: ^testing.T) {
+	a, err := db.embed_open(":memory:", {})
+	if !testing.expectf(t, db.error_ok(err), "open: %s", err.message) do return
+	defer db.embed_close(a)
+	b := db.embed_wrap(a.store)
+	defer db.embed_close(b)
+	testing.expect(t, db.error_ok(db.embed_exec(a, "CREATE TABLE t (id INTEGER PRIMARY KEY, v INT)")))
+	Heard :: struct {
+		rows, events, commits, rollbacks: int,
+	}
+	heard: Heard
+	a.session.hooks.row_change = proc(ctx: rawptr, change: db.Row_Change, table: string, rowid: i64) {
+		(^Heard)(ctx).rows += 1
+	}
+	a.session.hooks.row_change_ctx = &heard
+	a.session.hooks.row_event = proc(ctx: rawptr, event: ^db.Row_Event) {
+		(^Heard)(ctx).events += 1
+	}
+	a.session.hooks.row_event_ctx = &heard
+	a.session.hooks.commit = proc(ctx: rawptr) -> bool {
+		(^Heard)(ctx).commits += 1
+		return false
+	}
+	a.session.hooks.commit_ctx = &heard
+	a.session.hooks.rollback = proc(ctx: rawptr) {
+		(^Heard)(ctx).rollbacks += 1
+	}
+	a.session.hooks.rollback_ctx = &heard
+	testing.expect(t, db.error_ok(db.embed_exec(b, "INSERT INTO t (id, v) VALUES (1, 1), (2, 2)")))
+	testing.expect(t, db.error_ok(db.embed_exec(b, "BEGIN")))
+	testing.expect(t, db.error_ok(db.embed_exec(b, "UPDATE t SET v = 3")))
+	testing.expect(t, db.error_ok(db.embed_exec(b, "ROLLBACK")))
+	testing.expect_value(t, heard, Heard{})
+	testing.expect(t, db.error_ok(db.embed_exec(a, "INSERT INTO t (id, v) VALUES (3, 3)")))
+	testing.expect(t, db.error_ok(db.embed_exec(a, "BEGIN")))
+	testing.expect(t, db.error_ok(db.embed_exec(a, "DELETE FROM t WHERE id = 1")))
+	testing.expect(t, db.error_ok(db.embed_exec(a, "ROLLBACK")))
+	testing.expect_value(t, heard, Heard{rows = 2, events = 2, commits = 1, rollbacks = 1})
+}

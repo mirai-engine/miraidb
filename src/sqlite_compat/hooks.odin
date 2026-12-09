@@ -62,7 +62,7 @@ sqlite3_commit_hook :: proc "c" (handle: rawptr, callback: Commit_Callback, arg:
 	previous := db.commit_arg
 	db.commit_hook = callback
 	db.commit_arg = arg
-	hooks := &db.conn.store.hooks
+	hooks := &db.conn.session.hooks
 	hooks.commit = callback == nil ? nil : hook_commit
 	hooks.commit_ctx = rawptr(db)
 	return previous
@@ -76,7 +76,7 @@ sqlite3_rollback_hook :: proc "c" (handle: rawptr, callback: Destroy_Callback, a
 	previous := db.rollback_arg
 	db.rollback_hook = callback
 	db.rollback_arg = arg
-	hooks := &db.conn.store.hooks
+	hooks := &db.conn.session.hooks
 	hooks.rollback = callback == nil ? nil : hook_rollback
 	hooks.rollback_ctx = rawptr(db)
 	return previous
@@ -90,7 +90,7 @@ sqlite3_update_hook :: proc "c" (handle: rawptr, callback: Update_Callback, arg:
 	previous := db.update_arg
 	db.update_hook = callback
 	db.update_arg = arg
-	hooks := &db.conn.store.hooks
+	hooks := &db.conn.session.hooks
 	hooks.row_change = callback == nil ? nil : hook_row
 	hooks.row_change_ctx = rawptr(db)
 	return previous
@@ -103,7 +103,7 @@ sqlite3_update_hook :: proc "c" (handle: rawptr, callback: Update_Callback, arg:
 // row's values before and after, which sqlite3_preupdate_old/new read during
 // the call. The rows a trigger changes are reported at their depth, and the
 // rows a REPLACE removes too. The engine reports them through the store's row
-// event (Store_Hooks.row_event, A3.5), in SQLite's order (DE-01).
+// event (Session_Hooks.row_event, A3.5), in SQLite's order (DE-01).
 Preupdate_Callback :: #type proc "c" (arg: rawptr, db: rawptr, op: c.int, database: cstring, table: cstring, key1: c.longlong, key2: c.longlong)
 
 @(private)
@@ -155,7 +155,7 @@ sqlite3_preupdate_hook :: proc "c" (handle: rawptr, callback: Preupdate_Callback
 	previous := db.preupdate_arg
 	db.preupdate_hook = callback
 	db.preupdate_arg = arg
-	hooks := &db.conn.store.hooks
+	hooks := &db.conn.session.hooks
 	hooks.row_event = callback == nil ? nil : hook_preupdate
 	hooks.row_event_ctx = rawptr(db)
 	return previous
@@ -381,7 +381,7 @@ sqlite3_set_authorizer :: proc "c" (handle: rawptr, callback: Authorizer_Callbac
 	if db == nil do return SQLITE_MISUSE
 	db.authorizer = callback
 	db.authorizer_arg = arg
-	hooks := &db.conn.store.hooks
+	hooks := &db.conn.session.hooks
 	hooks.authorizer = callback == nil ? nil : hook_authorize
 	hooks.authorizer_ctx = rawptr(db)
 	return SQLITE_OK

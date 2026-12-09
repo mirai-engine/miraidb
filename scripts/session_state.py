@@ -45,7 +45,9 @@ STORE_SESSION = {
     "progress_ctx": "its argument",
     "progress_every": "its period",
     "progress_count": "its counter",
-    "hooks": "update, pre-update, commit, rollback, authorizer, collation-needed hooks, per connection",
+    "hooks": "update, pre-update, commit, rollback and authorizer hooks, per connection",
+    "collation_needed": "sqlite3_collation_needed, per connection; goes with the collations",
+    "collation_needed_ctx": "its argument",
     "foreign_keys_off": "PRAGMA foreign_keys, per connection in SQLite",
     "sqlite_rules": "the SQLite face's rules, per connection",
     "statement_tx": "the statement running, per connection",
@@ -81,7 +83,7 @@ FRONTS = [
     ("src/engine/pgwire.odin", "Pg_Session", {"statements", "portals", "tx", "failed", "owner"}),
     ("src/engine/host.odin", "Client", {"owner", "identity"}),
 ]
-BASELINE = 61
+BASELINE = 62
 
 
 def struct_fields(path: str, name: str) -> list[str]:

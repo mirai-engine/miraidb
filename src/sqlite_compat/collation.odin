@@ -165,10 +165,10 @@ hook_collation_needed :: proc(ctx: rawptr, name: string) {
 
 @(private)
 collation_needed_install :: proc(db: ^Database) {
-	hooks := &db.conn.store.hooks
+	store := db.conn.store
 	installed := db.collation_needed != nil || db.collation_needed16 != nil
-	hooks.collation_needed = installed ? hook_collation_needed : nil
-	hooks.collation_needed_ctx = rawptr(db)
+	store.collation_needed = installed ? hook_collation_needed : nil
+	store.collation_needed_ctx = rawptr(db)
 }
 
 @(export)

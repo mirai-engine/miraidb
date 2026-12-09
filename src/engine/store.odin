@@ -315,9 +315,12 @@ Store :: struct {
 	// changed (Commit_Changes: its own copy of the list, TEMP marked), from
 	// either commit path (store_publish). Subscriptions use it to publish deltas.
 	on_commit:     proc(ctx: rawptr, store: ^Store, changes: ^Commit_Changes),
-	// hooks are the row-change, commit and rollback callbacks an embedding
-	// layer installs (hooks.odin).
-	hooks:         Store_Hooks,
+	// collation_needed runs when a statement names a collation nobody
+	// registered, so the program can register it then (sqlite3_collation_needed).
+	// It goes to the session with the collations (A5, step 1.3d); the other
+	// hooks are the session's (Session.hooks).
+	collation_needed:     Collation_Needed_Hook,
+	collation_needed_ctx: rawptr,
 	// sqlite_names names an unaliased expression column by its text, as SQLite
 	// does, instead of PostgreSQL's ?column?. The sqlite3_* facade sets it.
 	sqlite_names:  bool,

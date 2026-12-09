@@ -335,12 +335,12 @@ test_a_group_commit_publishes_each_transaction :: proc(t: ^testing.T) {
 	testing.expect_value(t, scalar(t, store, "SELECT n FROM kept").i, 2)
 
 	refuse :: proc(ctx: rawptr) -> bool { return false }
-	store.hooks.commit = refuse
+	store.default_session.hooks.commit = refuse
 	hooked := db.tx_begin_write(store)
 	_, hooked_err := db.tx_prepare(hooked)
 	testing.expect_value(t, hooked_err.kind, db.Error_Kind.Sql_Unsupported)
 	db.error_free(&hooked_err)
-	store.hooks.commit = nil
+	store.default_session.hooks.commit = nil
 }
 
 @(private = "file")

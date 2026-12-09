@@ -7,9 +7,10 @@ import "core:strings"
 // The classic embedded API lets a program watch its connection: a callback per
 // row a statement changes (sqlite3_update_hook), one that can veto a commit
 // (sqlite3_commit_hook) and one when a transaction rolls back
-// (sqlite3_rollback_hook). The engine calls them through the store, and the
-// sqlite3_* facade is what installs them. With none installed each check is
-// one nil comparison.
+// (sqlite3_rollback_hook). They are the connection's, as in SQLite (A5): the
+// engine calls those of the session a transaction runs in, so a hook sees its
+// own connection's changes and not another's. The sqlite3_* facade is what
+// installs them. With none installed each check is one nil comparison.
 
 Row_Change :: enum u8 {
 	Insert,
@@ -56,7 +57,7 @@ Commit_Hook :: #type proc(ctx: rawptr) -> bool
 // for a connection that closes with a transaction open, as in SQLite.
 Rollback_Hook :: #type proc(ctx: rawptr)
 
-Store_Hooks :: struct {
+Session_Hooks :: struct {
 	row_change:     Row_Change_Hook,
 	row_change_ctx: rawptr,
 	row_event:      Row_Event_Hook,
@@ -69,10 +70,6 @@ Store_Hooks :: struct {
 	// prepared (authorize.odin).
 	authorizer:     Authorizer,
 	authorizer_ctx: rawptr,
-	// collation_needed runs when a statement names a collation nobody
-	// registered, so the program can register it then (sqlite3_collation_needed).
-	collation_needed:     Collation_Needed_Hook,
-	collation_needed_ctx: rawptr,
 }
 
 Collation_Needed_Hook :: #type proc(ctx: rawptr, name: string)
@@ -106,7 +103,7 @@ hook_rowid :: proc(tx: ^Tx, name: string, id: Row_Id) -> i64 {
 
 @(private)
 hook_row_change :: proc(tx: ^Tx, change: Row_Change, name: string, rowid: i64) {
-	hooks := &tx.store.hooks
+	hooks := &tx_session(tx).hooks
 	if hooks.row_change == nil || catalog_table_name(name) do return
 	hooks.row_change(hooks.row_change_ctx, change, name, rowid)
 }
@@ -116,7 +113,7 @@ hook_row_change :: proc(tx: ^Tx, change: Row_Change, name: string, rowid: i64) {
 // not exist).
 @(private)
 hook_row_event :: proc(tx: ^Tx, change: Row_Change, name: string, table: ^Table, old, new: Row, replaced := false) {
-	hooks := &tx.store.hooks
+	hooks := &tx_session(tx).hooks
 	if hooks.row_event == nil || catalog_table_name(name) do return
 	event := Row_Event {
 		change   = change,
@@ -138,9 +135,9 @@ hook_row_rowid :: proc(table: ^Table, row: Row) -> i64 {
 	return value.i
 }
 
-// store_fire_rollback runs the rollback hook; the embedding layer calls it for
-// a ROLLBACK statement.
-store_fire_rollback :: proc(store: ^Store) {
-	if store == nil || store.hooks.rollback == nil do return
-	store.hooks.rollback(store.hooks.rollback_ctx)
+// session_fire_rollback runs the connection's rollback hook; the embedding
+// layer calls it for a ROLLBACK statement.
+session_fire_rollback :: proc(session: ^Session) {
+	if session == nil || session.hooks.rollback == nil do return
+	session.hooks.rollback(session.hooks.rollback_ctx)
 }

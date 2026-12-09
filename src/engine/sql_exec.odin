@@ -262,7 +262,7 @@ sql_run_statement :: proc(session: ^Session, statement: Statement, params: []Val
 			tx_rollback(tx)
 			// The statement owned its transaction, so its failure rolls that
 			// transaction back, which a rollback hook hears, as in SQLite.
-			store_fire_rollback(store)
+			session_fire_rollback(session)
 			return {}, exec_err
 		}
 		if commit_err := tx_commit(tx); commit_err.kind != .None {

@@ -77,8 +77,8 @@ test_row_events_see_the_rows_a_trigger_sees :: proc(t: ^testing.T) {
 	}
 	run_done(t, store, fmt.tprintf("CREATE TRIGGER before_d BEFORE DELETE ON t BEGIN SELECT mark('before', 'delete', %s, %s); END", OLD_ARGS, NONE))
 	run_done(t, store, fmt.tprintf("CREATE TRIGGER after_d AFTER DELETE ON t BEGIN SELECT mark('after', 'delete', %s, %s); INSERT INTO u VALUES (OLD.b); END", OLD_ARGS, NONE))
-	store.hooks.row_event = on_row_event
-	store.hooks.row_event_ctx = &log
+	store.default_session.hooks.row_event = on_row_event
+	store.default_session.hooks.row_event_ctx = &log
 
 	Step :: struct {
 		sql:  string,
@@ -126,7 +126,7 @@ test_row_events_see_the_rows_a_trigger_sees :: proc(t: ^testing.T) {
 		testing.expectf(t, same, "%s: the hook and the triggers saw another sequence", step.sql)
 	}
 	// With no hook, nothing is reported.
-	store.hooks.row_event = nil
+	store.default_session.hooks.row_event = nil
 	for line in log.lines do delete(line)
 	clear(&log.lines)
 	run_done(t, store, "INSERT INTO u VALUES ('z')")

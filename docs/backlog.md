@@ -760,7 +760,7 @@ and heap limits, the WAL checkpoint calls and snapshots, the mutex calls, and
 the setup calls a default build of SQLite answers trivially. The pre-update
 hook is done (DE-02, 2026-12-09): `sqlite3_preupdate_hook`, `_old`, `_new`,
 `_count`, `_depth` and `_blobwrite` over the engine's row event
-(`Store_Hooks.row_event`), compared by `scripts/sqlite_abi_reference.py`
+(`Session_Hooks.row_event`), compared by `scripts/sqlite_abi_reference.py`
 against SQLite built with `SQLITE_ENABLE_PREUPDATE_HOOK`: the same events, in
 the same order (a BEFORE trigger first, the rows a REPLACE removes), with zero
 differences.

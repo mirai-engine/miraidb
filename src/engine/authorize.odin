@@ -67,6 +67,7 @@ Authorizer :: #type proc(ctx: rawptr, request: Auth_Request) -> Auth_Answer
 @(private)
 Auth_Walk :: struct {
 	store:   ^Store,
+	hooks:   ^Session_Hooks,
 	tx:      ^Tx,
 	scopes:  [dynamic]Auth_Scope,
 	// ctes are the common table expressions in scope, innermost last.
@@ -133,15 +134,17 @@ Auth_Cte :: struct {
 	walked:  bool,
 }
 
-// sql_authorize asks the store's authorizer about every action of `prepared`.
+// sql_authorize asks the connection's authorizer about every action of
+// `prepared`.
 // It returns the error of a denial, and whether an Ignore made the whole
 // statement a no-op; column reads it ignores are rewritten to NULL in place.
-sql_authorize :: proc(store: ^Store, tx: ^Tx, prepared: ^Stmt_Prepared) -> (ignored: bool, err: Error) {
-	if store.hooks.authorizer == nil do return false, ERROR_NONE
+sql_authorize :: proc(session: ^Session, tx: ^Tx, prepared: ^Stmt_Prepared) -> (ignored: bool, err: Error) {
+	if session.hooks.authorizer == nil do return false, ERROR_NONE
+	store := session.store
 	// The query was copied into the prepared statement, so its own `alloc` still
 	// points at the arena where the parser left it: the allocator is made again
 	// from the arena where it lives now.
-	walk := Auth_Walk{store = store, tx = tx, prepared = prepared, alloc = arena_allocator_guarded(&prepared.query.arena)}
+	walk := Auth_Walk{store = store, hooks = &session.hooks, tx = tx, prepared = prepared, alloc = arena_allocator_guarded(&prepared.query.arena)}
 	walk.scopes = make([dynamic]Auth_Scope, 0, 4, context.temp_allocator)
 	walk.ctes = make([dynamic]Auth_Cte, 0, 2, context.temp_allocator)
 	if prepared.is_pragma {
@@ -159,7 +162,7 @@ auth_ask :: proc(walk: ^Auth_Walk, request: Auth_Request) -> Auth_Answer {
 	if walk.err.kind != .None do return .Deny
 	request := request
 	if request.inner == nil do request.inner = walk.inner
-	hooks := &walk.store.hooks
+	hooks := walk.hooks
 	if walk.replaying {
 		trigger, _ := walk.trigger.?
 		if auth_key_find(walk.replay, trigger, request) {

@@ -360,20 +360,20 @@ embed_authorize :: proc(conn: ^Embed_Conn, prepared: ^Stmt_Prepared) -> Error {
 	if own do tx = tx_begin_read_in(&conn.session)
 	defer if own do tx_end(tx)
 	if resolve_err := sql_resolve_names(tx, &prepared.query.statement, arena_allocator_guarded(&prepared.query.arena)); resolve_err.kind != .None do return resolve_err
-	if conn.store.hooks.authorizer == nil do return ERROR_NONE
-	ignored, err := sql_authorize(conn.store, tx, prepared)
+	if conn.session.hooks.authorizer == nil do return ERROR_NONE
+	ignored, err := sql_authorize(&conn.session, tx, prepared)
 	prepared.ignored = ignored
 	return err
 }
 
 @(private)
 embed_authorize_only :: proc(conn: ^Embed_Conn, prepared: ^Stmt_Prepared) -> Error {
-	if conn.store.hooks.authorizer == nil do return ERROR_NONE
+	if conn.session.hooks.authorizer == nil do return ERROR_NONE
 	tx := embed_current_tx(conn)
 	own := tx == nil
 	if own do tx = tx_begin_read_in(&conn.session)
 	defer if own do tx_end(tx)
-	ignored, err := sql_authorize(conn.store, tx, prepared)
+	ignored, err := sql_authorize(&conn.session, tx, prepared)
 	prepared.ignored = ignored
 	return err
 }
@@ -415,7 +415,7 @@ embed_run_statement :: proc(conn: ^Embed_Conn, prepared: ^Stmt_Prepared, params:
 			if conn.tx == nil do return {}, errf(.Sql_Not_A_Query, "cannot rollback - no transaction is active")
 			tx_rollback(conn.tx)
 			conn.tx = nil
-			store_fire_rollback(conn.store)
+			session_fire_rollback(&conn.session)
 			return ack(conn)
 		case Savepoint_Stmt:
 			switch stmt.kind {
@@ -454,7 +454,7 @@ embed_run_statement :: proc(conn: ^Embed_Conn, prepared: ^Stmt_Prepared, params:
 		if err.kind != .None && conn.tx.rollback_requested {
 			tx_rollback(conn.tx)
 			conn.tx = nil
-			store_fire_rollback(conn.store)
+			session_fire_rollback(&conn.session)
 		}
 		return result, err
 	}

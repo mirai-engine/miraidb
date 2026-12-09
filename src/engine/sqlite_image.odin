@@ -34,16 +34,16 @@ store_replace_content :: proc(store: ^Store, image: []u8, detach: bool) -> Error
 		file = parsed
 	}
 	defer if has_file do sqlite_file_destroy(&file)
-	saved_commit := store.hooks.commit
-	saved_row := store.hooks.row_change
-	saved_event := store.hooks.row_event
-	store.hooks.commit = nil
-	store.hooks.row_change = nil
-	store.hooks.row_event = nil
+	saved_commit := store.default_session.hooks.commit
+	saved_row := store.default_session.hooks.row_change
+	saved_event := store.default_session.hooks.row_event
+	store.default_session.hooks.commit = nil
+	store.default_session.hooks.row_change = nil
+	store.default_session.hooks.row_event = nil
 	defer {
-		store.hooks.commit = saved_commit
-		store.hooks.row_change = saved_row
-		store.hooks.row_event = saved_event
+		store.default_session.hooks.commit = saved_commit
+		store.default_session.hooks.row_change = saved_row
+		store.default_session.hooks.row_event = saved_event
 	}
 	if detach && len(store.sqlite_mirror) > 0 {
 		delete(store.sqlite_mirror)
