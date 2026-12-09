@@ -508,6 +508,13 @@ sql_exec_stream_select :: proc(
 			value, eval_err := eval_expr(&final, expr)
 			if eval_err.kind != .None {
 				free_values(values[:i])
+				if !stream.have_first {
+					// A column outside an aggregate over no row: the
+					// materializing path answers it (NULL, as SQLite does). The
+					// error used to be dropped unfreed by the caller (DE-12).
+					error_free(&eval_err)
+					return {}, false, ERROR_NONE
+				}
 				return {}, false, eval_err
 			}
 			values[i] = value_clone(value, context.allocator)
@@ -656,6 +663,10 @@ sql_exec_select :: proc(tx: ^Tx, stmt: Select_Stmt, params: []Value) -> (Sql_Res
 		system_name,
 	); streamed {
 		return stream_result, stream_err
+	} else if stream_err.kind != .None {
+		// A streaming scan that gave up with an error answers nothing: the
+		// path below answers the statement, and the error goes.
+		error_free(&stream_err)
 	}
 
 	// Row-level policies load once per statement. A denied row never reaches the

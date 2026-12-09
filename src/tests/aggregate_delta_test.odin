@@ -81,6 +81,9 @@ follow_every_commit :: proc(t: ^testing.T, store: ^db.Store, face: string) {
 		"SELECT k, min(v) FROM t WHERE v IS NOT NULL GROUP BY k",
 		"SELECT sum(v) + count(*) FROM t",
 		"SELECT k, sum(v), avg(v + w) FROM t GROUP BY k",
+		// A column outside an aggregate with no GROUP BY: the table empties
+		// and fills again (DE-12).
+		"SELECT k, count(*), sum(v) FROM t",
 	}
 	sets := Delta_Sets{t = t}
 	defer {
@@ -233,5 +236,49 @@ test_aggregate_groups_are_read_only_when_their_values_cannot_follow :: proc(t: ^
 		reads := db.host_agg_group_reads(host) - before
 		testing.expectf(t, reads == step.reads, "%s: %d groups read, expected %d", step.sql, reads, step.reads)
 		for sql, q in QUERIES do delta_matches_fresh(t, host, sql, &sets.sets[ids[q]], step.sql)
+	}
+}
+
+// A column outside an aggregate reads one row of its group: the delta path
+// and a fresh evaluation have to read the same one when rowids were given out
+// of order and rows leave (DE-13).
+@(test)
+test_an_aggregate_subscription_reads_the_row_a_fresh_query_reads :: proc(t: ^testing.T) {
+	store := fresh_db(t, "aggregate_first_row")
+	if store == nil do return
+	defer cleanup_db(store, "aggregate_first_row")
+	host := db.host_init(store)
+	defer db.host_destroy(host)
+	run_done(t, store, "CREATE TABLE r (k TEXT, g TEXT, v INTEGER)")
+	run_done(t, store, "INSERT INTO r (rowid, k, g, v) VALUES (5, 'five', 'x', 1), (2, 'two', 'x', 2), (9, 'nine', 'y', 3)")
+	QUERIES :: []string{"SELECT g, k, count(*) FROM r GROUP BY g", "SELECT k, sum(v) FROM r"}
+	sets := Delta_Sets{t = t}
+	defer {
+		for _, &set in sets.sets do join_set_destroy(&set)
+		delete(sets.sets)
+	}
+	ids := make([dynamic]u64)
+	defer delete(ids)
+	for sql in QUERIES {
+		id, snapshot, err := db.host_subscribe(host, sql)
+		if !testing.expectf(t, db.error_ok(err), "%s: %s", sql, err.message) do return
+		sets.sets[id] = join_set_from_snapshot(snapshot)
+		for row in snapshot do db.free_values(row)
+		delete(snapshot)
+		append(&ids, id)
+	}
+	host.on_update = delta_apply
+	host.on_update_ctx = &sets
+	for sql, s in ([]string {
+		"INSERT INTO r (rowid, k, g, v) VALUES (1, 'one', 'x', 4)",
+		"UPDATE r SET v = v + 1 WHERE rowid = 2",
+		"DELETE FROM r WHERE rowid = 1",
+		"INSERT INTO r (rowid, k, g, v) VALUES (7, 'seven', 'y', 5)",
+		"DELETE FROM r WHERE rowid = 9",
+	}) {
+		run_done(t, store, sql)
+		for query, q in QUERIES {
+			delta_matches_fresh(t, host, query, &sets.sets[ids[q]], fmt.tprintf("step %d (%s), %s", s, sql, query))
+		}
 	}
 }
