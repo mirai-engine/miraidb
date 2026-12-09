@@ -35,7 +35,10 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # work of every statement, a measure like rows_scanned (the cap on one
 # statement is Session.max_work_per_call). Store.registry, the functions,
 # aggregates and collations every connection sees, is the base a connection's
-# own (Session.registry) sits on (step 1.3d), as the user decided.
+# own (Session.registry) sits on (step 1.3d), as the user decided. And
+# Store.sqlite_rules is the database's dialect, not a connection's: it decides
+# how values are stored (affinity), so two connections writing one table
+# follow the same rules (the user's decision, 2026-12-09).
 STORE_SESSION = {
     "identity": "who is calling: the server sets it before each request",
     "session_owner": "the connection whose statement runs (LISTEN/NOTIFY)",
@@ -49,7 +52,6 @@ STORE_SESSION = {
     "progress_count": "its counter",
     "hooks": "update, pre-update, commit, rollback and authorizer hooks, per connection",
     "foreign_keys_off": "PRAGMA foreign_keys, per connection in SQLite",
-    "sqlite_rules": "the SQLite face's rules, per connection",
     "statement_tx": "the statement running, per connection",
     "statement_thread": "the thread running it",
     "max_rows_per_query": "a limit, per session",
@@ -80,7 +82,7 @@ FRONTS = [
     ("src/engine/pgwire.odin", "Pg_Session", {"statements", "portals", "tx", "failed", "owner"}),
     ("src/engine/host.odin", "Client", {"owner", "identity"}),
 ]
-BASELINE = 56
+BASELINE = 55
 
 
 def struct_fields(path: str, name: str) -> list[str]:
