@@ -32,11 +32,10 @@ test_a_trigger_reads_the_rowid_of_its_row :: proc(t: ^testing.T) {
 	}) {
 		run_done(t, store, sql)
 	}
-	// What SQLite 3.45 logs for the same statements, but for one row: a BEFORE
-	// INSERT of a row whose rowid is chosen for it sees here the rowid it gets,
-	// in NEW.rowid as in NEW.id, where SQLite shows -1 in both (an open
-	// difference, older than NEW.rowid: NEW.id answered so already).
-	want := "bi|1|1|NULL|NULL|NULL,ai|1|1|NULL|1|1,bi|7|7|NULL|NULL|NULL,ai|7|7|NULL|7|7,bu|9|9|7|7|7,ad|NULL|NULL|9|9|9,rai|1|NULL|NULL|NULL|NULL,rai|5|NULL|NULL|NULL|NULL,rbu|5|NULL|5|NULL|NULL"
+	// What SQLite 3.45 logs for the same statements: a BEFORE INSERT of a row
+	// whose rowid is chosen for it sees -1 in NEW.rowid and NEW.id, the rowid
+	// not being chosen yet (DE-03; it used to see the rowid the row gets).
+	want := "bi|-1|-1|NULL|NULL|NULL,ai|1|1|NULL|1|1,bi|7|7|NULL|NULL|NULL,ai|7|7|NULL|7|7,bu|9|9|7|7|7,ad|NULL|NULL|9|9|9,rai|1|NULL|NULL|NULL|NULL,rai|5|NULL|NULL|NULL|NULL,rbu|5|NULL|5|NULL|NULL"
 	got := scalar(t, store, "SELECT group_concat(w || '|' || coalesce(nr, 'NULL') || '|' || coalesce(nid, 'NULL') || '|' || coalesce(o_r, 'NULL') || '|' || coalesce(nx, 'NULL') || '|' || coalesce(n_r, 'NULL'), ',') FROM (SELECT * FROM log ORDER BY seq)")
 	testing.expectf(t, got.s == want, "the triggers logged %s", got.s)
 	// A column of that name is the column, not the rowid.

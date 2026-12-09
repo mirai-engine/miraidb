@@ -456,6 +456,10 @@ sql_exec_insert :: proc(tx: ^Tx, stmt: Insert_Stmt, params: []Value) -> (Sql_Res
 				}
 			}
 			if len(conflicts) > 0 {
+				// The row's BEFORE triggers ran on the first try, and SQLite runs
+				// them once (DE-01); a row that is its own unit took that try
+				// back, triggers and all, and runs them again.
+				tx.before_fired = !declares
 				row_id, insert_err = tx_insert(tx, stmt.table, values)
 				if insert_err.kind == .None {
 					if fts_err := fts_index_if_virtual(tx, stmt.table, row_id, values, true); fts_err.kind != .None {

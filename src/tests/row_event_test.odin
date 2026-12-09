@@ -96,10 +96,10 @@ test_row_events_see_the_rows_a_trigger_sees :: proc(t: ^testing.T) {
 		// The row the AFTER trigger writes is one level deeper.
 		{"DELETE FROM t WHERE id = 10", {"before delete old=10:10:7:d new=-", "hook t delete d0 old=10:10:7:d new=-", "after delete old=10:10:7:d new=-", "hook u insert d1 old=- new=1:d"}},
 		// A REPLACE removes the row it collides with: the hook sees it, no
-		// trigger does. It is seen before the BEFORE trigger of the insert, which
-		// runs when the row is inserted again; SQLite runs that trigger first.
-		{"INSERT OR REPLACE INTO t (id, a, b) VALUES (1, 5, 'y')", {"hook t delete replaced d0 old=1:1:2:x new=-", "before insert*", "hook t insert d0 old=- new=1:1:5:y", "after insert old=- new=1:1:5:y"}},
-		{"INSERT OR REPLACE INTO t (a, b) VALUES (9, 'y')", {"hook t delete replaced d0 old=1:1:5:y new=-", "before insert*", "hook t insert d0 old=- new=2:2:9:y", "after insert old=- new=2:2:9:y"}},
+		// trigger does. The BEFORE trigger of the insert runs first, and once, as
+		// SQLite runs it (DE-01).
+		{"INSERT OR REPLACE INTO t (id, a, b) VALUES (1, 5, 'y')", {"before insert*", "hook t delete replaced d0 old=1:1:2:x new=-", "hook t insert d0 old=- new=1:1:5:y", "after insert old=- new=1:1:5:y"}},
+		{"INSERT OR REPLACE INTO t (a, b) VALUES (9, 'y')", {"before insert*", "hook t delete replaced d0 old=1:1:5:y new=-", "hook t insert d0 old=- new=2:2:9:y", "after insert old=- new=2:2:9:y"}},
 		{"INSERT INTO t VALUES (3, 0, 'w')", {"before insert*", "hook t insert d0 old=- new=3:3:0:w", "after insert old=- new=3:3:0:w"}},
 		{"UPDATE OR REPLACE t SET b = 'w' WHERE id = 2", {"hook t delete replaced d0 old=3:3:0:w new=-", "before update old=2:2:9:y new=2:2:9:w", "hook t update d0 old=2:2:9:y new=2:2:9:w", "after update old=2:2:9:y new=2:2:9:w"}},
 		// A DELETE of every row is a delete per row.

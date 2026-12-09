@@ -175,6 +175,10 @@ Tx :: struct {
 	// for the next row it stores, when has_explicit_row_id is set.
 	explicit_row_id:     Row_Id,
 	has_explicit_row_id: bool,
+	// before_fired says the next insert's BEFORE triggers already ran for its
+	// row: INSERT OR REPLACE inserts again once the rows it collides with are
+	// gone, and SQLite fires them once (DE-01).
+	before_fired:        bool,
 	// undo records what each change to the staged rows replaced, while a
 	// statement is open (undo_depth > 0), so a statement that fails halfway can
 	// be taken back without touching the work of the statements before it. A
@@ -1639,6 +1643,9 @@ tx_next_int_key :: proc(table: ^Table, writes: ^Table_Writes, position: int) -> 
 
 @(private)
 tx_insert_row :: proc(tx: ^Tx, name: string, values: []Value) -> (Row_Id, Error) {
+	// Taken here, whatever the insert comes to: it is for this row only.
+	before_fired := tx.before_fired
+	tx.before_fired = false
 	if tx_write_refused(tx, name) do return 0, errf(.Transaction_Read_Only, "cannot insert in a read transaction")
 	if tx.store.mirror_kept_indexes > 0 {
 		if kept_err := tx_kept_index_refusal(tx, name); kept_err.kind != .None do return 0, kept_err
@@ -1675,9 +1682,12 @@ tx_insert_row :: proc(tx: ^Tx, name: string, values: []Value) -> (Row_Id, Error)
 		tx.insert_committed = committed
 	}
 	id := Row_Id(writes.next_row_id)
+	// Whether the statement names the row's rowid, or it is chosen for it.
+	rowid_named := false
 	if tx.has_explicit_row_id {
 		// The row the statement names its rowid for; a trigger's rows get their own.
 		tx.has_explicit_row_id = false
+		rowid_named = true
 		if _, taken := tx_get(tx, name, tx.explicit_row_id); taken {
 			return 0, errf(.Duplicate_Unique, "UNIQUE constraint failed: %s.rowid", name)
 		}
@@ -1694,6 +1704,7 @@ tx_insert_row :: proc(tx: ^Tx, name: string, values: []Value) -> (Row_Id, Error)
 	}
 	for &column, i in table.schema.columns {
 		v := values[i]
+		if i == pk_position && v.kind != .Default && v.kind != .Null do rowid_named = true
 		if i == pk_position && !column.auto_increment && (v.kind == .Default || v.kind == .Null) {
 			v = value_int(tx_next_int_key(table, writes, i))
 		}
@@ -1716,9 +1727,6 @@ tx_insert_row :: proc(tx: ^Tx, name: string, values: []Value) -> (Row_Id, Error)
 		if i == pk_position && coerced.kind != .Int && coerced.kind != .Uint && coerced.kind != .Null {
 			return 0, errf(.Invalid_Type, "datatype mismatch")
 		}
-		if coerced.kind == .Null && column.not_null {
-			return 0, errf(.Not_Null_Violation, "NOT NULL constraint failed: %s.%s", name, column.name)
-		}
 		if column.auto_increment {
 			number, number_ok := value_to_i64(coerced)
 			if !number_ok {
@@ -1736,6 +1744,32 @@ tx_insert_row :: proc(tx: ^Tx, name: string, values: []Value) -> (Row_Id, Error)
 		row_values[i] = value_clone(coerced, tx.alloc)
 	}
 
+	has_triggers := tx_system_table_exists(tx, TRIGGER_TABLE, &tx.trigger_probe)
+	// A BEFORE trigger runs first, as in SQLite: it sees the row that is about to
+	// be written, before its constraints are checked and while nothing has been
+	// staged, so a row that then breaks one (and is ignored, or replaces another)
+	// has had its trigger run all the same (DE-01). A rowid chosen for the row is
+	// not chosen yet when it runs: NEW.rowid, and NEW of an INTEGER PRIMARY KEY,
+	// are -1 there (DE-03).
+	if has_triggers && !before_fired {
+		before := Row{id = id, values = row_values}
+		if !rowid_named {
+			before.id = ROW_ID_NOT_CHOSEN
+			if pk_position >= 0 {
+				before.values = make([]Value, len(row_values), tx.alloc)
+				copy(before.values, row_values)
+				before.values[pk_position] = value_int(-1)
+			}
+		}
+		if trigger_err := trigger_fire(tx, name, .Insert, .Before, Row{}, before, table.schema); trigger_err.kind != .None {
+			return 0, trigger_err
+		}
+	}
+	for &column, i in table.schema.columns {
+		if row_values[i].kind == .Null && column.not_null {
+			return 0, errf(.Not_Null_Violation, "NOT NULL constraint failed: %s.%s", name, column.name)
+		}
+	}
 	// CHECK runs on the final row, before anything is staged, so a refused row
 	// leaves nothing behind (INSERT OR IGNORE relies on that).
 	if check_err := checks_enforce(tx, table, row_values); check_err.kind != .None {
@@ -1747,28 +1781,12 @@ tx_insert_row :: proc(tx: ^Tx, name: string, values: []Value) -> (Row_Id, Error)
 	if fk_err := fk_check_child(tx, table, row_values); fk_err.kind != .None {
 		return 0, fk_err
 	}
+	// Nothing runs between the check and the registration, so the keys the check
+	// encoded are the keys to register.
 	keys := make([dynamic]Staged_Key, 0, 2, tx.alloc)
 	unique := Unique_Context{writes = writes, committed = committed}
 	if err := tx_check_unique(tx, name, table, row_values, INVALID_ROW_ID, &keys, &unique); err.kind != .None {
 		return 0, err
-	}
-	// With no trigger table, nothing runs between the check and the registration,
-	// so the keys the check encoded are the keys to register.
-	has_triggers := tx_system_table_exists(tx, TRIGGER_TABLE, &tx.trigger_probe)
-
-	// A BEFORE trigger sees the row that is about to be written, while nothing has
-	// been staged: if its body fails, there is nothing to roll back and the insert
-	// stops here.
-	if trigger_err := trigger_fire(
-		tx,
-		name,
-		.Insert,
-		.Before,
-		Row{},
-		Row{id = id, values = row_values},
-		table.schema,
-	); trigger_err.kind != .None {
-		return 0, trigger_err
 	}
 	if tx.store.hooks.row_event != nil do hook_row_event(tx, .Insert, name, table, Row{}, Row{id = id, values = row_values})
 	undo_note_insert(tx, writes, id)
@@ -1778,11 +1796,7 @@ tx_insert_row :: proc(tx: ^Tx, name: string, values: []Value) -> (Row_Id, Error)
 	writes_int_key_weigh(writes, row_values)
 	// A named rowid below the next one leaves the next one where it was.
 	writes.next_row_id = max(writes.next_row_id, u64(id) + 1)
-	if has_triggers {
-		tx_register_unique(tx, name, table, row_values, id)
-	} else {
-		tx_register_keys(tx, writes, keys[:], id)
-	}
+	tx_register_keys(tx, writes, keys[:], id)
 	if trigger_err := trigger_fire(
 		tx,
 		name,
@@ -1798,6 +1812,11 @@ tx_insert_row :: proc(tx: ^Tx, name: string, values: []Value) -> (Row_Id, Error)
 }
 
 INVALID_ROW_ID :: Row_Id(max(u64))
+
+// ROW_ID_NOT_CHOSEN is the row id a BEFORE INSERT trigger sees for a row whose
+// rowid is chosen for it: SQLite has not chosen it yet there, and NEW.rowid is
+// -1 (schema_rowid_value).
+ROW_ID_NOT_CHOSEN :: Row_Id(max(u64) - 1)
 
 // tx_update replaces the whole row. `values` must have one entry per column.
 tx_update :: proc(tx: ^Tx, name: string, id: Row_Id, values: []Value) -> Error {

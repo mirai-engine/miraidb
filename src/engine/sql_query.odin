@@ -216,6 +216,8 @@ schema_rowid_value :: proc(schema: ^Table_Schema, row: Row) -> (Value, bool) {
 	if row.id == NO_ROW_ID do return {}, false
 	// A WITHOUT ROWID table has no row id to name.
 	if schema.without_rowid do return {}, false
+	// A BEFORE INSERT trigger's row whose rowid is not chosen yet (DE-03).
+	if row.id == ROW_ID_NOT_CHOSEN do return value_int(-1), true
 	if len(schema.primary_key) == 1 {
 		key := schema.primary_key[0]
 		if key >= 0 && key < len(schema.columns) && schema.columns[key].type.kind == .Int {
