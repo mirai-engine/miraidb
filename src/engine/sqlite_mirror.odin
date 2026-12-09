@@ -30,7 +30,8 @@ package engine
 //
 // What it cannot patch, it re-encodes:
 //
-//   * a WITHOUT ROWID table, which is an index b-tree,
+//   * a write to a WITHOUT ROWID table, which is an index b-tree keyed by its
+//     primary key (the file's other tables are patched around it),
 //   * a table without an INTEGER PRIMARY KEY whose rowids are not the engine's
 //     row ids (the import and the writer keep them so; a file the engine did
 //     not read that way is re-encoded once and then patched),
@@ -502,6 +503,14 @@ mirror_table_entry :: proc(m: ^Sqlite_Mirror, store: ^Store, file: ^Sqlite_File,
 	entry.rowid_of = make(map[Row_Id]i64, alloc)
 	entry.indexes = make([dynamic]string, 0, 0, alloc)
 	entry.index_names = make([dynamic]string, 0, 0, alloc)
+	// A WITHOUT ROWID table is an index b-tree keyed by its primary key, which
+	// this writer does not patch: a commit that writes it re-encodes the file
+	// ("unsupported table"), and every other commit patches the rest (DE-21:
+	// one such table used to make every commit to the file re-encode it).
+	if table, known := store.tables[row.name]; known && table.schema.without_rowid {
+		entry.supported = false
+		return entry, true
+	}
 	pages := make([dynamic]int, 0, 8, alloc)
 	walker_ok := mirror_collect_leaves(m, row.root, &pages, 0)
 	leaves := make([dynamic]Mirror_Leaf, 0, len(pages), alloc)

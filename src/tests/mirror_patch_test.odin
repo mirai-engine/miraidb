@@ -432,3 +432,37 @@ test_a_wide_row_between_small_ones_splits_its_leaf_in_three :: proc(t: ^testing.
 	defer db.embed_close(again)
 	testing.expect_value(t, scalar(t, again.store, "SELECT count(*) || ':' || sum(length(body)) FROM r").s, "31:39486")
 }
+
+// A file with a WITHOUT ROWID table: commits to the other tables patch their
+// pages, and only a commit that writes that table re-encodes the file (DE-21).
+// The whole file used to be refused, so every commit to it re-encoded it.
+@(test)
+test_a_without_rowid_table_leaves_the_others_patched :: proc(t: ^testing.T) {
+	path := "_test_mirror_without_rowid.db"
+	defer os.remove(path)
+	setup := []string {
+		"CREATE TABLE kv (k TEXT PRIMARY KEY, v INTEGER) WITHOUT ROWID",
+		"CREATE TABLE r (id INTEGER PRIMARY KEY, v TEXT)",
+		"INSERT INTO kv VALUES ('a', 1), ('b', 2)",
+		"INSERT INTO r VALUES (1, 'one'), (2, 'two')",
+	}
+	if !mp_export(t, path, setup) do return
+	conn, open_err := db.embed_open(path, {persistent = true, create = false, durable = false})
+	if !testing.expectf(t, db.error_ok(open_err), "open: %s", open_err.message) do return
+	mp_exec(t, conn, "INSERT INTO r VALUES (3, 'three')")
+	mp_exec(t, conn, "UPDATE r SET v = 'TWO' WHERE id = 2")
+	testing.expectf(t, conn.store.mirror_full_writes == 0, "re-encoded: %s", conn.store.mirror_reason)
+	mp_exec(t, conn, "INSERT INTO kv VALUES ('c', 3)")
+	testing.expect_value(t, conn.store.mirror_full_writes, 1)
+	testing.expect_value(t, conn.store.mirror_rewrite_causes["unsupported table"], 1)
+	mp_exec(t, conn, "DELETE FROM r WHERE id = 1")
+	testing.expect_value(t, conn.store.mirror_full_writes, 1)
+	db.embed_close(conn)
+	mp_valid(t, path)
+
+	again, again_err := db.embed_open(path, {persistent = true, create = false, durable = false})
+	if !testing.expectf(t, db.error_ok(again_err), "reopen: %s", again_err.message) do return
+	defer db.embed_close(again)
+	testing.expect_value(t, scalar(t, again.store, "SELECT group_concat(id || v) FROM (SELECT * FROM r ORDER BY id)").s, "2TWO,3three")
+	testing.expect_value(t, scalar(t, again.store, "SELECT group_concat(k || v) FROM (SELECT * FROM kv ORDER BY k)").s, "a1,b2,c3")
+}

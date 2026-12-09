@@ -50,8 +50,9 @@ the gaps are named rather than left to be discovered.
   its page goes back on the free list, an interior page left with no entry
   merges with a sibling, and every row that leaves goes before any row that
   comes in, so rows that trade rowids in one commit keep both. A commit that the
-  patcher cannot express (a schema change, a WITHOUT ROWID table, a
-  write-ahead log) re-encodes the file instead. Each index of a table a commit
+  patcher cannot express (a schema change, a write to a WITHOUT ROWID table, a
+  write-ahead log) re-encodes the file instead; a commit that leaves such a
+  table alone patches the file around it. Each index of a table a commit
   wrote is patched where its entries sort: the entry of the row a change
   replaced leaves and the new row's comes in, a page that overflows splits, a
   leaf left empty gives its place back and an interior page left with no entry
@@ -169,7 +170,7 @@ the gaps are named rather than left to be discovered.
   `linux_arm64` and `darwin_arm64`. The POSIX lock is the reason it is checked:
   it carried a missing `core:sys/posix` import and two wrong integer types until
   this round, so the code that a Linux build would run had never been compiled.
-- 560 integration tests covering CRUD, recovery, constraints, transactions,
+- 561 integration tests covering CRUD, recovery, constraints, transactions,
   aggregates, indexes, joins, window functions, triggers, bind parameters,
   snapshots, compaction, migrations, reducers, subscriptions, the scheduler,
   the SQLite reader and writer, the C ABI facade and idempotency.
