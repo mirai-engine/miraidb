@@ -59,7 +59,22 @@ sql_execute :: proc(store: ^Store, sql: string) -> (Sql_Result, Error) {
 // total and enforces the per-call budget. The budget is a post-condition: a
 // statement that overspends is refused rather than truncated.
 sql_execute_params :: proc(store: ^Store, sql: string, params: []Value) -> (Sql_Result, Error) {
-	result, exec_err := sql_execute_priced(store, sql, params)
+	return sql_execute_params_in(&store.default_session, sql, params)
+}
+
+// sql_execute_in runs one statement in a connection's session (A5): who it
+// runs as, and its SET variables, are the session's.
+sql_execute_in :: proc(session: ^Session, sql: string) -> (Sql_Result, Error) {
+	started := now_microseconds()
+	result, err := sql_execute_params_in(session, sql, nil)
+	store_record_query_latency(session.store, now_microseconds() - started)
+	return result, err
+}
+
+// sql_execute_params_in is sql_execute_params in a connection's session.
+sql_execute_params_in :: proc(session: ^Session, sql: string, params: []Value) -> (Sql_Result, Error) {
+	store := session.store
+	result, exec_err := sql_execute_priced(session, sql, params)
 	if exec_err.kind != .None do return {}, exec_err
 	// The counters are atomic, not under the store's lock: a statement ends
 	// while its connection may hold the write lock (a BEGIN a function ran).
@@ -78,7 +93,8 @@ sql_execute_params :: proc(store: ^Store, sql: string, params: []Value) -> (Sql_
 }
 
 @(private)
-sql_execute_priced :: proc(store: ^Store, sql: string, params: []Value) -> (Sql_Result, Error) {
+sql_execute_priced :: proc(session: ^Session, sql: string, params: []Value) -> (Sql_Result, Error) {
+	store := session.store
 	if body, is_pragma := sqlite_pragma_statement(sql); is_pragma {
 		return sql_exec_pragma(store, body, false)
 	}
@@ -99,7 +115,7 @@ sql_execute_priced :: proc(store: ^Store, sql: string, params: []Value) -> (Sql_
 		query^ = parsed
 	}
 	defer statement_cache_give(store, sql, query, generation)
-	return sql_run_statement(store, query.statement, params, query)
+	return sql_run_statement(session, query.statement, params, query)
 }
 
 // STATEMENT_CACHE_SIZE is how many parsed queries a store keeps by their text.
@@ -184,7 +200,10 @@ statement_cache_clear :: proc(store: ^Store) {
 // its resolution rewrites and the links it makes (Statement_Bindings) live in
 // the query's arena, as long as the tree. Without it they live in the
 // transaction's and the run makes no links.
-sql_run_statement :: proc(store: ^Store, statement: Statement, params: []Value, query: ^Query = nil) -> (Sql_Result, Error) {
+sql_run_statement :: proc(session: ^Session, statement: Statement, params: []Value, query: ^Query = nil) -> (Sql_Result, Error) {
+	// The statement runs in a connection's session (A5): its transactions are
+	// begun in it.
+	store := session.store
 	// A statement runs once the ballast is held again (D23).
 	if !oom_settle() do return {}, oom_error()
 	if refusal := store_refusal(store); refusal.kind != .None do return {}, refusal
@@ -193,7 +212,7 @@ sql_run_statement :: proc(store: ^Store, statement: Statement, params: []Value, 
 	defer aggregate_scope_leave(previous)
 	switch stmt in statement {
 	case Select_Stmt, With_Stmt:
-		tx := tx_begin_read(store)
+		tx := tx_begin_read_in(session)
 		result, exec_err := sql_run_query(tx, stmt, params, query)
 		if exec_err.kind == .None {
 			if short := statement_shortfall(); short.kind != .None {
@@ -205,7 +224,7 @@ sql_run_statement :: proc(store: ^Store, statement: Statement, params: []Value, 
 		result.commit_seq = store.commit_seq
 		return result, exec_err
 	case Insert_Stmt, Update_Stmt, Delete_Stmt, Merge_Stmt, Copy_Stmt, Create_Table_Stmt, Alter_Table_Stmt, Create_Type_Stmt, Drop_Table_Stmt, Create_Index_Stmt, Drop_Index_Stmt, Create_View_Stmt, Drop_View_Stmt, Create_Policy_Stmt, Drop_Policy_Stmt, Truncate_Stmt, Create_Trigger_Stmt, Drop_Trigger_Stmt, Grant_Stmt, Create_Virtual_Table_Stmt, Load_Extension_Stmt:
-		tx := tx_begin_write(store)
+		tx := tx_begin_write_in(session)
 		// OR FAIL undoes the failing row alone, which needs the statement journal
 		// even here, where a plain failure simply discards the transaction.
 		fail_mode := statement_fails_partially(stmt)
@@ -252,16 +271,16 @@ sql_run_statement :: proc(store: ^Store, statement: Statement, params: []Value, 
 		result.commit_seq = store.commit_seq
 		return result, ERROR_NONE
 	case Set_Stmt:
-		return sql_exec_set(store, stmt, params)
+		return sql_exec_set(session, stmt, params)
 	case Show_Stmt:
-		return sql_exec_show(store, stmt)
+		return sql_exec_show(session, stmt)
 	case Explain_Stmt:
-		tx := tx_begin_read(store)
+		tx := tx_begin_read_in(session)
 		result, explain_err := sql_exec_explain(tx, stmt, params)
 		tx_end(tx)
 		return result, explain_err
 	case Describe_Stmt:
-		tx := tx_begin_read(store)
+		tx := tx_begin_read_in(session)
 		result, describe_err := sql_exec_describe(tx, stmt)
 		tx_end(tx)
 		return result, describe_err
@@ -287,7 +306,7 @@ sql_run_statement :: proc(store: ^Store, statement: Statement, params: []Value, 
 			statement_name(stmt),
 		)
 	case Reindex_Stmt:
-		tx := tx_begin_write(store)
+		tx := tx_begin_write_in(session)
 		result, reindex_err := sql_exec_mutation(tx, stmt, params)
 		if reindex_err.kind != .None {
 			tx_rollback(tx)
@@ -299,7 +318,7 @@ sql_run_statement :: proc(store: ^Store, statement: Statement, params: []Value, 
 	case Listen_Stmt, Unlisten_Stmt, Notify_Stmt:
 		// These belong to the database, not to a transaction: an embedded call
 		// with no connection identity is the only listener it can have.
-		tx := tx_begin_write(store)
+		tx := tx_begin_write_in(session)
 		result, exec_err := sql_exec_mutation(tx, stmt, params)
 		if exec_err.kind != .None {
 			tx_rollback(tx)
@@ -537,13 +556,13 @@ sql_run_statement_in_tx :: proc(tx: ^Tx, statement: Statement, params: []Value, 
 	case Create_Table_Stmt, Alter_Table_Stmt, Create_Type_Stmt, Drop_Table_Stmt, Create_Index_Stmt, Drop_Index_Stmt, Create_View_Stmt, Drop_View_Stmt, Create_Policy_Stmt, Drop_Policy_Stmt, Truncate_Stmt, Create_Trigger_Stmt, Drop_Trigger_Stmt, Grant_Stmt, Create_Virtual_Table_Stmt, Load_Extension_Stmt:
 		return sql_exec_mutation(tx, stmt, params, query)
 	case Listen_Stmt:
-		store_listen(tx.store, tx.store.session_owner, stmt.channel)
+		store_listen(tx.store, tx_session(tx).owner, stmt.channel)
 		return Sql_Result{kind = .Ack, commit_seq = tx.store.commit_seq}, ERROR_NONE
 	case Unlisten_Stmt:
-		store_unlisten(tx.store, tx.store.session_owner, stmt.channel, stmt.all)
+		store_unlisten(tx.store, tx_session(tx).owner, stmt.channel, stmt.all)
 		return Sql_Result{kind = .Ack, commit_seq = tx.store.commit_seq}, ERROR_NONE
 	case Notify_Stmt:
-		store_notify(tx.store, tx.store.session_owner, stmt.channel, stmt.payload)
+		store_notify(tx.store, tx_session(tx).owner, stmt.channel, stmt.payload)
 		return Sql_Result{kind = .Ack, commit_seq = tx.store.commit_seq}, ERROR_NONE
 	case Reindex_Stmt:
 		// The indexes are rebuilt from the log when the database opens, so there is
@@ -572,9 +591,9 @@ sql_run_statement_in_tx :: proc(tx: ^Tx, statement: Statement, params: []Value, 
 	case Close_Cursor_Stmt:
 		return sql_exec_close_cursor(tx, stmt)
 	case Set_Stmt:
-		return sql_exec_set(tx.store, stmt, params, tx.locked)
+		return sql_exec_set(tx_session(tx), stmt, params, tx.locked)
 	case Show_Stmt:
-		return sql_exec_show(tx.store, stmt, tx.locked)
+		return sql_exec_show(tx_session(tx), stmt, tx.locked)
 	case Explain_Stmt:
 		return sql_exec_explain(tx, stmt, params)
 	case Describe_Stmt:
@@ -902,13 +921,13 @@ sql_exec_mutation :: proc(tx: ^Tx, statement: Statement, params: []Value, query:
 		// already has: the in-transaction dispatch answers these.
 		return {}, errf(.Internal, "%s is answered by the transaction", statement_name(stmt))
 	case Listen_Stmt:
-		store_listen(tx.store, tx.store.session_owner, stmt.channel)
+		store_listen(tx.store, tx_session(tx).owner, stmt.channel)
 		return Sql_Result{kind = .Ack, commit_seq = tx.store.commit_seq}, ERROR_NONE
 	case Unlisten_Stmt:
-		store_unlisten(tx.store, tx.store.session_owner, stmt.channel, stmt.all)
+		store_unlisten(tx.store, tx_session(tx).owner, stmt.channel, stmt.all)
 		return Sql_Result{kind = .Ack, commit_seq = tx.store.commit_seq}, ERROR_NONE
 	case Notify_Stmt:
-		store_notify(tx.store, tx.store.session_owner, stmt.channel, stmt.payload)
+		store_notify(tx.store, tx_session(tx).owner, stmt.channel, stmt.payload)
 		return Sql_Result{kind = .Ack, commit_seq = tx.store.commit_seq}, ERROR_NONE
 	case Analyze_Stmt:
 		// ANALYZE needs the tables, not the transaction: it belongs to the store.
@@ -1165,6 +1184,12 @@ sql_price :: proc(store: ^Store, result: ^Sql_Result) -> Error {
 // prepared_execute runs a prepared statement against the store, pricing it like
 // sql_execute does.
 prepared_execute :: proc(store: ^Store, prepared: ^Stmt_Prepared, params: []Value) -> (Sql_Result, Error) {
+	return prepared_execute_in(&store.default_session, prepared, params)
+}
+
+// prepared_execute_in runs a prepared statement in a connection's session.
+prepared_execute_in :: proc(session: ^Session, prepared: ^Stmt_Prepared, params: []Value) -> (Sql_Result, Error) {
+	store := session.store
 	if prepared == nil do return {}, errf(.Invalid_Argument, "no prepared statement")
 	if prepared.is_pragma do return sql_exec_pragma(store, prepared.pragma_body, false)
 	if prepared_stale(store, prepared) {
@@ -1172,7 +1197,7 @@ prepared_execute :: proc(store: ^Store, prepared: ^Stmt_Prepared, params: []Valu
 	}
 	defer prepared_settle(prepared)
 	// The tree runs again: the names its resolution rewrites live with it.
-	result, exec_err := sql_run_statement(store, prepared.query.statement, params, &prepared.query)
+	result, exec_err := sql_run_statement(session, prepared.query.statement, params, &prepared.query)
 	if exec_err.kind != .None do return {}, exec_err
 	if price_err := sql_price(store, &result); price_err.kind != .None do return {}, price_err
 	return result, ERROR_NONE
@@ -1246,13 +1271,10 @@ sql_exec_describe :: proc(tx: ^Tx, stmt: Describe_Stmt) -> (Sql_Result, Error) {
 
 // --- SET, SHOW and EXPLAIN -------------------------------------------------
 
-sql_exec_set :: proc(store: ^Store, stmt: Set_Stmt, params: []Value, locked := false) -> (Sql_Result, Error) {
-	// SET writes the session variable map, so it takes the exclusive lock and
-	// uses the unlocked store helpers (the lock is not re-entrant).
-	if !locked {
-		sync.lock(&store.mutex)
-		defer sync.unlock(&store.mutex)
-	}
+sql_exec_set :: proc(session: ^Session, stmt: Set_Stmt, params: []Value, locked := false) -> (Sql_Result, Error) {
+	// SET writes the connection's session (A5): its identity or a variable.
+	// A connection is used by one thread at a time, so no lock is taken.
+	store := session.store
 	set_ctx := eval_context(Eval_Ctx{params = params})
 	value, eval_err := eval_expr(&set_ctx, stmt.value)
 	if eval_err.kind != .None do return {}, eval_err
@@ -1263,10 +1285,10 @@ sql_exec_set :: proc(store: ^Store, stmt: Set_Stmt, params: []Value, locked := f
 		if coerce_err.kind != .None {
 			return {}, error_wrap(coerce_err, .Invalid_Type, "SET identity needs a 32-byte hex string")
 		}
-		store_set_identity(store, value_identity_of(coerced))
+		session_set_identity(session, value_identity_of(coerced))
 		return Sql_Result{kind = .Ack, commit_seq = store.commit_seq}, ERROR_NONE
 	}
-	if set_err := store_set_variable_locked(store, stmt.name, value); set_err.kind != .None {
+	if set_err := session_set_variable(session, stmt.name, value); set_err.kind != .None {
 		return {}, set_err
 	}
 	return Sql_Result{kind = .Ack, commit_seq = store.commit_seq}, ERROR_NONE
@@ -1282,7 +1304,8 @@ show_columns :: proc(names: ..string) -> []string {
 	return out
 }
 
-sql_exec_show :: proc(store: ^Store, stmt: Show_Stmt, locked := false) -> (Sql_Result, Error) {
+sql_exec_show :: proc(session: ^Session, stmt: Show_Stmt, locked := false) -> (Sql_Result, Error) {
+	store := session.store
 	if !locked {
 		sync.shared_lock(&store.mutex)
 		defer sync.shared_unlock(&store.mutex)
@@ -1377,14 +1400,14 @@ sql_exec_show :: proc(store: ^Store, stmt: Show_Stmt, locked := false) -> (Sql_R
 		if strings.equal_fold(stmt.name, "identity") {
 			row := make([]Value, 2)
 			row[0] = value_string(result_own("identity"))
-			row[1] = value_identity(store_identity(store))
+			row[1] = value_identity(session_identity(session))
 			append(&rows, row)
 			result.rows = make([][]Value, len(rows))
 			copy(result.rows, rows[:])
 			delete(rows)
 			return result, ERROR_NONE
 		}
-		value, found := store_get_variable_locked(store, stmt.name)
+		value, found := session_get_variable(session, stmt.name)
 		if !found {
 			sql_result_destroy(&result)
 			return {}, errf(.Invalid_Argument, "variable %s is not set", stmt.name)
@@ -1394,10 +1417,10 @@ sql_exec_show :: proc(store: ^Store, stmt: Show_Stmt, locked := false) -> (Sql_R
 		row[1] = value
 		append(&rows, row)
 	} else {
-		names := store_variable_names_locked(store, context.allocator)
+		names := session_variable_names(session, context.allocator)
 		defer delete(names)
 		for name in names {
-			if value, found := store_get_variable_locked(store, name); found {
+			if value, found := session_get_variable(session, name); found {
 				row := make([]Value, 2)
 				row[0] = value_string(strings.clone(name))
 				row[1] = value

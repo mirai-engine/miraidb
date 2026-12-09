@@ -3148,7 +3148,7 @@ test_tokens :: proc(t: ^testing.T) {
 	testing.expect(t, db.error_ok(decode_err))
 	testing.expect_value(t, decoded.affected, 1)
 	db.sql_result_destroy(&decoded)
-	testing.expect_value(t, store.identity[0], u8(7))
+	testing.expect_value(t, db.store_identity(store)[0], u8(7))
 
 	// Unknown and expired tokens are rejected.
 	bad := wire_ask(host, db.wire_encode_auth("nope"))

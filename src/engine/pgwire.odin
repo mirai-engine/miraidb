@@ -353,7 +353,7 @@ pg_handle_message :: proc(host: ^Host, data: []u8) -> (response: []u8, close: bo
 // result messages followed by ReadyForQuery.
 pg_simple_query :: proc(host: ^Host, sql: string) -> []u8 {
 	out := make([dynamic]u8, 0, 256)
-	result, exec_err := sql_execute(host.store, sql)
+	result, exec_err := sql_execute_in(host_session(host), sql)
 	if exec_err.kind != .None {
 		pg_append(&out, pg_error_from(exec_err))
 		error_free(&exec_err)
@@ -425,6 +425,9 @@ Pg_Session :: struct {
 	// owner is the identity the server gave this connection: LISTEN records it and
 	// NOTIFY delivers to it.
 	owner:      u64,
+	// connection is the engine session the connection's statements run in (A5):
+	// made on its first message, on the host's store.
+	connection: Session,
 	// copy is a COPY FROM STDIN waiting for its CopyDone. The parsed statement
 	// keeps its own arena, because the rows arrive after the Query message is
 	// gone.
@@ -504,7 +507,7 @@ pg_copy_message :: proc(host: ^Host, session: ^Pg_Session, data: []u8) -> []u8 {
 @(private)
 pg_copy_tx :: proc(host: ^Host, session: ^Pg_Session) -> (^Tx, bool) {
 	if session != nil && session.tx != nil do return session.tx, false
-	return tx_begin_write(host.store), true
+	return tx_begin_write_in(host_session(host)), true
 }
 
 // pg_copy_parse parses a statement and keeps its query alive when it is a COPY:
@@ -627,6 +630,7 @@ pg_session_destroy :: proc(session: ^Pg_Session) {
 		delete(name)
 	}
 	delete(session.portals)
+	session_destroy(&session.connection)
 	free(session)
 }
 
@@ -811,7 +815,7 @@ pg_describe_select :: proc(host: ^Host, sql: string) -> []u8 {
 	}
 	describe_sql := pg_neutralize_params(sql)
 	defer delete(describe_sql)
-	result, exec_err := sql_execute(host.store, describe_sql)
+	result, exec_err := sql_execute_in(host_session(host), describe_sql)
 	if exec_err.kind != .None {
 		error_free(&exec_err)
 		return pg_no_data()
@@ -986,6 +990,25 @@ pg_data_row_binary :: proc(row: []Value, oids: []u32, formats: []i16) -> []u8 {
 // protocol. Extended statements are executed in text format; a binary format
 // request is refused with an error instead of returning corrupt bytes.
 pg_handle_session_message :: proc(
+	host: ^Host,
+	session: ^Pg_Session,
+	data: []u8,
+) -> (response: []u8, close: bool) {
+	// The message runs in the connection's session: a PostgreSQL connection
+	// proves the server's password, not an identity, so it starts as nobody,
+	// and what a SET inside it changes is its own (A5).
+	if session.connection.store != host.store {
+		session_init(&session.connection, host.store)
+		session.connection.owner = session.owner
+	}
+	outer := host.session
+	host.session = &session.connection
+	defer host.session = outer
+	return pg_handle_session_message_in(host, session, data)
+}
+
+@(private)
+pg_handle_session_message_in :: proc(
 	host: ^Host,
 	session: ^Pg_Session,
 	data: []u8,
@@ -1305,7 +1328,7 @@ PG_ABORTED :: "current transaction is aborted, commands ignored until end of tra
 @(private)
 pg_run :: proc(host: ^Host, session: ^Pg_Session, sql: string, params: []Value) -> (Sql_Result, Error) {
 	if session != nil && session.tx != nil do return sql_execute_in_tx_params(session.tx, sql, params)
-	return sql_execute_params(host.store, sql, params)
+	return sql_execute_params_in(host_session(host), sql, params)
 }
 
 // pg_session_simple_query runs a Query message: one or more statements separated
@@ -1372,7 +1395,7 @@ pg_transaction_control :: proc(host: ^Host, session: ^Pg_Session, sql: string, o
 	case "BEGIN", "START":
 		if first == "START" && second != "TRANSACTION" do return false
 		if session.tx == nil {
-			session.tx = tx_begin_write(host.store)
+			session.tx = tx_begin_write_in(host_session(host))
 			session.failed = false
 		}
 		// PostgreSQL warns about a nested BEGIN and keeps the open transaction.

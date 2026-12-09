@@ -130,7 +130,6 @@ Store :: struct {
 	// background compactor) has its own context, so it must allocate and free
 	// with the same allocator the store's memory came from.
 	alloc:         mem.Allocator,
-	variables:     map[string]Value,
 	// functions are the host's scalar functions, keyed by their lowercased name.
 	// They live in this process, not in the log: a reopen starts without them.
 	functions:     map[string]Scalar_Function_Def,
@@ -176,9 +175,6 @@ Store :: struct {
 	// database that never granted anything skips the check entirely.
 	grants_checked: bool,
 	grants_active:  bool,
-	// identity is the caller the policies see. A server would set it per
-	// connection; the embedded API sets it per store.
-	identity:      Identity,
 	// token_key is the HMAC key credential digests are built with, loaded on
 	// first use. It lives here rather than on the Host because a token is a
 	// property of the database: an embedded connection that never built a Host
@@ -217,10 +213,6 @@ Store :: struct {
 	// none and the delivery is dropped.
 	on_notify:     Notification_Deliver,
 	on_notify_ctx: rawptr,
-	// session_owner is the connection making the call that is running. Statements
-	// run one at a time under the statement lock, so one field is enough and
-	// LISTEN knows who is listening.
-	session_owner: u64,
 	// rows_scanned is how many rows every scan visited since the last reset. It is
 	// what proves a predicate narrows a scan instead of being checked per row.
 	rows_scanned: u64,
@@ -447,7 +439,6 @@ store_open :: proc(path: string, options: Store_Options) -> (^Store, Error) {
 	store.alloc = context.allocator
 	store.tables = make(map[string]^Table)
 	store.attached = make(map[string]^Store)
-	store.variables = make(map[string]Value)
 	store.functions = make(map[string]Scalar_Function_Def)
 	store.aggregates = make(map[string]Aggregate_Function_Def)
 	store.collations = make(map[string]Collation_Def)
@@ -612,11 +603,7 @@ store_close :: proc(store: ^Store) {
 	for name in store.mirror_touched do delete(name)
 	delete(store.mirror_touched)
 	delete(store.sqlite_mirror)
-	for name, value in store.variables {
-		delete(name)
-		value_deep_free(value, context.allocator)
-	}
-	delete(store.variables)
+	session_destroy(&store.default_session)
 	statement_cache_clear(store)
 	tree_cache_clear(store)
 	trigger_lists_clear(store)
@@ -1230,67 +1217,15 @@ store_set_progress :: proc(store: ^Store, every: int, handler: proc(ctx: rawptr)
 
 // --- Identity --------------------------------------------------------------
 
+// store_set_identity sets who the calls with no connection run as: the store's
+// own session (Store.default_session). A connection sets its own
+// (session_set_identity).
 store_set_identity :: proc(store: ^Store, identity: Identity) {
-	store.identity = identity
+	store.default_session.identity = identity
 }
 
 store_identity :: proc(store: ^Store) -> Identity {
-	return store.identity
-}
-
-// --- Session variables -----------------------------------------------------
-
-// store_set_variable records a value for the running process. Variables are not
-// part of the log: they belong to the session, not to the database.
-store_set_variable :: proc(store: ^Store, name: string, value: Value) -> Error {
-	sync.lock(&store.mutex)
-	defer sync.unlock(&store.mutex)
-	return store_set_variable_locked(store, name, value)
-}
-
-// store_set_variable_locked is store_set_variable for a caller that already
-// holds the store lock. The lock is not re-entrant across platforms, so the
-// statement layer uses these variants instead of nesting locks.
-store_set_variable_locked :: proc(store: ^Store, name: string, value: Value) -> Error {
-	if len(name) == 0 {
-		return errf(.Invalid_Argument, "a variable needs a name")
-	}
-	// A name set again keeps the key the map already holds.
-	lookup := strings.to_lower(name, context.temp_allocator)
-	if existing, found := store.variables[lookup]; found {
-		value_deep_free(existing, context.allocator)
-		store.variables[lookup] = value_clone(value, context.allocator)
-		return ERROR_NONE
-	}
-	store.variables[strings.clone(lookup)] = value_clone(value, context.allocator)
-	return ERROR_NONE
-}
-
-store_get_variable :: proc(store: ^Store, name: string) -> (Value, bool) {
-	sync.lock(&store.mutex)
-	defer sync.unlock(&store.mutex)
-	return store_get_variable_locked(store, name)
-}
-
-// store_get_variable_locked is store_get_variable for a locked caller.
-store_get_variable_locked :: proc(store: ^Store, name: string) -> (Value, bool) {
-	value, found := store.variables[strings.to_lower(name, context.temp_allocator)]
-	if !found do return {}, false
-	return value_clone(value, context.allocator), true
-}
-
-store_variable_names :: proc(store: ^Store, alloc: mem.Allocator) -> []string {
-	sync.lock(&store.mutex)
-	defer sync.unlock(&store.mutex)
-	return store_variable_names_locked(store, alloc)
-}
-
-// store_variable_names_locked is store_variable_names for a locked caller.
-store_variable_names_locked :: proc(store: ^Store, alloc: mem.Allocator) -> []string {
-	names := make([dynamic]string, 0, len(store.variables), alloc)
-	for name in store.variables do append(&names, name)
-	slice_sort_strings(names[:])
-	return names[:]
+	return store.default_session.identity
 }
 
 // --- Replay ----------------------------------------------------------------

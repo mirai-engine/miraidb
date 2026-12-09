@@ -199,9 +199,11 @@ Client :: struct {
 	queue:   u64,
 	dropped: u64,
 	drop:    bool,
-	// identity is the caller this connection authenticated as. Each request runs
-	// with it, so two clients never share the identity the policies see.
-	identity: Identity,
+	// session is this connection's (A5): who it authenticated as and its SET
+	// variables. Each request runs in it, so two clients never share the
+	// identity the policies see. On the heap: the registry holds clients by
+	// value.
+	session: ^Session,
 }
 
 Subscription :: struct {
@@ -212,6 +214,10 @@ Subscription :: struct {
 
 Host :: struct {
 	store:                ^Store,
+	// session is the connection whose request runs now (A5): the transport
+	// sets it around a request, under the statement lock it already takes, and
+	// host_session answers it, or the store's own when no request runs.
+	session:              ^Session,
 	reducers:             map[string]Reducer_Def,
 	modules:              map[string]Module,
 	// remote_modules are the modules that run in another process, keyed by name.
@@ -336,6 +342,11 @@ host_destroy :: proc(host: ^Host) {
 	// messages are the host's too: a host that registered a module, took a
 	// client or ran a procedure left each one behind.
 	delete(host.modules)
+	for _, client in host.clients {
+		if client.session == nil do continue
+		session_destroy(client.session)
+		free(client.session)
+	}
 	delete(host.clients)
 	host_clear_procedure_logs(host)
 	host_remote_conns_close(host)
@@ -442,7 +453,7 @@ host_call :: proc(host: ^Host, name: string, args: []Value) -> Error {
 		if coerce_err.kind != .None do return coerce_err
 		coerced[i] = value
 	}
-	tx := tx_begin_write(host.store)
+	tx := tx_begin_write_in(host_session(host))
 	ctx := Reducer_Ctx {
 		tx     = tx,
 		host   = host,
@@ -1630,7 +1641,7 @@ host_agg_prepare :: proc(host: ^Host, entry: ^Subscription_Query) -> bool {
 	entry.agg_groups = make(map[string]Agg_Group)
 	entry.agg_by_row = make(map[Row_Id]string)
 
-	tx := tx_begin_read(host.store)
+	tx := tx_begin_read_in(host_session(host))
 	defer tx_end(tx)
 	base, table_err := tx_table(tx, stmt.from.name)
 	if table_err.kind != .None {
@@ -1734,7 +1745,7 @@ host_apply_incremental_aggregate :: proc(
 			return false
 		}
 	}
-	tx := tx_begin_read(host.store)
+	tx := tx_begin_read_in(host_session(host))
 	defer tx_end(tx)
 	base, table_err := tx_table(tx, stmt.from.name)
 	if table_err.kind != .None {
@@ -1881,7 +1892,7 @@ host_join_prepare :: proc(host: ^Host, entry: ^Subscription_Query) -> bool {
 		delete(tables)
 		delete(aliases)
 	}
-	tx := tx_begin_read(host.store)
+	tx := tx_begin_read_in(host_session(host))
 	defer tx_end(tx)
 	if !host_join_tables(tx, stmt, tables, aliases) do return false
 	star := make([]Source, source_count, tx.alloc)
@@ -2077,7 +2088,7 @@ host_apply_incremental_join :: proc(
 		delete(tables)
 		delete(aliases)
 	}
-	tx := tx_begin_read(host.store)
+	tx := tx_begin_read_in(host_session(host))
 	defer tx_end(tx)
 	if !host_join_tables(tx, stmt, tables, aliases) do return false
 	// Row policies and views need the full evaluation.
@@ -2196,7 +2207,7 @@ host_evaluate :: proc(
 	if !is_select {
 		return nil, nil, errf(.Internal, "a subscription lost its statement")
 	}
-	tx := tx_begin_read(host.store)
+	tx := tx_begin_read_in(host_session(host))
 	result, eval_err := sql_exec_select(tx, select_stmt, nil)
 	tx_end(tx)
 	if eval_err.kind != .None do return nil, nil, eval_err
@@ -2273,7 +2284,7 @@ host_apply_incremental :: proc(
 ) -> bool {
 	stmt, is_select := entry.query.statement.(Select_Stmt)
 	if !is_select || !host_query_is_incremental(entry) do return false
-	tx := tx_begin_read(host.store)
+	tx := tx_begin_read_in(host_session(host))
 	defer tx_end(tx)
 	policies, policy_err := policy_load(tx, entry.table)
 	if policy_err.kind != .None {
@@ -2600,7 +2611,7 @@ SCHEDULE_TABLE :: "_schedule"
 host_ensure_schedule :: proc(host: ^Host) -> Error {
 	exists := false
 	has_interval := false
-	tx := tx_begin_read(host.store)
+	tx := tx_begin_read_in(host_session(host))
 	if table, table_err := tx_table(tx, SCHEDULE_TABLE); table_err.kind == .None {
 		exists = true
 		_, has_interval = schema_column_index(&table.schema, "interval_us")
@@ -2751,7 +2762,7 @@ host_tick :: proc(host: ^Host, now_us: i64) -> (ran: int, first_error: Error) {
 			continue
 		}
 
-		tx := tx_begin_write(host.store)
+		tx := tx_begin_write_in(host_session(host))
 		move_err: Error
 		if interval_us > 0 {
 			// Move the row before calling: the reducer must not see its own call
@@ -2819,7 +2830,7 @@ reschedule_schedule_row :: proc(tx: ^Tx, id, at_us: i64) -> Error {
 
 @(private)
 host_drop_schedule_row :: proc(host: ^Host, id: i64) {
-	tx := tx_begin_write(host.store)
+	tx := tx_begin_write_in(host_session(host))
 	if err := delete_schedule_row(tx, id); err.kind != .None {
 		tx_rollback(tx)
 		return
@@ -2837,7 +2848,7 @@ host_reschedule_or_drop :: proc(host: ^Host, id: i64, at_us, interval_us, now_us
 		host_drop_schedule_row(host, id)
 		return
 	}
-	tx := tx_begin_write(host.store)
+	tx := tx_begin_write_in(host_session(host))
 	if err := reschedule_schedule_row(tx, id, next_schedule_time(at_us, interval_us, now_us)); err.kind != .None {
 		tx_rollback(tx)
 		return
@@ -2958,7 +2969,7 @@ host_call_at :: proc(
 		coerced[i] = value
 	}
 
-	tx := tx_begin_write(host.store)
+	tx := tx_begin_write_in(host_session(host))
 	seen, seen_err := sql_execute_in_tx_params(
 		tx,
 		"SELECT response FROM _request WHERE id = ?",
@@ -3051,7 +3062,10 @@ host_client_connect :: proc(host: ^Host, owner: u64) -> bool {
 	defer sync.mutex_unlock(&host.clients_mutex)
 	if _, exists := host.clients[owner]; exists do return true
 	if host.max_clients > 0 && len(host.clients) >= host.max_clients do return false
-	host.clients[owner] = Client{owner = owner, connected_us = host.now_us}
+	session := new(Session)
+	session_init(session, host.store)
+	session.owner = owner
+	host.clients[owner] = Client{owner = owner, connected_us = host.now_us, session = session}
 	return true
 }
 
@@ -3063,6 +3077,10 @@ host_client_connect :: proc(host: ^Host, owner: u64) -> bool {
 // cannot race the walk. The registry itself is always locked here.
 host_client_disconnect :: proc(host: ^Host, owner: u64) {
 	sync.mutex_lock(&host.clients_mutex)
+	if client, exists := host.clients[owner]; exists && client.session != nil {
+		session_destroy(client.session)
+		free(client.session)
+	}
 	delete_key(&host.clients, owner)
 	sync.mutex_unlock(&host.clients_mutex)
 	host_drop_owned(host, owner)
@@ -3077,15 +3095,19 @@ host_client_get :: proc(host: ^Host, owner: u64) -> (Client, bool) {
 	return client, exists
 }
 
-// host_client_set_identity records the identity a request left behind, so the
-// next request from the same connection runs under it.
-host_client_set_identity :: proc(host: ^Host, owner: u64, identity: Identity) {
+// host_client_session is a connection's session, or nil for one the registry
+// does not know.
+host_client_session :: proc(host: ^Host, owner: u64) -> ^Session {
 	sync.mutex_lock(&host.clients_mutex)
 	defer sync.mutex_unlock(&host.clients_mutex)
 	client, exists := host.clients[owner]
-	if !exists do return
-	client.identity = identity
-	host.clients[owner] = client
+	return exists ? client.session : nil
+}
+
+// host_session is the session the running request belongs to: its
+// connection's, or the store's own for a call with no connection (A5).
+host_session :: proc(host: ^Host) -> ^Session {
+	return host.session != nil ? host.session : &host.store.default_session
 }
 
 // host_client_add_bytes counts a response against the connection's outbox.

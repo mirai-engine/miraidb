@@ -1,5 +1,6 @@
 package tests
 
+import "core:fmt"
 import "core:testing"
 
 import db "../engine"
@@ -26,4 +27,53 @@ test_a_transaction_runs_in_its_connections_session :: proc(t: ^testing.T) {
 	tx := db.tx_begin_read(a.store)
 	testing.expect(t, db.tx_session(tx) == &a.store.default_session)
 	db.tx_rollback(tx)
+}
+
+// Two server connections each keep their own identity and SET variables (A5):
+// the store used to carry one identity, set before each request, and one map of
+// variables every connection shared.
+@(test)
+test_two_connections_keep_their_own_identity_and_variables :: proc(t: ^testing.T) {
+	store, host := fresh_host(t, "session_identity")
+	if store == nil do return
+	defer destroy_host(store, host, "session_identity")
+	testing.expect(t, db.host_client_connect(host, 1))
+	testing.expect(t, db.host_client_connect(host, 2))
+	ask :: proc(t: ^testing.T, host: ^db.Host, owner: u64, sql: string) -> string {
+		request := db.wire_encode_query(sql, nil)
+		defer delete(request)
+		response := db.wire_request_owned(host, request, owner)
+		defer delete(response)
+		result, err := db.wire_decode_result(response, context.allocator)
+		if !db.error_ok(err) {
+			db.error_free(&err)
+			return "error"
+		}
+		defer db.sql_result_destroy(&result)
+		if len(result.rows) == 0 || len(result.rows[0]) == 0 do return ""
+		// The last column: a SHOW answers its name, then its value.
+		row := result.rows[0]
+		value := row[len(row) - 1]
+		#partial switch value.kind {
+		case .String:
+			return fmt.tprintf("%s", value.s)
+		case .Int:
+			return fmt.tprintf("%d", value.i)
+		case .Identity:
+			identity := db.value_identity_of(value)
+			return fmt.tprintf("%02x%02x%02x%02x", identity[0], identity[1], identity[2], identity[3])
+		}
+		return fmt.tprintf("%v", value.kind)
+	}
+	ONE :: "0101010101010101010101010101010101010101010101010101010101010101"
+	ask(t, host, 1, "SET identity = '" + ONE + "'")
+	ask(t, host, 2, "SET answer = 42")
+	// Interleaved: each request runs as its own connection.
+	testing.expect_value(t, ask(t, host, 1, "SHOW identity"), "01010101")
+	testing.expect_value(t, ask(t, host, 2, "SHOW identity"), "00000000")
+	testing.expect_value(t, ask(t, host, 2, "SHOW answer"), "42")
+	testing.expect_value(t, ask(t, host, 1, "SHOW answer"), "error")
+	testing.expect_value(t, ask(t, host, 1, "SHOW identity"), "01010101")
+	db.host_client_disconnect(host, 1)
+	db.host_client_disconnect(host, 2)
 }

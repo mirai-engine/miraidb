@@ -258,19 +258,16 @@ wire_request :: proc(host: ^Host, data: []u8) -> []u8 {
 // created by this message belong to `owner` and host_drop_owned removes them.
 wire_request_owned :: proc(host: ^Host, data: []u8, owner: u64) -> []u8 {
 	host.metric_requests += 1
-	// The identity belongs to the connection, not to the store: before the
-	// request the store carries the caller's identity, and a token or SET
-	// identity inside the request is kept for the next one. An embedded caller
-	// (owner 0) keeps using the store identity directly.
+	// The request runs in its connection's session (A5): who it is, and what a
+	// token or SET identity inside it changes, stay with the connection for its
+	// next request. A call with no connection (owner 0) runs in the session the
+	// caller set, or the store's own.
+	outer := host.session
 	if owner != 0 {
-		if client, exists := host_client_get(host, owner); exists {
-			store_set_identity(host.store, client.identity)
-		}
+		if session := host_client_session(host, owner); session != nil do host.session = session
 	}
 	response := wire_dispatch_owned(host, data, owner)
-	if owner != 0 {
-		host_client_set_identity(host, owner, store_identity(host.store))
-	}
+	host.session = outer
 	host_client_add_bytes(host, owner, u64(len(response)))
 	if len(response) >= 4 {
 		kind := u32(response[0]) | u32(response[1]) << 8 | u32(response[2]) << 16 | u32(response[3]) << 24
@@ -309,7 +306,7 @@ wire_dispatch_owned :: proc(host: ^Host, data: []u8, owner: u64) -> []u8 {
 	case WIRE_QUERY:
 		sql := br_read_string(&r, context.temp_allocator)
 		params := wire_read_values(&r, context.temp_allocator)
-		result, exec_err := sql_execute_params(host.store, sql, params)
+		result, exec_err := sql_execute_params_in(host_session(host), sql, params)
 		if exec_err.kind != .None do return wire_encode_error(exec_err)
 		defer sql_result_destroy(&result)
 		return wire_encode_result(result)
@@ -336,7 +333,7 @@ wire_dispatch_owned :: proc(host: ^Host, data: []u8, owner: u64) -> []u8 {
 		if !valid {
 			return wire_encode_error(errf(.Permission_Denied, "invalid or expired token"))
 		}
-		store_set_identity(host.store, identity)
+		session_set_identity(host_session(host), identity)
 		return wire_encode_result(
 			Sql_Result{kind = .Ack, affected = 1, commit_seq = host.store.commit_seq},
 		)

@@ -188,7 +188,7 @@ Module_Scan :: struct {
 
 module_scan_begin :: proc(host: ^Host, table: string) -> (^Module_Scan, Error) {
 	scan := new(Module_Scan)
-	scan.tx = tx_begin_read(host.store)
+	scan.tx = tx_begin_read_in(host_session(host))
 	scan.table = table
 	if collect_err := tx_collect(scan.tx, table, &scan.rows); collect_err.kind != .None {
 		tx_end(scan.tx)
@@ -214,7 +214,7 @@ module_scan_end :: proc(scan: ^Module_Scan) {
 
 // module_insert commits one row and returns its id.
 module_insert :: proc(host: ^Host, table: string, values: []Value) -> (Row_Id, Error) {
-	tx := tx_begin_write(host.store)
+	tx := tx_begin_write_in(host_session(host))
 	id, insert_err := tx_insert(tx, table, values)
 	if insert_err.kind != .None {
 		tx_rollback(tx)
@@ -225,7 +225,7 @@ module_insert :: proc(host: ^Host, table: string, values: []Value) -> (Row_Id, E
 }
 
 module_update :: proc(host: ^Host, table: string, id: Row_Id, values: []Value) -> Error {
-	tx := tx_begin_write(host.store)
+	tx := tx_begin_write_in(host_session(host))
 	if update_err := tx_update(tx, table, id, values); update_err.kind != .None {
 		tx_rollback(tx)
 		return update_err
@@ -234,7 +234,7 @@ module_update :: proc(host: ^Host, table: string, id: Row_Id, values: []Value) -
 }
 
 module_delete :: proc(host: ^Host, table: string, id: Row_Id) -> Error {
-	tx := tx_begin_write(host.store)
+	tx := tx_begin_write_in(host_session(host))
 	if delete_err := tx_delete(tx, table, id); delete_err.kind != .None {
 		tx_rollback(tx)
 		return delete_err
@@ -244,7 +244,7 @@ module_delete :: proc(host: ^Host, table: string, id: Row_Id) -> Error {
 
 // module_delete_range removes the visible rows whose id is in [from, to].
 module_delete_range :: proc(host: ^Host, table: string, from_id, to_id: Row_Id) -> (int, Error) {
-	tx := tx_begin_write(host.store)
+	tx := tx_begin_write_in(host_session(host))
 	rows: [dynamic]Row
 	if collect_err := tx_collect(tx, table, &rows); collect_err.kind != .None {
 		delete(rows)
@@ -270,7 +270,7 @@ module_delete_range :: proc(host: ^Host, table: string, from_id, to_id: Row_Id) 
 
 // module_identity is the identity policies see for this call.
 module_identity :: proc(host: ^Host) -> Identity {
-	return store_identity(host.store)
+	return host_session(host).identity
 }
 
 // module_authenticate resolves a session token or JWT exactly like the

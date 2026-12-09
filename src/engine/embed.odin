@@ -458,7 +458,7 @@ embed_run_statement :: proc(conn: ^Embed_Conn, prepared: ^Stmt_Prepared, params:
 		}
 		return result, err
 	}
-	return prepared_execute(conn.store, prepared, params)
+	return prepared_execute_in(&conn.session, prepared, params)
 }
 
 // oom_refuse is what a prepare answers when the ballast could not be held: the
@@ -504,7 +504,8 @@ embed_backup :: proc(conn: ^Embed_Conn, path: string) -> Error {
 //
 // An embedded caller is sometimes the host and sometimes a guest of one: a
 // program that embeds the engine still has row policies, and they filter by the
-// identity the store carries, which starts as the all-zero identity - the same
+// identity the connection carries (its session, A5), which starts as the
+// all-zero identity - the same
 // state a server connection is in before it authenticates. These four calls are
 // what a C caller needs to make that choice, and they work without a Host because
 // a token is a row in the database, not a piece of the reducer catalog.
@@ -512,7 +513,7 @@ embed_backup :: proc(conn: ^Embed_Conn, path: string) -> Error {
 // embed_set_identity makes `identity` the caller the policies see.
 embed_set_identity :: proc(conn: ^Embed_Conn, identity: Identity) -> Error {
 	if conn == nil do return errf(.Invalid_Argument, "no connection")
-	store_set_identity(conn.store, identity)
+	session_set_identity(&conn.session, identity)
 	embed_succeed(conn)
 	return ERROR_NONE
 }
@@ -520,7 +521,7 @@ embed_set_identity :: proc(conn: ^Embed_Conn, identity: Identity) -> Error {
 // embed_identity reports the identity the policies see.
 embed_identity :: proc(conn: ^Embed_Conn) -> Identity {
 	if conn == nil do return {}
-	return store_identity(conn.store)
+	return session_identity(&conn.session)
 }
 
 // embed_authenticate resolves a token and, if it is live, installs the identity it
@@ -532,7 +533,7 @@ embed_authenticate :: proc(conn: ^Embed_Conn, token: string) -> Error {
 	if !valid {
 		return embed_fail(conn, errf(.Permission_Denied, "invalid or expired token"))
 	}
-	store_set_identity(conn.store, identity)
+	session_set_identity(&conn.session, identity)
 	embed_succeed(conn)
 	return ERROR_NONE
 }

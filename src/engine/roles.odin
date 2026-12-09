@@ -218,7 +218,7 @@ sql_exec_grant :: proc(tx: ^Tx, stmt: Grant_Stmt) -> (Sql_Result, Error) {
 has_role :: proc(tx: ^Tx, role: string) -> (bool, Error) {
 	if tx == nil do return false, ERROR_NONE
 	if tx_table_probe(tx, ROLE_TABLE) == nil do return false, ERROR_NONE
-	identity := identity_text(tx.store.identity)
+	identity := identity_text(tx_session(tx).identity)
 	defer delete(identity)
 	return roles_row_exists(
 		tx,
@@ -244,7 +244,7 @@ permission_allows :: proc(tx: ^Tx, table_name, action: string) -> (bool, Error) 
 		}
 	}
 	if !tx.store.grants_active do return true, ERROR_NONE
-	identity := identity_text(tx.store.identity)
+	identity := identity_text(tx_session(tx).identity)
 	defer delete(identity)
 	result, err := sql_execute_in_tx_params(
 		tx,

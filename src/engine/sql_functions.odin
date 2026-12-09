@@ -645,7 +645,7 @@ eval_call_builtin :: proc(ctx: ^Eval_Ctx, call: Call_Expr, lowered: string, disp
 			return {}, errf(.Invalid_Argument, "current_identity() takes no arguments")
 		}
 		if ctx.tx == nil do return value_identity(Identity{}), ERROR_NONE
-		return value_identity(ctx.tx.store.identity), ERROR_NONE
+		return value_identity(tx_session(ctx.tx).identity), ERROR_NONE
 	case "uuid":
 		return {}, errf(.Sql_Unsupported, "uuid() needs a randomness source the engine does not have")
 	case "typeof":

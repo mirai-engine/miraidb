@@ -406,7 +406,10 @@ serve :: proc(connection: ^Connection) {
 		if handshake, ok := db.ws_handshake(buffer[:n]); ok {
 			defer delete(handshake)
 			_ = send(connection, handshake)
-			if proved do db.host_client_set_identity(host, owner, identity)
+			// A connection that proved a token runs as its identity (A5).
+			if proved {
+				if session := db.host_client_session(host, owner); session != nil do db.session_set_identity(session, identity)
+			}
 			serve_frames(connection, proved)
 			return
 		}
@@ -454,10 +457,16 @@ serve :: proc(connection: ^Connection) {
 		return
 	}
 	statement_begin(connection.port)
-	// The request runs as its token's identity or as nobody, never as the
-	// identity the previous request left on the store.
-	db.store_set_identity(host.store, identity)
+	// The request runs in a session of its own, as its token's identity or as
+	// nobody, never as the identity a previous request left (A5).
+	request_session: db.Session
+	db.session_init(&request_session, host.store)
+	db.session_set_identity(&request_session, identity)
+	outer := host.session
+	host.session = &request_session
 	response := db.http_handle(host, request)
+	host.session = outer
+	db.session_destroy(&request_session)
 	db.http_request_destroy(&request)
 	statement_end(connection.port)
 	_ = send(connection, response)
@@ -642,12 +651,9 @@ serve_postgres :: proc(connection: ^Connection) {
 			} else {
 				statement_begin(connection.port)
 			}
-			// The statement runs on behalf of this connection: LISTEN and NOTIFY
-			// read the identity from the store while the statement lock is held.
-			host.store.session_owner = connection.owner
-			// A PostgreSQL session proves the server's password, not an identity:
-			// it runs as nobody, never as whoever ran the previous statement.
-			db.store_set_identity(host.store, {})
+			// The statement runs in the connection's own session (A5): LISTEN and
+			// NOTIFY name it, and it runs as nobody until it proves otherwise,
+			// never as whoever ran the previous statement.
 			response, close := db.pg_handle_session_message(host, session, pending[:total])
 			holding = db.pg_session_in_transaction(session)
 			if holding {
