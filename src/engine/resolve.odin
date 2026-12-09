@@ -744,7 +744,7 @@ res_expr :: proc(walk: ^Res_Walk, expr: ^Expr) {
 		// A collation nobody knows is refused at prepare, as in SQLite; a
 		// program may register it then (collation_needed).
 		if len(e.name) > 0 && !collation_is_builtin(e.name) {
-			if _, found := store_collation(walk.tx.store, e.name); !found && walk.err.kind == .None {
+			if _, found := session_collation(tx_session(walk.tx), walk.tx.store, e.name); !found && walk.err.kind == .None {
 				if walk.tx.store != nil && walk.tx.store.sqlite_names {
 					walk.err = errf(.Invalid_Argument, "no such collation sequence: %s", e.name)
 				} else {
@@ -798,16 +798,17 @@ res_function :: proc(walk: ^Res_Walk, e: Call_Expr) {
 		return
 	}
 	store := walk.tx.store
+	session := tx_session(walk.tx)
 	count := e.star ? 0 : len(e.args)
-	if _, found, _ := store_function(store, e.name, count); found do return
-	if _, found := store_aggregate(store, e.name, count); found do return
+	if _, found, _ := session_function(session, store, e.name, count); found do return
+	if _, found := session_aggregate(session, store, e.name, count); found do return
 	lower := strings.to_lower(e.name, context.temp_allocator)
 	if mask, known := sqlite_function_arity(lower); known {
 		bit := u16(1) << uint(min(count, 8))
 		if mask & bit == 0 do walk.err = errf(.Invalid_Argument, "wrong number of arguments to function %s()", e.name)
 		return
 	}
-	if function_named(store, e.name) {
+	if function_named(registries_of(session, store), e.name) {
 		walk.err = errf(.Invalid_Argument, "wrong number of arguments to function %s()", e.name)
 		return
 	}
@@ -942,7 +943,7 @@ res_ddl :: proc(walk: ^Res_Walk, statement: ^Statement) {
 				}
 			}
 			if len(column.collation) > 0 && !collation_is_builtin(column.collation) {
-				if _, found := store_collation(walk.tx.store, column.collation); !found {
+				if _, found := session_collation(tx_session(walk.tx), walk.tx.store, column.collation); !found {
 					res_fail(walk, .Invalid_Argument, "no such collation sequence: %s", column.collation)
 					return
 				}
@@ -1136,15 +1137,16 @@ res_bind_call :: proc(walk: ^Res_Walk, e: Call_Expr) {
 	if e.filter != nil || len(e.order_by) > 0 || scalar_minmax(e) do return
 	if strings.equal_fold(e.name, "grouping") || strings.equal_fold(e.name, "grouping_id") do return
 	store := walk.tx.store
+	session := tx_session(walk.tx)
 	// A program's aggregate is found by its name, and arity, as before.
-	if store_has_aggregate(store, e.name) do return
+	if session_has_aggregate(session, store, e.name) do return
 	if builtin_aggregate_name(e.name) {
 		bindings.calls[local] = Call_Link{kind = .Aggregate, lowered = strings.to_lower(e.name, res_alloc(walk))}
 		return
 	}
 	if e.star do return
 	link := Call_Link{kind = .Builtin}
-	if def, found, _ := store_function(store, e.name, len(e.args)); found && def.overrides {
+	if def, found, _ := session_function(session, store, e.name, len(e.args)); found && def.overrides {
 		link = Call_Link{kind = .Host, host = def}
 	} else if json_call_name(e.name) {
 		link.kind = .Json

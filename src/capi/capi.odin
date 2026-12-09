@@ -208,7 +208,7 @@ miraidb_close :: proc "c" (handle: rawptr) {
 	// A comparison is dropped before its trampoline: the store would otherwise hold
 	// a user pointer into memory this close is about to free.
 	for collation in conn.collations {
-		engine.store_unregister_collation(conn.embed.store, collation.name)
+		engine.session_unregister_collation(&conn.embed.session, collation.name)
 		delete(collation.name)
 		free(collation)
 	}
@@ -613,8 +613,8 @@ miraidb_create_function :: proc "c" (
 	entry := new(Capi_Function)
 	entry.callback = callback
 	entry.user = user
-	err := engine.store_register_function(
-		conn.embed.store,
+	err := engine.session_register_function(
+		&conn.embed.session,
 		string(name),
 		int(arity),
 		capi_function_call,
@@ -674,7 +674,7 @@ miraidb_create_collation :: proc "c" (
 	entry.callback = callback
 	entry.user = user
 	entry.name = strings.clone(string(name))
-	err := engine.store_register_collation(conn.embed.store, string(name), capi_collation_call, rawptr(entry))
+	err := engine.session_register_collation(&conn.embed.session, string(name), capi_collation_call, rawptr(entry))
 	defer engine.error_free(&err)
 	if err.kind != .None {
 		free(entry)
@@ -692,7 +692,7 @@ miraidb_unregister_collation :: proc "c" (handle: rawptr, name: cstring) -> c.in
 	conn := capi_conn(handle)
 	if conn == nil do return MIRAIDB_MISUSE
 	if name == nil do return MIRAIDB_ERROR
-	if !engine.store_unregister_collation(conn.embed.store, string(name)) do return MIRAIDB_ERROR
+	if !engine.session_unregister_collation(&conn.embed.session, string(name)) do return MIRAIDB_ERROR
 	// The trampoline this name pointed at is ours to free, and dropping it twice
 	// would leak it: forget it here.
 	for collation, i in conn.collations {

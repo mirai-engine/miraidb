@@ -52,6 +52,32 @@ store_register_collation :: proc(
 	replace_builtin := false,
 ) -> Error {
 	if store == nil do return errf(.Invalid_Argument, "no database")
+	return registry_register_collation(&store.registry, store, name, compare, user, replace_builtin)
+}
+
+// session_register_collation registers a collation on one connection, as
+// sqlite3_create_collation does: its statements reach it before the store's of
+// the same name, and another connection's do not.
+session_register_collation :: proc(
+	session: ^Session,
+	name: string,
+	compare: Collation_Fn,
+	user: rawptr = nil,
+	replace_builtin := false,
+) -> Error {
+	if session == nil do return errf(.Invalid_Argument, "no database")
+	return registry_register_collation(&session.registry, session.store, name, compare, user, replace_builtin)
+}
+
+@(private)
+registry_register_collation :: proc(
+	registry: ^Registry,
+	store: ^Store,
+	name: string,
+	compare: Collation_Fn,
+	user: rawptr,
+	replace_builtin: bool,
+) -> Error {
 	if len(name) == 0 do return errf(.Invalid_Argument, "a collation needs a name")
 	if compare == nil do return errf(.Invalid_Argument, "collation %s has no comparison", name)
 	if collation_is_builtin(name) && !replace_builtin {
@@ -61,9 +87,9 @@ store_register_collation :: proc(
 	// it is already lower case: the map keeps a copy, and the temporary (when there
 	// is one) is freed here. A lookup walks with equal_fold for the same reason the
 	// function registry does - a handful of entries, no key to build per call.
-	for stored, _ in store.collations {
+	for stored, _ in registry.collations {
 		if strings.equal_fold(stored, name) {
-			store.collations[stored] = Collation_Def{compare = compare, user = user}
+			registry.collations[stored] = Collation_Def{compare = compare, user = user}
 			store_catalog_changed(store)
 			return ERROR_NONE
 		}
@@ -71,7 +97,7 @@ store_register_collation :: proc(
 	lowercased := strings.to_lower(name)
 	key := strings.clone(lowercased)
 	if raw_data(lowercased) != raw_data(name) do delete(lowercased)
-	store.collations[key] = Collation_Def{compare = compare, user = user}
+	registry.collations[key] = Collation_Def{compare = compare, user = user}
 	// A comparison is linked to its collation when its statement is resolved
 	// (Compare_Link): the registry is part of the catalog.
 	store_catalog_changed(store)
@@ -82,42 +108,94 @@ store_register_collation :: proc(
 // there. A statement that already resolved it keeps the comparison it took.
 store_unregister_collation :: proc(store: ^Store, name: string) -> bool {
 	if store == nil do return false
+	return registry_unregister_collation(&store.registry, store, name)
+}
+
+session_unregister_collation :: proc(session: ^Session, name: string) -> bool {
+	if session == nil do return false
+	return registry_unregister_collation(&session.registry, session.store, name)
+}
+
+@(private)
+registry_unregister_collation :: proc(registry: ^Registry, store: ^Store, name: string) -> bool {
 	stored_key: string
-	for stored, _ in store.collations {
+	for stored, _ in registry.collations {
 		if strings.equal_fold(stored, name) {
 			stored_key = stored
 			break
 		}
 	}
 	if len(stored_key) == 0 do return false
-	map_erase(&store.collations, stored_key)
+	map_erase(&registry.collations, stored_key)
 	delete(stored_key)
 	store_catalog_changed(store)
 	return true
 }
 
-// store_collation looks a host collation up. The name is folded, so `Spanish` and
-// `spanish` are the same collation.
+// store_set_collation_needed installs the hook that runs when a statement on
+// the store names a collation nobody registered (sqlite3_collation_needed).
+store_set_collation_needed :: proc(store: ^Store, hook: Collation_Needed_Hook, ctx: rawptr) {
+	store.registry.collation_needed, store.registry.collation_needed_ctx = hook, ctx
+}
+
+// session_set_collation_needed is store_set_collation_needed for one
+// connection's statements, as SQLite installs it.
+session_set_collation_needed :: proc(session: ^Session, hook: Collation_Needed_Hook, ctx: rawptr) {
+	session.registry.collation_needed, session.registry.collation_needed_ctx = hook, ctx
+}
+
+// store_collation looks a host collation up, the running statement's
+// connection's first. The name is folded, so `Spanish` and `spanish` are the
+// same collation.
 store_collation :: proc(store: ^Store, name: string) -> (Collation_Def, bool) {
+	return session_collation(lookup_session(store), store, name)
+}
+
+// session_collation is store_collation for a statement of `session` on
+// `store`.
+session_collation :: proc(session: ^Session, store: ^Store, name: string) -> (Collation_Def, bool) {
 	if store == nil do return {}, false
-	for stored, def in store.collations {
-		if strings.equal_fold(stored, name) do return def, true
+	if def, found := collation_registered(session, store, name); found do return def, true
+	// A program may register a collation when a statement first needs it: the
+	// connection's hook, then the store's.
+	if collation_is_builtin(name) do return {}, false
+	hooks := [2]^Registry{session != nil && session.store == store ? &session.registry : nil, &store.registry}
+	for registry in hooks {
+		if registry == nil || registry.collation_needed == nil do continue
+		registry.collation_needed(registry.collation_needed_ctx, name)
+		if def, found := collation_registered(session, store, name); found do return def, true
 	}
-	// A program may register a collation when a statement first needs it.
-	if hook := store.collation_needed; hook != nil && !collation_is_builtin(name) {
-		hook(store.collation_needed_ctx, name)
-		for stored, def in store.collations {
+	return {}, false
+}
+
+// collation_registered finds a collation a program registered, without asking
+// a hook.
+@(private)
+collation_registered :: proc(session: ^Session, store: ^Store, name: string) -> (Collation_Def, bool) {
+	for registry in registries_of(session, store) {
+		if registry == nil do continue
+		for stored, def in registry.collations {
 			if strings.equal_fold(stored, name) do return def, true
 		}
 	}
 	return {}, false
 }
 
+// collations_registered reports whether a statement on `store` may reach a
+// program's collation at all.
+@(private)
+collations_registered :: proc(store: ^Store) -> bool {
+	for registry in registries_of(lookup_session(store), store) {
+		if registry != nil && len(registry.collations) > 0 do return true
+	}
+	return false
+}
+
 // store_collation_count is how many host collations are registered. It exists so a
 // test and the C smoke can say the registry was emptied.
 store_collation_count :: proc(store: ^Store) -> int {
 	if store == nil do return 0
-	return len(store.collations)
+	return len(store.registry.collations)
 }
 
 // collation_compare answers how two texts compare under a name the engine knows.
@@ -126,10 +204,8 @@ store_collation_count :: proc(store: ^Store) -> int {
 collation_compare :: proc(store: ^Store, name: string, a: string, b: string) -> (int, bool) {
 	if len(name) > 0 do resolve_counted.collation_names += 1
 	// A built-in name the program replaced answers with its comparison.
-	if len(name) > 0 && collation_is_builtin(name) && store != nil && len(store.collations) > 0 {
-		for stored, def in store.collations {
-			if strings.equal_fold(stored, name) do return def.compare(a, b, def.user), true
-		}
+	if len(name) > 0 && collation_is_builtin(name) && store != nil && collations_registered(store) {
+		if def, found := collation_registered(lookup_session(store), store, name); found do return def.compare(a, b, def.user), true
 	}
 	if len(name) == 0 || strings.equal_fold(name, "binary") {
 		return text_compare(a, b), true
@@ -292,7 +368,7 @@ host_order_collation :: proc(ctx: ^Eval_Ctx, expr: ^Expr) -> (string, bool) {
 	name, has := collate_name(expr)
 	if !has do name, has = column_collation(ctx, expr)
 	if !has || len(name) == 0 || collation_folds(ctx.tx.store, name) do return "", false
-	if _, found := store_collation(ctx.tx.store, name); !found do return "", false
+	if _, found := session_collation(tx_session(ctx.tx), ctx.tx.store, name); !found do return "", false
 	return name, true
 }
 
@@ -364,9 +440,9 @@ host_order_resolve :: proc(store: ^Store, slots: []Host_Order_Slot) {
 // name the program did not replace on this store.
 collation_folds :: proc(store: ^Store, name: string) -> bool {
 	if !collation_is_builtin(name) do return false
-	if store == nil || len(store.collations) == 0 do return true
-	for stored, _ in store.collations do if strings.equal_fold(stored, name) do return false
-	return true
+	if store == nil || !collations_registered(store) do return true
+	_, replaced := collation_registered(lookup_session(store), store, name)
+	return !replaced
 }
 
 // collation_ref is the comparison a collation name stands for, decided the way
@@ -374,10 +450,8 @@ collation_folds :: proc(store: ^Store, name: string) -> bool {
 // replaced is the program's, then BINARY (or no name), NOCASE and RTRIM, then a
 // program's collation. False for a name nobody has, which is refused by name.
 collation_ref :: proc(store: ^Store, name: string) -> (Collation_Ref, bool) {
-	if len(name) > 0 && collation_is_builtin(name) && store != nil && len(store.collations) > 0 {
-		for stored, def in store.collations {
-			if strings.equal_fold(stored, name) do return Collation_Ref{kind = .Host, host = def}, true
-		}
+	if len(name) > 0 && collation_is_builtin(name) && store != nil && collations_registered(store) {
+		if def, found := collation_registered(lookup_session(store), store, name); found do return Collation_Ref{kind = .Host, host = def}, true
 	}
 	if len(name) == 0 || strings.equal_fold(name, "binary") do return Collation_Ref{kind = .Binary}, true
 	if strings.equal_fold(name, "nocase") do return Collation_Ref{kind = .Nocase}, true

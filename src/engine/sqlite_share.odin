@@ -376,7 +376,7 @@ sqlite_share_refresh :: proc(conn: ^Embed_Conn, attempt := 0) -> Error {
 	// The rows read again are converted as a statement of this store converts
 	// them, SQLite's affinity included: outside its scope a real in an INTEGER
 	// column was read back as an integer (55.441 became 55).
-	previous_scope := aggregate_scope_enter(store)
+	previous_scope := aggregate_scope_enter(&conn.session)
 	defer aggregate_scope_leave(previous_scope)
 	// Another process committing past the wait is SQLite's BUSY: reading what
 	// the store held before would answer from an older database.

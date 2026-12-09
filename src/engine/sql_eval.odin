@@ -1264,7 +1264,7 @@ builtin_aggregate_name :: proc(name: string) -> bool {
 // function, which SQLite allows for every aggregate.
 @(private)
 eval_host_aggregate_values :: proc(ctx: ^Eval_Ctx, call: Call_Expr, values: []Value) -> (Value, Error) {
-	def, found := store_aggregate(ctx.tx.store, call.name, len(call.args))
+	def, found := session_aggregate(tx_session(ctx.tx), ctx.tx.store, call.name, len(call.args))
 	if !found do return {}, errf(.Invalid_Argument, "wrong number of arguments to function %s()", call.name)
 	if len(call.args) > 1 {
 		return {}, errf(.Sql_Unsupported, "%s() takes more than one argument and cannot be a window function here", call.name)
@@ -1292,7 +1292,7 @@ eval_host_aggregate_values :: proc(ctx: ^Eval_Ctx, call: Call_Expr, values: []Va
 // once whatever happens, so the host can always release its state.
 @(private)
 eval_host_aggregate :: proc(ctx: ^Eval_Ctx, call: Call_Expr, rows: [][]Source) -> (Value, Error) {
-	def, found := store_aggregate(ctx.tx.store, call.name, len(call.args))
+	def, found := session_aggregate(tx_session(ctx.tx), ctx.tx.store, call.name, len(call.args))
 	if !found do return {}, errf(.Invalid_Argument, "wrong number of arguments to function %s()", call.name)
 	group := Aggregate_Group{user = def.user}
 	keys: map[string]bool

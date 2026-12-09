@@ -189,6 +189,13 @@ eval_function_store :: proc(ctx: ^Eval_Ctx) -> ^Store {
 	return ctx.index_store
 }
 
+// eval_function_session is the connection whose own functions a call may
+// reach before its store's: the transaction's, or the running statement's.
+eval_function_session :: proc(ctx: ^Eval_Ctx, store: ^Store) -> ^Session {
+	if ctx.tx != nil do return tx_session(ctx.tx)
+	return lookup_session(store)
+}
+
 // rowid_alias_name reports SQLite's three spellings of a rowid, none of which is
 // a column of the table unless the schema says so.
 @(private)

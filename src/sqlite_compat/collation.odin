@@ -50,7 +50,7 @@ collation_destroy :: proc(collation: ^Collation) {
 collation_drop :: proc(db: ^Database, name: string) {
 	for i := 0; i < len(db.collations); i += 1 {
 		if !strings.equal_fold(db.collations[i].name, name) do continue
-		engine.store_unregister_collation(db.conn.store, name)
+		engine.session_unregister_collation(&db.conn.session, name)
 		collation_destroy(db.collations[i])
 		ordered_remove(&db.collations, i)
 		return
@@ -60,7 +60,7 @@ collation_drop :: proc(db: ^Database, name: string) {
 @(private)
 collations_close :: proc(db: ^Database) {
 	for collation in db.collations {
-		engine.store_unregister_collation(db.conn.store, collation.name)
+		engine.session_unregister_collation(&db.conn.session, collation.name)
 		collation_destroy(collation)
 	}
 	delete(db.collations)
@@ -103,7 +103,7 @@ create_collation :: proc(
 		big_endian = big_endian,
 	}
 	// BINARY, NOCASE and RTRIM may be replaced on the connection, as in SQLite.
-	err := engine.store_register_collation(db.conn.store, name, collation_call, rawptr(collation), replace_builtin = true)
+	err := engine.session_register_collation(&db.conn.session, name, collation_call, rawptr(collation), replace_builtin = true)
 	if err.kind != .None {
 		engine.error_free(&err)
 		collation_destroy(collation)
@@ -165,10 +165,8 @@ hook_collation_needed :: proc(ctx: rawptr, name: string) {
 
 @(private)
 collation_needed_install :: proc(db: ^Database) {
-	store := db.conn.store
 	installed := db.collation_needed != nil || db.collation_needed16 != nil
-	store.collation_needed = installed ? hook_collation_needed : nil
-	store.collation_needed_ctx = rawptr(db)
+	engine.session_set_collation_needed(&db.conn.session, installed ? hook_collation_needed : nil, rawptr(db))
 }
 
 @(export)

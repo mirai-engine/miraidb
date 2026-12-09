@@ -2519,8 +2519,12 @@ tx_commit :: proc(tx: ^Tx) -> Error {
 		return refusal
 	}
 	// An index the commit builds or fills evaluates its expressions with the
-	// program's functions of this store (index_eval).
-	previous_scope := aggregate_scope_enter(tx.store)
+	// program's functions (index_eval): its connection's and its store's. A
+	// transaction begun with no connection, inside a statement on the same
+	// store (a catch-up with another process), sees that statement's.
+	scope := tx_session(tx)
+	if tx.session == nil && aggregate_scope != nil && aggregate_scope.store == tx.store do scope = aggregate_scope
+	previous_scope := aggregate_scope_enter(scope)
 	defer aggregate_scope_leave(previous_scope)
 	if tx.read_only {
 		tx_discard(tx)

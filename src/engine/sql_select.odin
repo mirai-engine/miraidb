@@ -322,7 +322,7 @@ select_count_only :: proc(
 	call, is_call := stmt.projections[0].expr^.(Call_Expr)
 	if !is_call || !call.star || call.is_distinct || call.filter != nil || len(call.order_by) > 0 || len(call.args) > 0 do return {}, false
 	if !strings.equal_fold(call.name, "count") do return {}, false
-	if len(tx.store.functions) > 0 || len(tx.store.aggregates) > 0 do return {}, false
+	if session_has_functions(tx_session(tx), tx.store) do return {}, false
 	if tx.state.dropped[exec.from.name] do return {}, false
 	if _, staged := tx.state.writes[exec.from.name]; staged do return {}, false
 	if _, created := tx.state.created[exec.from.name]; created do return {}, false

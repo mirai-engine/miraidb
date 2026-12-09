@@ -262,7 +262,7 @@ window_fill :: proc(
 		filter      = window.filter,
 	}
 	// A program's window function is fed incrementally, as SQLite feeds it.
-	if def, is_host := store_aggregate(ctx.tx.store, window.name, len(window.args)); is_host && def.value != nil && def.inverse != nil && window.filter == nil && !window.is_distinct {
+	if def, is_host := session_aggregate(tx_session(ctx.tx), ctx.tx.store, window.name, len(window.args)); is_host && def.value != nil && def.inverse != nil && window.filter == nil && !window.is_distinct {
 		return window_host_frames(ctx, window, def, cells, indexes, cell_index, sources, order_keys, order_numbers, running, rows, position)
 	}
 	if window.frame.has {

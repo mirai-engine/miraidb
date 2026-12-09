@@ -44,7 +44,7 @@ sqlite3_create_window_function :: proc "c" (
 			fn.inverse = inverse
 		}
 	}
-	engine.store_set_aggregate_window(db.conn.store, string(name), int(arity), facade_value, facade_inverse)
+	engine.session_set_aggregate_window(&db.conn.session, string(name), int(arity), facade_value, facade_inverse)
 	return SQLITE_OK
 }
 

@@ -52,6 +52,18 @@ Tree_Entry :: struct {
 Kept_Tree :: struct {
 	key:   string,
 	query: ^Query,
+	// store is the store whose cache the tree goes back to; nil for a tree of
+	// its own (a connection with functions or collations of its own resolves
+	// to them, so its trees are not the store's to keep).
+	store: ^Store,
+}
+
+// tree_cache_store is the store whose cache a transaction's trees come from
+// and go back to: none for a connection with a registry of its own.
+@(private)
+tree_cache_store :: proc(tx: ^Tx) -> ^Store {
+	if tx == nil || !registry_empty(&tx_session(tx).registry) do return nil
+	return tx.store
 }
 
 @(private)
@@ -71,7 +83,8 @@ tree_key :: proc(use: Tree_Use, text: string, scope := "", alloc := context.allo
 // its own. The caller gives it back with tree_give, under the same key.
 tree_parse :: proc(tx: ^Tx, use: Tree_Use, text: string, scope := "") -> (tree: Kept_Tree, err: Error) {
 	tree.key = tree_key(use, text, scope)
-	store := tx != nil ? tx.store : nil
+	store := tree_cache_store(tx)
+	tree.store = store
 	if generation, holds := tx_catalog_generation(tx); holds && store != nil {
 		sync.mutex_lock(&store.tree_cache_mutex)
 		entry, found := &store.tree_cache[tree.key]
@@ -109,7 +122,7 @@ tree_give :: proc(tx: ^Tx, tree: Kept_Tree) {
 		delete(tree.key)
 		return
 	}
-	store := tx != nil ? tx.store : nil
+	store := tree.store
 	generation, holds := tx_catalog_generation(tx)
 	if store != nil {
 		sync.mutex_lock(&store.tree_cache_mutex)

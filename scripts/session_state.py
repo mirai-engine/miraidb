@@ -33,7 +33,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # Store.cancelled stops every connection's statement (the server's timeout; a
 # connection's interrupt is Session.cancelled), and Store.work_used totals the
 # work of every statement, a measure like rows_scanned (the cap on one
-# statement is Session.max_work_per_call).
+# statement is Session.max_work_per_call). Store.registry, the functions,
+# aggregates and collations every connection sees, is the base a connection's
+# own (Session.registry) sits on (step 1.3d), as the user decided.
 STORE_SESSION = {
     "identity": "who is calling: the server sets it before each request",
     "session_owner": "the connection whose statement runs (LISTEN/NOTIFY)",
@@ -46,8 +48,6 @@ STORE_SESSION = {
     "progress_every": "its period",
     "progress_count": "its counter",
     "hooks": "update, pre-update, commit, rollback and authorizer hooks, per connection",
-    "collation_needed": "sqlite3_collation_needed, per connection; goes with the collations",
-    "collation_needed_ctx": "its argument",
     "foreign_keys_off": "PRAGMA foreign_keys, per connection in SQLite",
     "sqlite_rules": "the SQLite face's rules, per connection",
     "statement_tx": "the statement running, per connection",
@@ -58,9 +58,6 @@ STORE_SESSION = {
     "attached": "ATTACH, per connection in SQLite",
     "recursion_limit": "a limit, per session",
     "function_arg_limit": "sqlite3_limit, per connection",
-    "functions": "application functions, registered per connection in SQLite",
-    "aggregates": "application aggregates, per connection in SQLite",
-    "collations": "application collations, per connection in SQLite",
     "on_notify": "where a NOTIFY goes, per listening connection",
     "on_notify_ctx": "its argument",
 }
@@ -83,7 +80,7 @@ FRONTS = [
     ("src/engine/pgwire.odin", "Pg_Session", {"statements", "portals", "tx", "failed", "owner"}),
     ("src/engine/host.odin", "Client", {"owner", "identity"}),
 ]
-BASELINE = 61
+BASELINE = 56
 
 
 def struct_fields(path: str, name: str) -> list[str]:

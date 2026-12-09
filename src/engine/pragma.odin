@@ -662,8 +662,16 @@ sql_exec_pragma :: proc(store: ^Store, body: string, locked: bool, tx: ^Tx = nil
 		// The three the engine implements, then any a program registered. SQLite
 		// numbers them in registration order; this is that order.
 		builtin := [3]string{"BINARY", "NOCASE", "RTRIM"}
-		host_names := make([dynamic]string, 0, len(store.collations))
-		for host_name in store.collations do append(&host_names, host_name)
+		// The connection's own, then the store's it does not shadow.
+		host_names := make([dynamic]string, 0, 4)
+		own := pragma_session(store, tx, session)
+		for registry in registries_of(own, store) {
+			if registry == nil do continue
+			listed: for host_name in registry.collations {
+				for seen in host_names do if strings.equal_fold(seen, host_name) do continue listed
+				append(&host_names, host_name)
+			}
+		}
 		slice.sort_by(host_names[:], proc(a, b: string) -> bool {
 			return text_compare(a, b) < 0
 		})

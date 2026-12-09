@@ -43,11 +43,22 @@ Scalar_Function_Def :: struct {
 // store_mark_nondeterministic records that a registered function may answer
 // differently for the same arguments.
 store_mark_nondeterministic :: proc(store: ^Store, name: string, arity: int) {
+	registry_mark_nondeterministic(&store.registry, store, name, arity)
+}
+
+// session_mark_nondeterministic is store_mark_nondeterministic for a function
+// the connection registered.
+session_mark_nondeterministic :: proc(session: ^Session, name: string, arity: int) {
+	registry_mark_nondeterministic(&session.registry, session.store, name, arity)
+}
+
+@(private)
+registry_mark_nondeterministic :: proc(registry: ^Registry, store: ^Store, name: string, arity: int) {
 	key := function_key(name, arity)
 	defer delete(key)
-	if def, found := store.functions[key]; found {
+	if def, found := registry.functions[key]; found {
 		def.nondeterministic = true
-		store.functions[key] = def
+		registry.functions[key] = def
 		store_catalog_changed(store)
 	}
 }
@@ -58,10 +69,10 @@ store_mark_nondeterministic :: proc(store: ^Store, name: string, arity: int) {
 expr_nondeterministic :: proc(store: ^Store, expr: ^Expr) -> (string, bool) {
 	if expr == nil do return "", false
 	State :: struct {
-		store: ^Store,
-		name:  string,
+		registries: [2]^Registry,
+		name:       string,
 	}
-	state := State{store = store}
+	state := State{registries = registries_of(lookup_session(store), store)}
 	expr_walk(expr, proc(node: ^Expr, user: rawptr) -> bool {
 		state := (^State)(user)
 		call, is_call := node^.(Call_Expr)
@@ -74,11 +85,16 @@ expr_nondeterministic :: proc(store: ^Store, expr: ^Expr) -> (string, bool) {
 		}
 		for arity in ([]int{len(call.args), -1}) {
 			key := function_key(call.name, arity)
-			def, found := state.store.functions[key]
-			delete(key)
-			if found && def.nondeterministic {
-				state.name = call.name
-				return false
+			defer delete(key)
+			for registry in state.registries {
+				if registry == nil do continue
+				if def, found := registry.functions[key]; found {
+					if def.nondeterministic {
+						state.name = call.name
+						return false
+					}
+					break
+				}
 			}
 		}
 		return true
@@ -117,15 +133,75 @@ Aggregate_Function_Def :: struct {
 	inverse: Aggregate_Step,
 }
 
+// --- The registries ----------------------------------------------------------
+//
+// A registry is what a program registered: its functions, aggregates and
+// collations, and the hook that registers a collation when a statement first
+// names it. A store has one every connection sees (Store.registry); a session
+// has its own on top (Session.registry, A5), as SQLite registers them per
+// connection, and a lookup asks the session's first. The store_* procedures
+// register on the store's; the session_* ones on a connection's.
+
+Registry :: struct {
+	functions:            map[string]Scalar_Function_Def,
+	aggregates:           map[string]Aggregate_Function_Def,
+	collations:           map[string]Collation_Def,
+	collation_needed:     Collation_Needed_Hook,
+	collation_needed_ctx: rawptr,
+}
+
+registry_destroy :: proc(registry: ^Registry) {
+	for name, _ in registry.functions do delete(name)
+	delete(registry.functions)
+	for name, _ in registry.aggregates do delete(name)
+	delete(registry.aggregates)
+	for name, _ in registry.collations do delete(name)
+	delete(registry.collations)
+	registry^ = {}
+}
+
+// registry_empty reports a registry that holds no function, aggregate or
+// collation.
+registry_empty :: #force_inline proc(registry: ^Registry) -> bool {
+	return len(registry.functions) == 0 && len(registry.aggregates) == 0 && len(registry.collations) == 0
+}
+
+// registries_of is what a lookup on `store` asks, in order: the session's own
+// registry (when the session is on that store and has one) and the store's.
+@(private)
+registries_of :: #force_inline proc(session: ^Session, store: ^Store) -> [2]^Registry {
+	out: [2]^Registry
+	if session != nil && session.store == store && !registry_empty(&session.registry) do out[0] = &session.registry
+	if store != nil do out[1] = &store.registry
+	return out
+}
+
+// lookup_session is the session whose registry a lookup that only knows the
+// store asks: the running statement's (aggregate_scope), when it runs on that
+// store.
+lookup_session :: #force_inline proc(store: ^Store) -> ^Session {
+	if aggregate_scope != nil && aggregate_scope.store == store do return aggregate_scope
+	return nil
+}
+
 // store_set_aggregate_window gives a registered aggregate its window
 // callbacks.
 store_set_aggregate_window :: proc(store: ^Store, name: string, arity: int, value: Aggregate_Final, inverse: Aggregate_Step) {
+	registry_set_aggregate_window(&store.registry, store, name, arity, value, inverse)
+}
+
+session_set_aggregate_window :: proc(session: ^Session, name: string, arity: int, value: Aggregate_Final, inverse: Aggregate_Step) {
+	registry_set_aggregate_window(&session.registry, session.store, name, arity, value, inverse)
+}
+
+@(private)
+registry_set_aggregate_window :: proc(registry: ^Registry, store: ^Store, name: string, arity: int, value: Aggregate_Final, inverse: Aggregate_Step) {
 	key := function_key(name, arity)
 	defer delete(key)
-	if def, found := store.aggregates[key]; found {
+	if def, found := registry.aggregates[key]; found {
 		def.value = value
 		def.inverse = inverse
-		store.aggregates[key] = def
+		registry.aggregates[key] = def
 		store_catalog_changed(store)
 	}
 }
@@ -149,15 +225,15 @@ function_check :: proc(store: ^Store, name: string, arity: int) -> Error {
 // function_forget drops whatever is registered under `key`, scalar or
 // aggregate, and frees the key the map held.
 @(private)
-function_forget :: proc(store: ^Store, key: string) -> bool {
+function_forget :: proc(registry: ^Registry, store: ^Store, key: string) -> bool {
 	found := false
-	if stored, _, ok := map_entry_key(&store.functions, key); ok {
-		map_erase(&store.functions, key)
+	if stored, _, ok := map_entry_key(&registry.functions, key); ok {
+		map_erase(&registry.functions, key)
 		delete(stored)
 		found = true
 	}
-	if stored, _, ok := map_entry_key(&store.aggregates, key); ok {
-		map_erase(&store.aggregates, key)
+	if stored, _, ok := map_entry_key(&registry.aggregates, key); ok {
+		map_erase(&registry.aggregates, key)
 		delete(stored)
 		found = true
 	}
@@ -186,11 +262,40 @@ store_register_function :: proc(
 	user: rawptr = nil,
 	overrides := false,
 ) -> Error {
+	if store == nil do return errf(.Invalid_Argument, "no database")
+	return registry_register_function(&store.registry, store, name, arity, handler, user, overrides)
+}
+
+// session_register_function registers a function on one connection: its
+// statements reach it, before the store's of the same name and arity, and
+// another connection's do not.
+session_register_function :: proc(
+	session: ^Session,
+	name: string,
+	arity: int,
+	handler: Scalar_Function,
+	user: rawptr = nil,
+	overrides := false,
+) -> Error {
+	if session == nil do return errf(.Invalid_Argument, "no database")
+	return registry_register_function(&session.registry, session.store, name, arity, handler, user, overrides)
+}
+
+@(private)
+registry_register_function :: proc(
+	registry: ^Registry,
+	store: ^Store,
+	name: string,
+	arity: int,
+	handler: Scalar_Function,
+	user: rawptr,
+	overrides: bool,
+) -> Error {
 	if err := function_check(store, name, arity); err.kind != .None do return err
 	if handler == nil do return errf(.Invalid_Argument, "function %s has no handler", name)
 	key := function_key(name, arity)
-	function_forget(store, key)
-	store.functions[key] = Scalar_Function_Def {
+	function_forget(registry, store, key)
+	registry.functions[key] = Scalar_Function_Def {
 		handler   = handler,
 		arity     = arity,
 		user      = user,
@@ -209,14 +314,41 @@ store_register_aggregate :: proc(
 	final: Aggregate_Final,
 	user: rawptr = nil,
 ) -> Error {
+	if store == nil do return errf(.Invalid_Argument, "no database")
+	return registry_register_aggregate(&store.registry, store, name, arity, step, final, user)
+}
+
+// session_register_aggregate registers an aggregate on one connection.
+session_register_aggregate :: proc(
+	session: ^Session,
+	name: string,
+	arity: int,
+	step: Aggregate_Step,
+	final: Aggregate_Final,
+	user: rawptr = nil,
+) -> Error {
+	if session == nil do return errf(.Invalid_Argument, "no database")
+	return registry_register_aggregate(&session.registry, session.store, name, arity, step, final, user)
+}
+
+@(private)
+registry_register_aggregate :: proc(
+	registry: ^Registry,
+	store: ^Store,
+	name: string,
+	arity: int,
+	step: Aggregate_Step,
+	final: Aggregate_Final,
+	user: rawptr,
+) -> Error {
 	if err := function_check(store, name, arity); err.kind != .None do return err
 	if step == nil || final == nil do return errf(.Invalid_Argument, "aggregate %s needs a step and a final", name)
 	if builtin_aggregate_name(name) {
 		return errf(.Invalid_Argument, "%s is a built-in aggregate and keeps its name", name)
 	}
 	key := function_key(name, arity)
-	function_forget(store, key)
-	store.aggregates[key] = Aggregate_Function_Def {
+	function_forget(registry, store, key)
+	registry.aggregates[key] = Aggregate_Function_Def {
 		step  = step,
 		final = final,
 		arity = arity,
@@ -233,49 +365,93 @@ FUNCTION_ANY_ARITY :: -2
 
 store_unregister_function :: proc(store: ^Store, name: string, arity := FUNCTION_ANY_ARITY) -> bool {
 	if store == nil do return false
+	return registry_unregister_function(&store.registry, store, name, arity)
+}
+
+session_unregister_function :: proc(session: ^Session, name: string, arity := FUNCTION_ANY_ARITY) -> bool {
+	if session == nil do return false
+	return registry_unregister_function(&session.registry, session.store, name, arity)
+}
+
+@(private)
+registry_unregister_function :: proc(registry: ^Registry, store: ^Store, name: string, arity: int) -> bool {
 	if arity != FUNCTION_ANY_ARITY {
 		key := function_key(name, arity, context.temp_allocator)
-		return function_forget(store, key)
+		return function_forget(registry, store, key)
 	}
 	prefix := fmt.tprintf("%s/", strings.to_lower(name, context.temp_allocator))
 	keys := make([dynamic]string, 0, 4, context.temp_allocator)
-	for stored, _ in store.functions do if strings.has_prefix(stored, prefix) do append(&keys, strings.clone(stored, context.temp_allocator))
-	for stored, _ in store.aggregates do if strings.has_prefix(stored, prefix) do append(&keys, strings.clone(stored, context.temp_allocator))
+	for stored, _ in registry.functions do if strings.has_prefix(stored, prefix) do append(&keys, strings.clone(stored, context.temp_allocator))
+	for stored, _ in registry.aggregates do if strings.has_prefix(stored, prefix) do append(&keys, strings.clone(stored, context.temp_allocator))
 	found := false
-	for key in keys do if function_forget(store, key) do found = true
+	for key in keys do if function_forget(registry, store, key) do found = true
 	return found
 }
 
 // store_function finds the scalar function a call with `argc` arguments
-// reaches: the one registered for that count, else the one for any count. The
-// second answer says whether the name is registered at all, with any arity, so
-// a call with the wrong count can say so.
+// reaches: the one registered for that count, else the one for any count, the
+// running statement's connection's first. The second answer says whether the
+// name is registered at all, with any arity, so a call with the wrong count can
+// say so.
 store_function :: proc(store: ^Store, name: string, argc: int) -> (def: Scalar_Function_Def, found: bool, named: bool) {
-	if store == nil || len(store.functions) == 0 do return {}, false, false
+	return session_function(lookup_session(store), store, name, argc)
+}
+
+// session_function is store_function for a statement of `session` on `store`.
+session_function :: proc(session: ^Session, store: ^Store, name: string, argc: int) -> (def: Scalar_Function_Def, found: bool, named: bool) {
+	registries := registries_of(session, store)
+	any_function := false
+	for registry in registries do if registry != nil && len(registry.functions) > 0 do any_function = true
+	if !any_function do return {}, false, function_named(registries, name)
 	exact := function_key(name, argc, context.temp_allocator)
-	if d, ok := store.functions[exact]; ok do return d, true, true
 	any_count := function_key(name, -1, context.temp_allocator)
-	if d, ok := store.functions[any_count]; ok do return d, true, true
-	return {}, false, function_named(store, name)
+	for registry in registries {
+		if registry == nil do continue
+		if d, ok := registry.functions[exact]; ok do return d, true, true
+		if d, ok := registry.functions[any_count]; ok do return d, true, true
+	}
+	return {}, false, function_named(registries, name)
 }
 
 // store_aggregate is store_function for aggregates.
 store_aggregate :: proc(store: ^Store, name: string, argc: int) -> (Aggregate_Function_Def, bool) {
-	if store == nil || len(store.aggregates) == 0 do return {}, false
-	exact := function_key(name, argc, context.temp_allocator)
-	if d, ok := store.aggregates[exact]; ok do return d, true
-	any_count := function_key(name, -1, context.temp_allocator)
-	if d, ok := store.aggregates[any_count]; ok do return d, true
+	return session_aggregate(lookup_session(store), store, name, argc)
+}
+
+session_aggregate :: proc(session: ^Session, store: ^Store, name: string, argc: int) -> (Aggregate_Function_Def, bool) {
+	registries := registries_of(session, store)
+	exact, any_count: string
+	for registry in registries {
+		if registry == nil || len(registry.aggregates) == 0 do continue
+		if len(exact) == 0 {
+			exact = function_key(name, argc, context.temp_allocator)
+			any_count = function_key(name, -1, context.temp_allocator)
+		}
+		if d, ok := registry.aggregates[exact]; ok do return d, true
+		if d, ok := registry.aggregates[any_count]; ok do return d, true
+	}
 	return {}, false
+}
+
+// session_has_functions reports whether a statement of `session` on `store`
+// may reach a program's function or aggregate at all.
+session_has_functions :: proc(session: ^Session, store: ^Store) -> bool {
+	for registry in registries_of(session, store) {
+		if registry != nil && (len(registry.functions) > 0 || len(registry.aggregates) > 0) do return true
+	}
+	return false
 }
 
 // function_named reports whether any function, scalar or aggregate, is
 // registered under `name`.
 @(private)
-function_named :: proc(store: ^Store, name: string) -> bool {
+function_named :: proc(registries: [2]^Registry, name: string) -> bool {
 	prefix := fmt.tprintf("%s/", strings.to_lower(name, context.temp_allocator))
-	for stored, _ in store.functions do if strings.has_prefix(stored, prefix) do return true
-	for stored, _ in store.aggregates do if strings.has_prefix(stored, prefix) do return true
+	for registry in registries {
+		if registry == nil do continue
+		for stored, _ in registry.functions do if strings.has_prefix(stored, prefix) do return true
+		for stored, _ in registry.aggregates do if strings.has_prefix(stored, prefix) do return true
+	}
 	return false
 }
 
@@ -283,9 +459,16 @@ function_named :: proc(store: ^Store, name: string) -> bool {
 // arity: what decides that a call is an aggregate before its arguments are
 // counted.
 store_has_aggregate :: proc(store: ^Store, name: string) -> bool {
-	if store == nil || len(store.aggregates) == 0 do return false
-	prefix := fmt.tprintf("%s/", strings.to_lower(name, context.temp_allocator))
-	for stored, _ in store.aggregates do if strings.has_prefix(stored, prefix) do return true
+	return session_has_aggregate(lookup_session(store), store, name)
+}
+
+session_has_aggregate :: proc(session: ^Session, store: ^Store, name: string) -> bool {
+	prefix: string
+	for registry in registries_of(session, store) {
+		if registry == nil || len(registry.aggregates) == 0 do continue
+		if len(prefix) == 0 do prefix = fmt.tprintf("%s/", strings.to_lower(name, context.temp_allocator))
+		for stored, _ in registry.aggregates do if strings.has_prefix(stored, prefix) do return true
+	}
 	return false
 }
 
@@ -293,39 +476,40 @@ store_has_aggregate :: proc(store: ^Store, name: string) -> bool {
 //
 // Whether a call is an aggregate decides how a whole query runs, and the
 // question is asked in many places that only see an expression. A host
-// aggregate is a property of the store, so the executor publishes the running
-// store's registry for the duration of a statement (aggregate_scope_enter) and
-// is_aggregate_name reads it. With no host aggregate registered it costs
-// nothing.
+// aggregate is the store's or the connection's, so the executor publishes the
+// running statement's session for its duration (aggregate_scope_enter) and
+// is_aggregate_name reads its registries. With no host aggregate registered it
+// costs nothing.
 
 @(thread_local, private)
-aggregate_scope: ^Store
+aggregate_scope: ^Session
 
-// aggregate_scope_enter makes `store`'s host aggregates visible to the
-// statement this thread runs, and returns what was visible before.
-aggregate_scope_enter :: proc(store: ^Store) -> ^Store {
+// aggregate_scope_enter makes `session`'s host aggregates, and its store's,
+// visible to the statement this thread runs, and returns what was visible
+// before.
+aggregate_scope_enter :: proc(session: ^Session) -> ^Session {
 	previous := aggregate_scope
-	aggregate_scope = store
+	aggregate_scope = session
 	return previous
 }
 
-aggregate_scope_leave :: proc(previous: ^Store) {
+aggregate_scope_leave :: proc(previous: ^Session) {
 	aggregate_scope = previous
 }
 
 // sqlite_rules_on reports a statement running under SQLite's rules
 // (docs/sqlite-semantics.md).
 sqlite_rules_on :: proc() -> bool {
-	return aggregate_scope != nil && aggregate_scope.sqlite_rules
+	return aggregate_scope != nil && aggregate_scope.store != nil && aggregate_scope.store.sqlite_rules
 }
 
 // statement_store is the store whose statement this thread is running, or nil.
 statement_store :: proc() -> ^Store {
-	return aggregate_scope
+	return aggregate_scope != nil ? aggregate_scope.store : nil
 }
 
 // host_aggregate_name reports a call name that is a host aggregate of the
-// store the running statement belongs to.
+// statement's connection or its store.
 host_aggregate_name :: proc(name: string) -> bool {
-	return aggregate_scope != nil && store_has_aggregate(aggregate_scope, name)
+	return aggregate_scope != nil && session_has_aggregate(aggregate_scope, aggregate_scope.store, name)
 }

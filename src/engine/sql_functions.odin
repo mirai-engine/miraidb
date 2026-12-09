@@ -182,8 +182,8 @@ eval_call_body :: proc(ctx: ^Eval_Ctx, call: Call_Expr, args: []Value, outer: me
 	}
 	// A host function registered to override a builtin answers before it, which
 	// is how SQLite treats an application-defined function with a builtin's name.
-	if store := eval_function_store(ctx); store != nil && len(store.functions) > 0 {
-		if def, found, _ := store_function(store, call.name, len(args)); found && def.overrides {
+	if store := eval_function_store(ctx); store != nil && session_has_functions(eval_function_session(ctx, store), store) {
+		if def, found, _ := session_function(eval_function_session(ctx, store), store, call.name, len(args)); found && def.overrides {
 			return program_call(ctx, def.handler, args[:], def.user, outer)
 		}
 	}
@@ -845,7 +845,7 @@ eval_call_builtin :: proc(ctx: ^Eval_Ctx, call: Call_Expr, lowered: string, disp
 	// picks the function, as in SQLite: a name registered with other counts is
 	// the caller's mistake, in SQLite's words.
 	if store := eval_function_store(ctx); store != nil {
-		def, found, named := store_function(store, call.name, len(args))
+		def, found, named := session_function(eval_function_session(ctx, store), store, call.name, len(args))
 		if found do return program_call(ctx, def.handler, args[:], def.user, outer)
 		if named do return {}, errf(.Invalid_Argument, "wrong number of arguments to function %s()", call.name)
 	}

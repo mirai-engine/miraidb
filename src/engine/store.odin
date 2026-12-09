@@ -122,11 +122,11 @@ Store :: struct {
 	// background compactor) has its own context, so it must allocate and free
 	// with the same allocator the store's memory came from.
 	alloc:         mem.Allocator,
-	// functions are the host's scalar functions, keyed by their lowercased name.
-	// They live in this process, not in the log: a reopen starts without them.
-	functions:     map[string]Scalar_Function_Def,
-	// aggregates are the host's aggregates, keyed like functions.
-	aggregates:    map[string]Aggregate_Function_Def,
+	// registry holds the functions, aggregates and collations a program
+	// registered on the store, which every connection sees; a connection's own
+	// are its session's (Session.registry). They live in this process, not in
+	// the log: a reopen starts without them.
+	registry:      Registry,
 	// statement_cache keeps the parse of the queries run by their text
 	// (sql_execute), up to STATEMENT_CACHE_SIZE, behind statement_cache_mutex.
 	statement_cache:       map[string]Statement_Entry,
@@ -152,9 +152,6 @@ Store :: struct {
 	// catalog changes what the parent's statements resolve to, so it moves the
 	// parent's generation too.
 	catalog_parent: ^Store,
-	// collations holds the host comparisons a program registered. It is process
-	// state, not database state: nothing about it is logged.
-	collations:    map[string]Collation_Def,
 	// vtab_modules are the virtual table modules a program registered, and
 	// vtabs the tables connected through them (vtab.odin). Process state, like
 	// the collations.
@@ -311,12 +308,6 @@ Store :: struct {
 	// changed (Commit_Changes: its own copy of the list, TEMP marked), from
 	// either commit path (store_publish). Subscriptions use it to publish deltas.
 	on_commit:     proc(ctx: rawptr, store: ^Store, changes: ^Commit_Changes),
-	// collation_needed runs when a statement names a collation nobody
-	// registered, so the program can register it then (sqlite3_collation_needed).
-	// It goes to the session with the collations (A5, step 1.3d); the other
-	// hooks are the session's (Session.hooks).
-	collation_needed:     Collation_Needed_Hook,
-	collation_needed_ctx: rawptr,
 	// sqlite_names names an unaliased expression column by its text, as SQLite
 	// does, instead of PostgreSQL's ?column?. The sqlite3_* facade sets it.
 	sqlite_names:  bool,
@@ -421,9 +412,9 @@ store_open :: proc(path: string, options: Store_Options) -> (^Store, Error) {
 	store.alloc = context.allocator
 	store.tables = make(map[string]^Table)
 	store.attached = make(map[string]^Store)
-	store.functions = make(map[string]Scalar_Function_Def)
-	store.aggregates = make(map[string]Aggregate_Function_Def)
-	store.collations = make(map[string]Collation_Def)
+	store.registry.functions = make(map[string]Scalar_Function_Def)
+	store.registry.aggregates = make(map[string]Aggregate_Function_Def)
+	store.registry.collations = make(map[string]Collation_Def)
 	store.pinned_reads = make([dynamic]u64)
 	store.persistent = settings.persistent
 	store.vfs = settings.vfs
@@ -589,12 +580,7 @@ store_close :: proc(store: ^Store) {
 	statement_cache_clear(store)
 	tree_cache_clear(store)
 	trigger_lists_clear(store)
-	for name, _ in store.functions do delete(name)
-	delete(store.functions)
-	for name, _ in store.aggregates do delete(name)
-	delete(store.aggregates)
-	for name, _ in store.collations do delete(name)
-	delete(store.collations)
+	registry_destroy(&store.registry)
 	for key in store.listeners do delete(key.channel)
 	delete(store.listeners)
 	delete(store.pinned_reads)

@@ -106,15 +106,18 @@ sql_execute_priced :: proc(session: ^Session, sql: string, params: []Value) -> (
 	// A tree resolved against another catalog is parsed again (the generation
 	// is read before the parse, so a change in between makes it older, never
 	// newer, than what it was resolved against).
+	// A connection with functions or collations of its own resolves to them:
+	// its trees are its own, not the store's to hand to another connection.
+	cache := registry_empty(&session.registry) ? store : nil
 	generation := store_catalog_generation(store)
-	query := statement_cache_take(store, sql, generation)
+	query := statement_cache_take(cache, sql, generation)
 	if query == nil {
 		parsed, parse_err := sql_parse(sql)
 		if parse_err.kind != .None do return {}, parse_err
 		query = new(Query)
 		query^ = parsed
 	}
-	defer statement_cache_give(store, sql, query, generation)
+	defer statement_cache_give(cache, sql, query, generation)
 	return sql_run_statement(session, query.statement, params, query)
 }
 
@@ -208,7 +211,7 @@ sql_run_statement :: proc(session: ^Session, statement: Statement, params: []Val
 	if !oom_settle() do return {}, oom_error()
 	if refusal := store_refusal(store); refusal.kind != .None do return {}, refusal
 	page_failure_clear()
-	previous := aggregate_scope_enter(store)
+	previous := aggregate_scope_enter(session)
 	defer aggregate_scope_leave(previous)
 	switch stmt in statement {
 	case Select_Stmt, With_Stmt:
@@ -512,7 +515,7 @@ sql_run_statement_in_tx :: proc(tx: ^Tx, statement: Statement, params: []Value, 
 		// A plan holds for the statement it was made for.
 		if tx.select_plans != nil do clear(&tx.select_plans)
 	}
-	previous := aggregate_scope_enter(tx.store)
+	previous := aggregate_scope_enter(tx_session(tx))
 	defer aggregate_scope_leave(previous)
 	switch stmt in statement {
 	case Select_Stmt, With_Stmt:

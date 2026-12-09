@@ -39,6 +39,12 @@ Session :: struct {
 	// hooks are the row-change, pre-update, commit, rollback and authorizer
 	// callbacks a program installs on its connection (hooks.odin).
 	hooks:         Session_Hooks,
+	// registry holds the functions, aggregates and collations the program
+	// registered on this connection (functions.odin): its statements reach
+	// them before the store's, and another connection's do not. A session
+	// with a registry of its own does not share the store's caches of parsed
+	// and resolved trees, whose links would reach its functions.
+	registry:      Registry,
 	// cancelled asks the connection's statement to stop at its next row
 	// (sqlite3_interrupt): another thread sets it, so it is atomic. The store's
 	// own flag (Store.cancelled) stops every connection's.
@@ -94,6 +100,7 @@ session_destroy :: proc(session: ^Session) {
 		value_deep_free(value, context.allocator)
 	}
 	delete(session.variables)
+	registry_destroy(&session.registry)
 	session^ = {}
 }
 

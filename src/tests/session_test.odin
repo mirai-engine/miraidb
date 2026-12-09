@@ -231,3 +231,85 @@ test_one_connections_foreign_keys_pragma_leaves_another_alone :: proc(t: ^testin
 	testing.expect_value(t, keys(t, a), 0)
 	testing.expect_value(t, keys(t, b), 1)
 }
+
+// A connection's functions and collations are its own (A5), as in SQLite: they
+// are found before the store's, and another connection does not reach them. A
+// view's tree, kept by the store for every connection, does not carry one
+// connection's function to another.
+@(test)
+test_a_connections_functions_and_collations_are_its_own :: proc(t: ^testing.T) {
+	a, err := db.embed_open(":memory:", {})
+	if !testing.expectf(t, db.error_ok(err), "open: %s", err.message) do return
+	defer db.embed_close(a)
+	b := db.embed_wrap(a.store)
+	defer db.embed_close(b)
+	answer :: proc(t: ^testing.T, conn: ^db.Embed_Conn, sql: string) -> (i64, bool) {
+		stmt := db.embed_prepare(conn, sql)
+		if stmt == nil do return 0, false
+		defer db.embed_finalize(stmt)
+		has_row, step_err := db.embed_step(stmt)
+		if !db.error_ok(step_err) || !has_row {
+			db.error_free(&step_err)
+			return 0, false
+		}
+		return db.embed_column_int(stmt, 0), true
+	}
+	one :: proc(args: []db.Value, user: rawptr) -> (db.Value, db.Error) {return db.value_int(1), db.ERROR_NONE}
+	two :: proc(args: []db.Value, user: rawptr) -> (db.Value, db.Error) {return db.value_int(2), db.ERROR_NONE}
+	backwards :: proc(x, y: string, user: rawptr) -> int {
+		if x == y do return 0
+		return x < y ? 1 : -1
+	}
+	testing.expect(t, db.error_ok(db.store_register_function(a.store, "pick", 0, one)))
+	testing.expect(t, db.error_ok(db.session_register_function(&a.session, "pick", 0, two)))
+	testing.expect(t, db.error_ok(db.session_register_function(&a.session, "mine", 0, two)))
+	testing.expect(t, db.error_ok(db.session_register_collation(&a.session, "backwards", backwards)))
+	value, ok := answer(t, a, "SELECT pick()")
+	testing.expect(t, ok && value == 2)
+	value, ok = answer(t, b, "SELECT pick()")
+	testing.expect(t, ok && value == 1)
+	value, ok = answer(t, a, "SELECT mine()")
+	testing.expect(t, ok && value == 2)
+	_, ok = answer(t, b, "SELECT mine()")
+	testing.expect(t, !ok)
+	value, ok = answer(t, a, "SELECT 'a' < 'b' COLLATE backwards")
+	testing.expect(t, ok && value == 0)
+	_, ok = answer(t, b, "SELECT 'a' < 'b' COLLATE backwards")
+	testing.expect(t, !ok)
+	// A function that replaces a builtin is linked when its statement is
+	// resolved (Call_Link). b reads the view first, so the store keeps its
+	// tree with b's link; a still reaches its own upper.
+	testing.expect(t, db.error_ok(db.store_register_function(a.store, "upper", 1, one, nil, true)))
+	testing.expect(t, db.error_ok(db.session_register_function(&a.session, "upper", 1, two, nil, true)))
+	testing.expect(t, db.error_ok(db.embed_exec(b, "CREATE VIEW v AS SELECT upper('x') AS p")))
+	value, ok = answer(t, b, "SELECT p FROM v")
+	testing.expect(t, ok && value == 1)
+	value, ok = answer(t, a, "SELECT p FROM v")
+	testing.expect(t, ok && value == 2)
+	value, ok = answer(t, b, "SELECT p FROM v")
+	testing.expect(t, ok && value == 1)
+	// A query run by its text is kept by the store, resolved, links and all:
+	// b's run is not a's.
+	run :: proc(session: ^db.Session) -> i64 {
+		result, run_err := db.sql_execute_in(session, "SELECT upper('y')")
+		defer db.sql_result_destroy(&result)
+		if !db.error_ok(run_err) {
+			db.error_free(&run_err)
+			return -1
+		}
+		return result.rows[0][0].i
+	}
+	testing.expect_value(t, run(&b.session), 1)
+	testing.expect_value(t, run(&b.session), 1)
+	testing.expect_value(t, run(&a.session), 2)
+	testing.expect_value(t, run(&b.session), 1)
+	// So is a trigger's body, kept by the store for every connection.
+	testing.expect(t, db.error_ok(db.embed_exec(b, "CREATE TABLE t (v INT)")))
+	testing.expect(t, db.error_ok(db.embed_exec(b, "CREATE TABLE heard (v INT)")))
+	testing.expect(t, db.error_ok(db.embed_exec(b, "CREATE TRIGGER t_heard AFTER INSERT ON t BEGIN INSERT INTO heard VALUES (upper('z')); END")))
+	testing.expect(t, db.error_ok(db.embed_exec(b, "INSERT INTO t VALUES (1)")))
+	testing.expect(t, db.error_ok(db.embed_exec(b, "INSERT INTO t VALUES (2)")))
+	testing.expect(t, db.error_ok(db.embed_exec(a, "INSERT INTO t VALUES (3)")))
+	value, ok = answer(t, b, "SELECT sum(v) FROM heard")
+	testing.expect(t, ok && value == 4)
+}

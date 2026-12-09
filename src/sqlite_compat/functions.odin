@@ -336,7 +336,7 @@ create_function :: proc(
 	}
 	// No callback at all deletes the function, as in SQLite.
 	if func == nil && step == nil {
-		engine.store_unregister_function(db.conn.store, function_name, int(arity))
+		engine.session_unregister_function(&db.conn.session, function_name, int(arity))
 		function_drop(db, function_name, int(arity))
 		if destroy != nil do destroy(user)
 		return SQLITE_OK
@@ -354,14 +354,14 @@ create_function :: proc(
 	}
 	err: engine.Error
 	if func != nil {
-		err = engine.store_register_function(db.conn.store, function_name, int(arity), facade_scalar, fn, true)
+		err = engine.session_register_function(&db.conn.session, function_name, int(arity), facade_scalar, fn, true)
 		// Without SQLITE_DETERMINISTIC a function may answer differently for
 		// the same arguments, which an index cannot hold.
 		if err.kind == .None && flags & SQLITE_DETERMINISTIC == 0 {
-			engine.store_mark_nondeterministic(db.conn.store, function_name, int(arity))
+			engine.session_mark_nondeterministic(&db.conn.session, function_name, int(arity))
 		}
 	} else {
-		err = engine.store_register_aggregate(db.conn.store, function_name, int(arity), facade_step, facade_final, fn)
+		err = engine.session_register_aggregate(&db.conn.session, function_name, int(arity), facade_step, facade_final, fn)
 	}
 	if err.kind != .None {
 		code := fail(db, err)
@@ -933,7 +933,7 @@ sqlite3_overload_function :: proc "c" (handle: rawptr, name: cstring, arity: c.i
 	}
 	fn := new(Function)
 	fn^ = Function{db = db, name = strings.clone(string(name)), arity = int(arity)}
-	if err := engine.store_register_function(db.conn.store, fn.name, fn.arity, overloaded_placeholder, fn, true); err.kind != .None {
+	if err := engine.session_register_function(&db.conn.session, fn.name, fn.arity, overloaded_placeholder, fn, true); err.kind != .None {
 		code := fail(db, err)
 		function_destroy(fn)
 		return code
