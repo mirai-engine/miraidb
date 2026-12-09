@@ -635,10 +635,11 @@ sqlite_share_hash_file :: proc(
 	}
 }
 
-// sqlite_share_catch_up brings the store up to the file by reloading only the
-// tables whose rows changed since the store last matched it. It answers false,
-// leaving the store as it was, whenever that is not enough: no hashes kept, a
-// schema or sqlite_sequence that moved, a table it does not reload row by row.
+// sqlite_share_catch_up brings the store up to the file in the tables whose
+// rows changed since the store last matched it, row by row
+// (sqlite_share_follow_rows). It answers false, leaving the store as it was,
+// whenever that is not enough: no hashes kept, a schema or sqlite_sequence that
+// moved, a table it does not follow row by row, a change that does not apply.
 @(private)
 sqlite_share_catch_up :: proc(conn: ^Embed_Conn, file: ^Sqlite_File, hashes: map[string]Share_Tree, mirror: string) -> bool {
 	kept := conn.share_hashes
@@ -681,39 +682,8 @@ sqlite_share_catch_up :: proc(conn: ^Embed_Conn, file: ^Sqlite_File, hashes: map
 	tx := tx_begin_write(store)
 	tx.no_triggers = true
 	ok := true
-	reload: for table in changed {
-		if truncate_err := tx_truncate(tx, table.name); truncate_err.kind != .None {
-			error_free(&truncate_err)
-			ok = false
-			break reload
-		}
-		// A table without an INTEGER PRIMARY KEY keeps the file's rowids, as
-		// the import does: they are the engine's row ids.
-		keeps_rowid := !table.without_rowid && table.pk_position < 0
-		rowids := make([dynamic]i64, 0, 16, context.temp_allocator)
-		rows, rows_err := sqlite_table_rows(file, table, context.allocator, keeps_rowid ? &rowids : nil)
-		if rows_err.kind != .None {
-			error_free(&rows_err)
-			ok = false
-			break reload
-		}
-		defer {
-			for row in rows {
-				for value in row do value_deep_free(value, context.allocator)
-				delete(row)
-			}
-			delete(rows)
-		}
-		for row, at in rows {
-			if keeps_rowid {
-				tx.explicit_row_id, tx.has_explicit_row_id = Row_Id(rowids[at]), true
-			}
-			if _, insert_err := tx_insert(tx, table.name, row); insert_err.kind != .None {
-				error_free(&insert_err)
-				ok = false
-				break reload
-			}
-		}
+	for table in changed {
+		if ok = sqlite_share_follow_rows(tx, file, table); !ok do break
 	}
 	if ok {
 		if commit_err := tx_commit(tx); commit_err.kind != .None {
@@ -724,6 +694,94 @@ sqlite_share_catch_up :: proc(conn: ^Embed_Conn, file: ^Sqlite_File, hashes: map
 		tx_rollback(tx)
 	}
 	return ok
+}
+
+// sqlite_share_follow_rows brings one table up to the file by its rows (A4.5):
+// each row the store holds is matched with the file's by rowid, and only what
+// differs is written, a delete, an update or an insert. The commit then lists
+// what another process changed, row by row, with the rows it replaced, where it
+// used to empty the table and fill it again: a subscription follows it by
+// delta (D37), and the gate of the commit's consumers (change_consumers.py)
+// loses its last reload. Deletes go first, so a key a deleted row held is free
+// for the row that takes it. It answers false when a change does not apply
+// (rows that trade unique keys, a row the engine refuses), and the caller then
+// reads the whole file again, as for any change it cannot follow.
+@(private)
+sqlite_share_follow_rows :: proc(tx: ^Tx, file: ^Sqlite_File, table: ^Sqlite_Table) -> bool {
+	held := make([dynamic]Row, 0, 64, context.temp_allocator)
+	if collect_err := tx_collect(tx, table.name, &held); collect_err.kind != .None {
+		error_free(&collect_err)
+		return false
+	}
+	// A table without an INTEGER PRIMARY KEY keeps the file's rowids, as the
+	// import does: they are the engine's row ids.
+	keeps_rowid := table.pk_position < 0
+	by_rowid := make(map[i64]int, len(held), context.temp_allocator)
+	for row, at in held {
+		rowid := i64(row.id)
+		if !keeps_rowid {
+			if table.pk_position >= len(row.values) || row.values[table.pk_position].kind != .Int do return false
+			rowid = row.values[table.pk_position].i
+		}
+		by_rowid[rowid] = at
+	}
+	rowids := make([dynamic]i64, 0, len(held), context.temp_allocator)
+	rows, rows_err := sqlite_table_rows(file, table, context.allocator, &rowids)
+	if rows_err.kind != .None {
+		error_free(&rows_err)
+		return false
+	}
+	defer {
+		for row in rows {
+			for value in row do value_deep_free(value, context.allocator)
+			delete(row)
+		}
+		delete(rows)
+	}
+	// Which file row each held row is, if any.
+	match := make([]int, len(rows), context.temp_allocator)
+	kept := make([]bool, len(held), context.temp_allocator)
+	for at in 0 ..< len(rows) {
+		match[at] = -1
+		if found, present := by_rowid[rowids[at]]; present {
+			match[at] = found
+			kept[found] = true
+		}
+	}
+	for row, at in held {
+		if kept[at] do continue
+		if delete_err := tx_delete(tx, table.name, row.id); delete_err.kind != .None {
+			error_free(&delete_err)
+			return false
+		}
+	}
+	for row, at in rows {
+		if found := match[at]; found >= 0 {
+			if sqlite_share_same_row(held[found].values, row) do continue
+			if update_err := tx_update(tx, table.name, held[found].id, row); update_err.kind != .None {
+				error_free(&update_err)
+				return false
+			}
+			continue
+		}
+		if keeps_rowid do tx.explicit_row_id, tx.has_explicit_row_id = Row_Id(rowids[at]), true
+		if _, insert_err := tx_insert(tx, table.name, row); insert_err.kind != .None {
+			error_free(&insert_err)
+			return false
+		}
+	}
+	return true
+}
+
+// sqlite_share_same_row says a row the store holds is the file's row as it is:
+// the same values, bit for bit.
+@(private)
+sqlite_share_same_row :: proc(held, file_row: []Value) -> bool {
+	if len(held) != len(file_row) do return false
+	for value, at in held {
+		if !value_identical(value, file_row[at]) do return false
+	}
+	return true
 }
 
 // sqlite_share_follow_mirror brings the store's mirror up to the file the store

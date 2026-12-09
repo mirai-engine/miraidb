@@ -983,3 +983,60 @@ test_a_schema_past_page_one_accounts_for_every_byte :: proc(t: ^testing.T) {
 	defer db.embed_close(again)
 	tools_expect(t, again, "SELECT count(*) FROM sqlite_master", "60")
 }
+
+@(private = "file")
+Catch_Up_Seen :: struct {
+	kinds:  [dynamic]db.Store_Op_Kind,
+	olds:   int,
+}
+
+// A catch-up publishes what another process changed row by row, with the row
+// each change replaced (A4.5): an update, an insert and a delete, never the
+// truncate and reload it used to commit, which every subscription on the table
+// had to answer by running its query again.
+@(test)
+test_a_catch_up_lists_the_rows_another_process_changed :: proc(t: ^testing.T) {
+	path := "_test_tools_catch_up_rows.sqlite"
+	os.remove(path)
+	defer os.remove(path)
+	_ = os.write_entire_file(path, []u8{})
+	a, a_err := db.embed_open(path)
+	if !testing.expectf(t, db.error_ok(a_err), "open: %s", a_err.message) do return
+	defer db.embed_close(a)
+	tools_ok(t, a, "CREATE TABLE t (k INTEGER PRIMARY KEY, v TEXT UNIQUE)")
+	tools_ok(t, a, "CREATE TABLE r (v TEXT)")
+	tools_ok(t, a, "INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c')")
+	tools_ok(t, a, "INSERT INTO r VALUES ('x'), ('y')")
+	b, b_err := db.embed_open(path)
+	if !testing.expectf(t, db.error_ok(b_err), "open: %s", b_err.message) do return
+	defer db.embed_close(b)
+	tools_expect(t, b, "SELECT count(*) FROM t", "3")
+	seen: Catch_Up_Seen
+	defer delete(seen.kinds)
+	b.store.on_commit_ctx = &seen
+	b.store.on_commit = proc(ctx: rawptr, store: ^db.Store, changes: ^db.Commit_Changes) {
+		seen := cast(^Catch_Up_Seen)ctx
+		for op, i in changes.ops {
+			append(&seen.kinds, op.kind)
+			if i < len(changes.old) && changes.old[i] != nil do seen.olds += 1
+		}
+	}
+	// A row's value moves to a new row, which a reload by delete-then-insert
+	// order has to allow (the deleted row frees the key first).
+	tools_ok(t, a, "UPDATE t SET v = 'B' WHERE k = 2")
+	tools_ok(t, a, "DELETE FROM t WHERE k = 3")
+	tools_ok(t, a, "INSERT INTO t VALUES (4, 'c')")
+	tools_ok(t, a, "DELETE FROM r WHERE v = 'x'")
+	tools_ok(t, a, "INSERT INTO r VALUES ('z')")
+	tools_expect(t, b, "SELECT k, v FROM t", "1|a 2|B 4|c")
+	tools_expect(t, b, "SELECT v FROM r", "y z")
+	counts: [db.Store_Op_Kind]int
+	for kind in seen.kinds do counts[kind] += 1
+	testing.expect_value(t, counts[.Truncate], 0)
+	testing.expect_value(t, counts[.Update], 1)
+	testing.expect_value(t, counts[.Delete], 2)
+	testing.expect_value(t, counts[.Insert], 2)
+	// The update and the deletes carry the rows they replaced.
+	testing.expect_value(t, seen.olds, 3)
+	b.store.on_commit = nil
+}

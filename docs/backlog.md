@@ -708,6 +708,15 @@ A trace of every lock each process took (2026-11-26) explained the stalls:
   under SHARED, let SHARED go once the file is read, take EXCLUSIVE only to
   write, and leave the file alone when nothing changed.
 
+A connection catches up with a table another process changed row by row
+(A4.5, 2026-12-09): the file's rows are matched with the store's by rowid and
+only what differs is written, so the commit lists the other process's
+inserts, updates and deletes with the rows they replaced, and a subscription
+on the table follows them by delta instead of running its query again (the
+table used to be emptied and filled again). `multiwrite01` measured the same
+before and after (1.65–1.85× SQLite over seven interleaved runs; this machine
+moves a run between 4 and 7 s).
+
 A lock is still held ~11 ms on average, against SQLite's ~3. The difference
 left is how a connection catches up: SQLite compares 16 bytes of page 1 and
 drops its page cache, then reads the pages a statement needs; this engine
