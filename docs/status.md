@@ -41,11 +41,15 @@ the gaps are named rather than left to be discovered.
   on close) and `None`; the CLI exposes `--durability=full|batched|none`.
 - **A `.sqlite` file stays current, page by page.** Opening a database from a
   `.sqlite` file reads that file's layout once and keeps it a valid SQLite
-  database: after a commit only the leaf of each changed row, the separator its
-  parent stores and page 1 are rewritten — three pages, 12 KiB, at 10k, 100k and
-  250k rows, where re-encoding the state would write 172 KiB, 1.8 MB and 4.8 MB.
-  A full page splits into as many pages as it needs, a leaf that loses its last
-  row is unlinked and its page goes back on the free list, and a commit that the
+  database: after a commit only the leaf of each changed row and page 1 are
+  rewritten, and a parent when a page splits — three pages, 12 KiB, at 10k, 100k
+  and 250k rows, where re-encoding the state would write 172 KiB, 1.8 MB and
+  4.8 MB. A table's tree and each index's are edited in place at any depth: a
+  full page splits (in three around a row that fills a page by itself), the
+  root keeps its page, a leaf left empty leaves the tree with its pointer and
+  its page goes back on the free list, an interior page left with no entry
+  merges with a sibling, and every row that leaves goes before any row that
+  comes in, so rows that trade rowids in one commit keep both. A commit that the
   patcher cannot express (a schema change, a WITHOUT ROWID table, a
   write-ahead log) re-encodes the file instead. Each index of a table a commit
   wrote is patched where its entries sort: the entry of the row a change
@@ -165,7 +169,7 @@ the gaps are named rather than left to be discovered.
   `linux_arm64` and `darwin_arm64`. The POSIX lock is the reason it is checked:
   it carried a missing `core:sys/posix` import and two wrong integer types until
   this round, so the code that a Linux build would run had never been compiled.
-- 557 integration tests covering CRUD, recovery, constraints, transactions,
+- 560 integration tests covering CRUD, recovery, constraints, transactions,
   aggregates, indexes, joins, window functions, triggers, bind parameters,
   snapshots, compaction, migrations, reducers, subscriptions, the scheduler,
   the SQLite reader and writer, the C ABI facade and idempotency.

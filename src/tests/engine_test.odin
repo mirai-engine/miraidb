@@ -8360,16 +8360,16 @@ test_mirror_grows_and_reopens :: proc(t: ^testing.T) {
 	mirror_check(t, path)
 	mirror_statement(t, conn.store, "DELETE FROM items WHERE id > 2400")
 	mirror_check(t, path)
-	// That delete re-encodes the file today: the patcher does not find the path
-	// to a leaf it emptied ("chain"). The count is held here so that the day it
-	// patches shows. This test used to read it as the next statement's rewrite.
-	testing.expect_value(t, conn.store.mirror_full_writes, 1)
-	testing.expect_value(t, conn.store.mirror_rewrite_causes["chain"], 1)
+	// That delete empties leaves of a three-level tree: they leave it with
+	// their pointers, and the file is patched. It used to be re-encoded, the
+	// patcher not finding the path to a leaf it emptied ("chain", DE-20).
+	testing.expect_value(t, conn.store.mirror_full_writes, 0)
+	testing.expect_value(t, conn.store.mirror_rewrite_causes["chain"], 0)
 	// A table with a secondary index is patched: the row's entry goes into its
 	// index where it sorts, and the file is not re-encoded.
 	patches := conn.store.mirror_index_patches
 	mirror_statement(t, conn.store, "INSERT INTO indexed (id, code) VALUES (1, 10)")
-	testing.expect_value(t, conn.store.mirror_full_writes, 1)
+	testing.expect_value(t, conn.store.mirror_full_writes, 0)
 	testing.expect_value(t, conn.store.mirror_index_patches, patches + 1)
 	mirror_check(t, path)
 	// A schema change re-encodes too, and patching resumes afterwards.

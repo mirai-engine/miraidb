@@ -1,22 +1,26 @@
 package engine
 
-// Patching an index b-tree of the mirrored file (D4): a commit's changes to a
-// table become, for each of its indexes, the entries the old rows leave and the
-// entries the new rows take. Each one is removed or inserted where it sorts, a
-// page that overflows is split in two, and a leaf left empty gives its place
-// back to its neighbours, so the file is written in the pages the commit
-// touched instead of each index built again from every row.
+// Patching the b-trees of the mirrored file in place. An index (D4): a commit's
+// changes to a table become, for each of its indexes, the entries the old rows
+// leave and the entries the new rows take. Each one is removed or inserted
+// where it sorts, a page that overflows is split in two, and a leaf left empty
+// gives its place back to its neighbours, so the file is written in the pages
+// the commit touched instead of each index built again from every row. A
+// table's own tree is the same editor keyed by rowid (`intkey`): its interior
+// cells are separators rather than entries, which is all that differs.
 
 import "core:mem"
 import "core:mem/virtual"
 
-// Ix_Cell is one entry of an index page being edited.
+// Ix_Cell is one cell of a page being edited: an index entry, or in a table's
+// tree a row (leaf) or a separator (interior).
 @(private)
 Ix_Cell :: struct {
-	child:    int,     // interior only: the page left of the entry
-	body:     []u8,    // the cell past the child pointer: size, local part, overflow page
+	child:    int,     // interior only: the page left of the cell
+	body:     []u8,    // the cell past the child pointer, as stored
 	overflow: int,     // first overflow page, 0 when the payload is all local
-	values:   []Value, // the entry decoded, once it was compared
+	values:   []Value, // an index entry decoded, once it was compared
+	rowid:    i64,     // a table's tree: the row's rowid, or the separator's key
 }
 
 // Ix_Page is one page of an index b-tree as the edit sees it.
@@ -39,12 +43,13 @@ Ix_Step :: struct {
 
 @(private)
 Ix_Tree :: struct {
-	m:     ^Sqlite_Mirror,
-	root:  int,
-	order: ^Sqlite_Index_Order,
-	pages: map[int]^Ix_Page,
-	alloc: mem.Allocator,
-	ok:    bool,
+	m:      ^Sqlite_Mirror,
+	root:   int,
+	order:  ^Sqlite_Index_Order,
+	pages:  map[int]^Ix_Page,
+	alloc:  mem.Allocator,
+	ok:     bool,
+	intkey: bool, // a table's tree, keyed by rowid
 }
 
 // ix_load reads one page of the tree, once.
@@ -52,13 +57,14 @@ Ix_Tree :: struct {
 ix_load :: proc(t: ^Ix_Tree, page_no: int) -> ^Ix_Page {
 	if p, found := t.pages[page_no]; found do return p
 	data := mirror_page(t.m, page_no)
-	if data == nil || page_no == 1 || (data[0] != 2 && data[0] != 10) {
+	kinds := t.intkey ? [2]u8{5, 13} : [2]u8{2, 10}
+	if data == nil || page_no == 1 || (data[0] != kinds[0] && data[0] != kinds[1]) {
 		t.ok = false
 		return nil
 	}
 	p := new(Ix_Page, t.alloc)
 	p.page = page_no
-	p.leaf = data[0] == 10
+	p.leaf = data[0] == kinds[1]
 	header := p.leaf ? 8 : 12
 	count := int(sqlite_be16(data, 3))
 	if !p.leaf do p.right = int(sqlite_be32(data, 8))
@@ -75,7 +81,38 @@ ix_load :: proc(t: ^Ix_Tree, page_no: int) -> ^Ix_Page {
 			cell.child = int(sqlite_be32(data, at))
 			at += 4
 		}
+		if t.intkey && !p.leaf {
+			// A separator: the largest rowid of the subtree left of it.
+			key, key_used := sqlite_varint(data, at)
+			if key_used == 0 || at + key_used > usable {
+				t.ok = false
+				return nil
+			}
+			cell.rowid = i64(key)
+			cell.body = make([]u8, key_used, t.alloc)
+			copy(cell.body, data[at:at + key_used])
+			append(&p.cells, cell)
+			continue
+		}
 		size, used := sqlite_varint(data, at)
+		if t.intkey {
+			// A row: its payload's size, then its rowid, then the payload.
+			rowid, rowid_used := sqlite_varint(data, at + used)
+			local := sqlite_local_size(int(size), usable, true)
+			spill := local < int(size)
+			start := at + used + rowid_used
+			end := start + local + (spill ? 4 : 0)
+			if used == 0 || rowid_used == 0 || end > usable {
+				t.ok = false
+				return nil
+			}
+			cell.rowid = i64(rowid)
+			cell.body = make([]u8, end - at, t.alloc)
+			copy(cell.body, data[at:end])
+			if spill do cell.overflow = int(sqlite_be32(data, start + local))
+			append(&p.cells, cell)
+			continue
+		}
 		local := sqlite_local_size(int(size), usable, false)
 		spill := local < int(size)
 		end := at + used + local + (spill ? 4 : 0)
@@ -257,7 +294,7 @@ ix_free_overflow :: proc(t: ^Ix_Tree, cell: Ix_Cell) {
 // full as it goes, which is what a tree filled in order wants.
 @(private)
 ix_split :: proc(t: ^Ix_Tree, path: ^[dynamic]Ix_Step, level: int, appending: bool) {
-	for k := level; k >= 0 && t.ok; k -= 1 {
+	for k := level; k >= 0 && t.ok; {
 		p := path[k].page
 		if ix_fits(t, p) do return
 		parent: ^Ix_Page
@@ -278,16 +315,62 @@ ix_split :: proc(t: ^Ix_Tree, path: ^[dynamic]Ix_Step, level: int, appending: bo
 			slot = path[k - 1].slot
 		}
 		n := len(p.cells)
-		if n < 3 {
-			t.ok = false
-			return
-		}
 		header := p.leaf ? 8 : 12
 		sizes := make([]int, n, t.alloc)
 		total := 0
 		for cell, i in p.cells {
 			sizes[i] = ix_cell_size(p, cell)
 			total += sizes[i]
+		}
+		if t.intkey && p.leaf {
+			// A table's leaf splits between two rows: every row stays on a leaf,
+			// and the parent learns the left page with its largest rowid. A row
+			// can fill most of a page by itself (its local part is up to the
+			// page less 35 bytes), so two pages may not hold the rows around
+			// it: the left one then takes all it can, and what is left splits
+			// again.
+			cut, most := -1, -1
+			left := header
+			for i in 1 ..< n {
+				left += sizes[i - 1]
+				if left > t.m.usable do break
+				most = i
+				if header + total - (left - header) > t.m.usable do continue
+				cut = i
+				if !appending && left >= header + total / 2 do break
+			}
+			if cut < 0 do cut = most
+			if cut < 1 {
+				t.ok = false
+				return
+			}
+			left_page := ix_new_page(t, true)
+			if left_page == nil do return
+			for i in 0 ..< cut do append(&left_page.cells, p.cells[i])
+			rest := make([dynamic]Ix_Cell, 0, n - cut + 4, t.alloc)
+			for i in cut ..< n do append(&rest, p.cells[i])
+			p.cells = rest
+			p.dirty = true
+			mirror_list_insert(&parent.cells, slot, ix_separator(t, left_page.page, left_page.cells[cut - 1].rowid))
+			parent.dirty = true
+			if k == 0 {
+				// The root's rows went down to `p`, its right-most child.
+				if !ix_fits(t, p) {
+					again := make([dynamic]Ix_Step, 0, 2, t.alloc)
+					append(&again, Ix_Step{page = parent, slot = len(parent.cells)}, Ix_Step{page = p})
+					ix_split(t, &again, 1, appending)
+				}
+				return
+			}
+			// The page is now right of the one it gave its first rows to.
+			path[k - 1].slot = slot + 1
+			if !ix_fits(t, p) do continue
+			k -= 1
+			continue
+		}
+		if n < 3 {
+			t.ok = false
+			return
 		}
 		// The middle: the left page takes entries while it fits (to about half,
 		// or all it can when appending), the right one the rest.
@@ -318,6 +401,7 @@ ix_split :: proc(t: ^Ix_Tree, path: ^[dynamic]Ix_Step, level: int, appending: bo
 		mirror_list_insert(&parent.cells, slot, up)
 		parent.dirty = true
 		if k == 0 do return // the root now holds one entry and two children
+		k -= 1
 	}
 }
 
@@ -379,7 +463,9 @@ ix_drop_empty :: proc(t: ^Ix_Tree, path: ^[dynamic]Ix_Step) {
 	// The parent's own way up, for when it is left with no entry.
 	above := make([]Ix_Step, last - 1, t.alloc)
 	copy(above, path[:last - 1])
-	ix_reinsert(t, &moved, path)
+	// A table's separator is no row: it goes with the pointer. An index's
+	// interior cell is an entry, and goes back into the tree.
+	if !t.intkey do ix_reinsert(t, &moved, path)
 	if !t.ok || len(parent.cells) > 0 do return
 	ix_merge_lone(t, above, parent)
 }
@@ -520,6 +606,93 @@ ix_delete :: proc(t: ^Ix_Tree, key: []Value, path: ^[dynamic]Ix_Step) {
 	}
 }
 
+// ix_separator is a table tree's interior cell: a child and the largest rowid
+// under it.
+@(private)
+ix_separator :: proc(t: ^Ix_Tree, child: int, key: i64) -> Ix_Cell {
+	buffer := make([dynamic]u8, 0, 9, t.alloc)
+	sqlite_put_varint(&buffer, u64(key))
+	return Ix_Cell{child = child, rowid = key, body = buffer[:]}
+}
+
+// ix_row_descend walks a table's tree to the leaf slot of a rowid: down the
+// first child whose separator is not below it, else the right-most one.
+@(private)
+ix_row_descend :: proc(t: ^Ix_Tree, rowid: i64, path: ^[dynamic]Ix_Step) -> (found: bool) {
+	clear(path)
+	page_no := t.root
+	for depth := 0; depth < 32; depth += 1 {
+		p := ix_load(t, page_no)
+		if p == nil do return false
+		lo, hi := 0, len(p.cells)
+		for lo < hi {
+			mid := (lo + hi) / 2
+			if p.cells[mid].rowid < rowid {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		append(path, Ix_Step{page = p, slot = lo})
+		if p.leaf do return lo < len(p.cells) && p.cells[lo].rowid == rowid
+		page_no = ix_child(p, lo)
+	}
+	t.ok = false
+	return false
+}
+
+// ix_row_put writes a row into a table's tree: in place of the row under the
+// same rowid, or where the rowid sorts. `payload` is the record.
+@(private)
+ix_row_put :: proc(t: ^Ix_Tree, rowid: i64, payload: []u8, path: ^[dynamic]Ix_Step) {
+	overflow := make([dynamic]int, 0, 1, t.alloc)
+	local, split_ok := mirror_split_payload(t.m, payload, true, &overflow)
+	if !split_ok {
+		t.ok = false
+		return
+	}
+	buffer := make([dynamic]u8, 0, len(local) + 18, t.alloc)
+	sqlite_put_varint(&buffer, u64(len(payload)))
+	sqlite_put_varint(&buffer, u64(rowid))
+	append(&buffer, ..local)
+	delete(local, t.m.alloc)
+	cell := Ix_Cell{body = buffer[:], rowid = rowid}
+	if len(overflow) > 0 do cell.overflow = overflow[0]
+	found := ix_row_descend(t, rowid, path)
+	if !t.ok do return
+	last := len(path) - 1
+	leaf := path[last].page
+	slot := path[last].slot
+	if found {
+		ix_free_overflow(t, leaf.cells[slot])
+		leaf.cells[slot] = cell
+	} else {
+		mirror_list_insert(&leaf.cells, slot, cell)
+	}
+	leaf.dirty = true
+	appending := !found && slot == len(leaf.cells) - 1
+	for step in path[:last] do if step.slot != len(step.page.cells) do appending = false
+	ix_split(t, path, last, appending)
+}
+
+// ix_row_delete takes a row out of a table's tree; a leaf left empty leaves the
+// tree with its pointer.
+@(private)
+ix_row_delete :: proc(t: ^Ix_Tree, rowid: i64, path: ^[dynamic]Ix_Step) {
+	if !ix_row_descend(t, rowid, path) {
+		t.ok = false // the row is not in the tree
+		return
+	}
+	last := len(path) - 1
+	p := path[last].page
+	slot := path[last].slot
+	gone := p.cells[slot]
+	mirror_list_remove(&p.cells, slot)
+	p.dirty = true
+	ix_free_overflow(t, gone)
+	if len(p.cells) == 0 && last > 0 do ix_drop_empty(t, path)
+}
+
 // ix_write stages every page the edit changed.
 @(private)
 ix_write :: proc(t: ^Ix_Tree) {
@@ -528,7 +701,11 @@ ix_write :: proc(t: ^Ix_Tree) {
 		if !p.dirty do continue
 		for i in 0 ..< len(block) do block[i] = 0
 		header := p.leaf ? 8 : 12
-		block[0] = p.leaf ? 10 : 2
+		if t.intkey {
+			block[0] = p.leaf ? 13 : 5
+		} else {
+			block[0] = p.leaf ? 10 : 2
+		}
 		count := len(p.cells)
 		content := t.m.usable
 		for cell, i in p.cells {
@@ -645,23 +822,27 @@ mirror_patch_indexes :: proc(store: ^Store, m: ^Sqlite_Mirror, entry: ^Mirror_Ta
 		t := Ix_Tree{m = m, root = master.root, order = &order, alloc = alloc, ok = true}
 		t.pages = make(map[int]^Ix_Page, 16, alloc)
 		path := make([dynamic]Ix_Step, 0, 8, alloc)
+		// Every entry that leaves first, then every one that comes in: an entry
+		// may come back under the rowid another change moved away from.
 		for edit in edits {
-			if edit.remove {
-				ix_delete(&t, edit.key, &path)
-			} else {
-				payload := sqlite_encode_record(edit.key, -1, alloc)
-				if payload == nil do return false
-				overflow := make([dynamic]int, 0, 1, alloc)
-				local, split_ok := mirror_split_payload(m, payload, false, &overflow)
-				if !split_ok do return false
-				buffer := make([dynamic]u8, 0, len(local) + 9, alloc)
-				sqlite_put_varint(&buffer, u64(len(payload)))
-				append(&buffer, ..local)
-				delete(local, m.alloc)
-				cell := Ix_Cell{body = buffer[:]}
-				if len(overflow) > 0 do cell.overflow = overflow[0]
-				ix_insert(&t, edit.key, cell, &path)
-			}
+			if !edit.remove do continue
+			ix_delete(&t, edit.key, &path)
+			if !t.ok do return false
+		}
+		for edit in edits {
+			if edit.remove do continue
+			payload := sqlite_encode_record(edit.key, -1, alloc)
+			if payload == nil do return false
+			overflow := make([dynamic]int, 0, 1, alloc)
+			local, split_ok := mirror_split_payload(m, payload, false, &overflow)
+			if !split_ok do return false
+			buffer := make([dynamic]u8, 0, len(local) + 9, alloc)
+			sqlite_put_varint(&buffer, u64(len(payload)))
+			append(&buffer, ..local)
+			delete(local, m.alloc)
+			cell := Ix_Cell{body = buffer[:]}
+			if len(overflow) > 0 do cell.overflow = overflow[0]
+			ix_insert(&t, edit.key, cell, &path)
 			if !t.ok do return false
 		}
 		ix_write(&t)

@@ -326,3 +326,109 @@ test_an_automatic_index_is_patched :: proc(t: ^testing.T) {
 	defer db.embed_close(again)
 	testing.expect_value(t, scalar(t, again.store, "SELECT count(*) || ':' || count(DISTINCT e) FROM u").s, "580:580")
 }
+
+// Updates that move rows onto the rowids other updates of the same commit move
+// away from: the commit lists them by row, not in the order they ran, so the
+// table's tree takes every row that left before any row that came in. Applied
+// in the list's order, a row landed on a rowid whose old row then left, and
+// took it along.
+@(test)
+test_rows_that_trade_rowids_in_one_commit_stay :: proc(t: ^testing.T) {
+	path := "_test_mirror_rowid_trade.db"
+	defer os.remove(path)
+	setup := []string {
+		"CREATE TABLE k (id INTEGER PRIMARY KEY, v TEXT)",
+		"CREATE INDEX k_v ON k (v)",
+		"WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 10) INSERT INTO k SELECT i, 'v' || i FROM s",
+	}
+	if !mp_export(t, path, setup) do return
+	conn, open_err := db.embed_open(path, {persistent = true, create = false, durable = false})
+	if !testing.expectf(t, db.error_ok(open_err), "open: %s", open_err.message) do return
+	for sql in ([]string {
+		"BEGIN",
+		"UPDATE k SET id = 50 WHERE id = 4",
+		"UPDATE k SET id = 4 WHERE id = 3",
+		"UPDATE k SET id = 3 WHERE id = 2",
+		"COMMIT",
+	}) {
+		mp_exec(t, conn, sql)
+	}
+	testing.expectf(t, conn.store.mirror_full_writes == 0, "re-encoded: %s", conn.store.mirror_reason)
+	db.embed_close(conn)
+	mp_valid(t, path)
+
+	again, again_err := db.embed_open(path, {persistent = true, create = false, durable = false})
+	if !testing.expectf(t, db.error_ok(again_err), "reopen: %s", again_err.message) do return
+	defer db.embed_close(again)
+	testing.expect_value(t, scalar(t, again.store, "SELECT group_concat(id || ':' || v) FROM (SELECT id, v FROM k ORDER BY id)").s, "1:v1,3:v2,4:v3,5:v5,6:v6,7:v7,8:v8,9:v9,10:v10,50:v4")
+}
+
+// A table's tree grows a level when its root fills, and shrinks back when
+// deletes empty it: wide rows past what a root of leaves can point at, then
+// most of them deleted in runs. The patcher used to give up on a root that
+// overflowed ("pack interior") and on a leaf emptied below the root's children
+// ("chain", "drop empty leaf"), and re-encode the file.
+@(test)
+test_a_table_tree_grows_and_shrinks_in_place :: proc(t: ^testing.T) {
+	path := "_test_mirror_table_tree.db"
+	defer os.remove(path)
+	setup := []string {
+		"CREATE TABLE w (id INTEGER PRIMARY KEY, pad TEXT)",
+		"INSERT INTO w VALUES (1, 'first')",
+	}
+	if !mp_export(t, path, setup) do return
+	conn, open_err := db.embed_open(path, {persistent = true, create = false, durable = false})
+	if !testing.expectf(t, db.error_ok(open_err), "open: %s", open_err.message) do return
+	for k in 0 ..< 6 {
+		mp_exec(t, conn, fmt.tprintf("WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 4000) INSERT INTO w (pad) SELECT hex(zeroblob(100)) || i FROM s"))
+		_ = k
+	}
+	mp_valid(t, path)
+	for k in 1 ..< 60 {
+		low := k * 3571 % 24000
+		mp_exec(t, conn, fmt.tprintf("DELETE FROM w WHERE id BETWEEN %d AND %d", low, low + 700))
+	}
+	mp_valid(t, path)
+	mp_exec(t, conn, "DELETE FROM w WHERE id > 10")
+	mp_valid(t, path)
+	testing.expectf(t, conn.store.mirror_full_writes == 0, "re-encoded: %s", conn.store.mirror_reason)
+	want := scalar(t, conn.store, "SELECT count(*) || ':' || sum(id) FROM w").s
+	db.embed_close(conn)
+
+	again, again_err := db.embed_open(path, {persistent = true, create = false, durable = false})
+	if !testing.expectf(t, db.error_ok(again_err), "reopen: %s", again_err.message) do return
+	defer db.embed_close(again)
+	testing.expect_value(t, scalar(t, again.store, "SELECT count(*) || ':' || sum(id) FROM w").s, want)
+}
+
+// A row whose payload spills onto overflow pages still keeps up to a page of it
+// in the leaf: put between small rows that fill the leaf, it needs a page of
+// its own, and the leaf splits in three. The split made two pages and gave up
+// (the mirror fuzz found it).
+@(test)
+test_a_wide_row_between_small_ones_splits_its_leaf_in_three :: proc(t: ^testing.T) {
+	path := "_test_mirror_wide_row.db"
+	defer os.remove(path)
+	setup := []string {
+		"CREATE TABLE r (id INTEGER PRIMARY KEY, body TEXT)",
+		"WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 30) INSERT INTO r SELECT i, hex(zeroblob(60)) || i FROM s",
+	}
+	if !mp_export(t, path, setup) do return
+	conn, open_err := db.embed_open(path, {persistent = true, create = false, durable = false})
+	if !testing.expectf(t, db.error_ok(open_err), "open: %s", open_err.message) do return
+	for sql in ([]string {
+		"UPDATE r SET body = hex(zeroblob(6011)) WHERE id = 15",
+		"UPDATE r SET body = hex(zeroblob(6013)) WHERE id = 7",
+		"INSERT INTO r VALUES (100, hex(zeroblob(6015)))",
+	}) {
+		mp_exec(t, conn, sql)
+		mp_valid(t, path)
+	}
+	testing.expectf(t, conn.store.mirror_full_writes == 0, "re-encoded: %s", conn.store.mirror_reason)
+	db.embed_close(conn)
+
+	again, again_err := db.embed_open(path, {persistent = true, create = false, durable = false})
+	if !testing.expectf(t, db.error_ok(again_err), "reopen: %s", again_err.message) do return
+	defer db.embed_close(again)
+	testing.expect_value(t, scalar(t, again.store, "SELECT count(*) || ':' || sum(length(body)) FROM r").s, "31:39486")
+}
