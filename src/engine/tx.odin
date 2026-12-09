@@ -2580,26 +2580,36 @@ tx_commit :: proc(tx: ^Tx) -> Error {
 	defer commit_changes_free(&changes)
 	old_alloc := commit_changes_allocator(&changes)
 	apply_cache: Apply_Cache
+	apply_err: Error
 	for op, i in ops {
 		old: ^[]Value = changes.old != nil ? &changes.old[i] : nil
-		if apply_err := store_apply(tx.store, op, &apply_cache, old, old_alloc); apply_err.kind != .None {
-			// Applying a validated transaction must not fail. If it does, undo
-			// the log record so the file still matches the live state, and
-			// refuse the half-applied rows until the database is reopened.
-			store_damage(tx.store, apply_err)
-			rewind_err := log_rewind(&tx.store.log, log_before)
-			tx_discard(tx)
-			if rewind_err.kind != .None {
-				return errf(
-					.Internal,
-					"commit %d failed to apply (%s) and the log could not be rewound (%s)",
-					next_seq,
-					apply_err.message,
-					rewind_err.message,
-				)
-			}
-			return error_wrap(apply_err, .Internal, "commit %d failed to apply: %s", next_seq, apply_err.message)
+		apply_err = store_apply(tx.store, op, &apply_cache, old, old_alloc)
+		if apply_err.kind != .None do break
+	}
+	// Rows that traded unique keys took them from each other along the way;
+	// one left without its own would be a violation the staging missed.
+	if apply_err.kind == .None {
+		apply_err = store_trades_settled(tx.store)
+	} else if len(tx.store.traded) > 0 {
+		clear(&tx.store.traded)
+	}
+	if apply_err.kind != .None {
+		// Applying a validated transaction must not fail. If it does, undo
+		// the log record so the file still matches the live state, and
+		// refuse the half-applied rows until the database is reopened.
+		store_damage(tx.store, apply_err)
+		rewind_err := log_rewind(&tx.store.log, log_before)
+		tx_discard(tx)
+		if rewind_err.kind != .None {
+			return errf(
+				.Internal,
+				"commit %d failed to apply (%s) and the log could not be rewound (%s)",
+				next_seq,
+				apply_err.message,
+				rewind_err.message,
+			)
 		}
+		return error_wrap(apply_err, .Internal, "commit %d failed to apply: %s", next_seq, apply_err.message)
 	}
 	committed_us := now_microseconds()
 	tx.store.last_commit_us = committed_us

@@ -99,6 +99,12 @@ Store :: struct {
 	// write lock from its first statement: its inserts need no second unique
 	// probe. Replay and grouped commits leave it false.
 	apply_validated: bool,
+	// traded holds, while a commit is applied, the rows whose unique key an
+	// earlier update of the same commit took (table_update): rows that trade
+	// keys meet halfway through the apply, each update in turn. Every one is
+	// updated later in the commit, or the commit is refused
+	// (store_trades_settled).
+	traded: map[Store_Traded]bit_set[0 ..< 64],
 	commit_seq:    u64,
 	// last_commit_us is the wall clock of the last applied commit, fixed when
 	// the commit lands (not when the transaction started).
@@ -597,6 +603,7 @@ store_close :: proc(store: ^Store) {
 	delete(store.mirror_reason)
 	for cause in store.mirror_rewrite_causes do delete(cause)
 	delete(store.mirror_rewrite_causes)
+	delete(store.traded)
 	for name in store.mirror_touched do delete(name)
 	delete(store.mirror_touched)
 	delete(store.sqlite_mirror)
@@ -1622,9 +1629,37 @@ store_apply_payload :: proc(store: ^Store, payload: []u8, seq: u64, changes: ^Co
 			append(&olds, old)
 		}
 		virtual.arena_free_all(&scratch)
-		if apply_err.kind != .None do return apply_err
+		if apply_err.kind != .None {
+			clear(&store.traded)
+			return apply_err
+		}
 	}
+	// Rows that traded unique keys in the commit (table_update).
+	if settle_err := store_trades_settled(store); settle_err.kind != .None do return settle_err
 	if r.bad do return errf(.Corrupt_Log, "commit payload is truncated")
+	return ERROR_NONE
+}
+
+// Store_Traded names a row of a table whose unique key a commit's update took.
+Store_Traded :: struct {
+	table: ^Table,
+	id:    Row_Id,
+}
+
+// store_trades_settled ends the apply of a commit: a row whose key an update
+// took and that no update of the commit gave a key of its own again would be
+// left out of that index, so it is the unique violation the commit is.
+store_trades_settled :: proc(store: ^Store) -> Error {
+	if len(store.traded) == 0 do return ERROR_NONE
+	for key, taken in store.traded {
+		for i in 0 ..< len(key.table.indexes) {
+			if i < 64 && i in taken {
+				clear(&store.traded)
+				return unique_violation(key.table, i)
+			}
+		}
+	}
+	clear(&store.traded)
 	return ERROR_NONE
 }
 
@@ -1763,7 +1798,7 @@ store_apply :: proc(store: ^Store, op: Store_Op, cache: ^Apply_Cache = nil, old:
 	case .Update:
 		table, table_err := store_row_table(store, op.name, cache)
 		if table_err.kind != .None do return table_err
-		update_err := table_update(table, op.row_id, op.values, old, old_alloc)
+		update_err := table_update(table, op.row_id, op.values, old, old_alloc, &store.traded)
 		if update_err.kind == .None && op.name == SEQUENCE_TABLE do store_apply_sequence(store, op.values)
 		return update_err
 	case .Delete:
@@ -2314,7 +2349,11 @@ store_commit_prepared :: proc(store: ^Store, prepared: []^Prepared_Tx) -> (int, 
 		old_alloc := commit_changes_allocator(&group.changes)
 		for op, i in group.changes.ops {
 			old: ^[]Value = group.changes.old != nil ? &group.changes.old[i] : nil
-			if apply_err := store_apply(store, op, nil, old, old_alloc); apply_err.kind != .None {
+			apply_err := store_apply(store, op, nil, old, old_alloc)
+			// Rows that traded unique keys in the commit (table_update).
+			if apply_err.kind == .None && i == len(group.changes.ops) - 1 do apply_err = store_trades_settled(store)
+			if apply_err.kind != .None {
+				clear(&store.traded)
 				store_damage(store, apply_err)
 				// The commit already failed; a rewind that fails too is not the error to report.
 				error_drop(log_rewind(&store.log, log_before))

@@ -805,7 +805,15 @@ table_insert :: proc(t: ^Table, id: Row_Id, values: []Value, validated := false)
 // as the version the update keeps of it, which lives until the retention
 // prunes it (store_retain, after the commit is published). Copying it cost a
 // watched update 14%.
-table_update :: proc(t: ^Table, id: Row_Id, values: []Value, replaced: ^[]Value = nil, replaced_alloc := context.allocator) -> Error {
+table_update :: proc(t: ^Table, id: Row_Id, values: []Value, replaced: ^[]Value = nil, replaced_alloc := context.allocator, traded: ^map[Store_Traded]bit_set[0 ..< 64] = nil) -> Error {
+	// What an earlier update of the commit took from this row: those entries
+	// are another row's now, and are not this row's to remove.
+	taken: bit_set[0 ..< 64]
+	if traded != nil && len(traded^) > 0 {
+		key := Store_Traded{table = t, id = id}
+		taken = traded[key] or_else {}
+		delete_key(traded, key)
+	}
 	if t.paged != nil {
 		old, exists := page_rows_get(t.paged, id, replaced != nil ? replaced_alloc : context.allocator)
 		if !exists {
@@ -814,9 +822,13 @@ table_update :: proc(t: ^Table, id: Row_Id, values: []Value, replaced: ^[]Value 
 		if replaced != nil do replaced^ = old.values
 		defer if replaced == nil do free_values(old.values)
 		if err := table_check_unique(t, values, id); err.kind != .None {
-			return err
+			if traded == nil || !table_take_keys(t, values, id, {}, traded) do return err
+			error_free(&err)
 		}
-		table_index_remove_all(t, old.values, id)
+		for _, i in t.indexes {
+			if i < 64 && i in taken do continue
+			table_index_remove_row(t, i, old.values, id)
+		}
 		if put_err := page_rows_put(t.paged, id, values); put_err.kind != .None {
 			return put_err
 		}
@@ -839,11 +851,15 @@ table_update :: proc(t: ^Table, id: Row_Id, values: []Value, replaced: ^[]Value 
 	if len(t.indexes) <= 64 {
 		for _, i in t.indexes do if index_key_unchanged(t, i, row.values, values) do unchanged += {i}
 	}
+	// A key this row lost to an earlier update of the commit is not unchanged:
+	// the row is filed under its new one.
+	unchanged -= taken
 	if err := table_check_unique(t, values, id, unchanged); err.kind != .None {
-		return err
+		if traded == nil || !table_take_keys(t, values, id, unchanged, traded) do return err
+		error_free(&err)
 	}
 	for _, i in t.indexes {
-		if i < 64 && i in unchanged do continue
+		if i < 64 && (i in unchanged || i in taken) do continue
 		table_index_remove_row(t, i, row.values, id)
 	}
 	// The current values become a version, so a reader that started earlier
@@ -876,6 +892,35 @@ table_update :: proc(t: ^Table, id: Row_Id, values: []Value, replaced: ^[]Value 
 		if put_err := table_index_put_row(t, i, stored, id); put_err.kind != .None do return put_err
 	}
 	return ERROR_NONE
+}
+
+// table_take_keys lets an update take the unique keys other rows hold, while a
+// commit is applied (`traded`): the holders are rows the same commit updates
+// later, which is how rows that trade keys meet halfway. Each holder leaves the
+// index it held the key in and is noted, so that its own update files it again
+// and the end of the apply refuses the commit if none does. It answers false
+// when a holder is not another row's to give (an index past the 64 a row can
+// note).
+@(private)
+table_take_keys :: proc(t: ^Table, values: []Value, id: Row_Id, skip: bit_set[0 ..< 64], traded: ^map[Store_Traded]bit_set[0 ..< 64]) -> bool {
+	for idx, i in t.indexes {
+		if !idx.unique do continue
+		if i < 64 && i in skip do continue
+		if !index_row_included(t, i, values) || index_key_has_null(t, i, values) do continue
+		ids := table_index_lookup(t, i, values)
+		defer delete(ids)
+		for holder in ids {
+			if holder == id do continue
+			if i >= 64 do return false
+			row, found := table_get_row(t, holder, context.temp_allocator)
+			if !found do return false
+			table_index_remove_row(t, i, row.values, holder)
+			key := Store_Traded{table = t, id = holder}
+			taken := traded[key] or_else {}
+			traded[key] = taken + {i}
+		}
+	}
+	return true
 }
 
 // table_delete removes row `id`. With `removed`, its values are handed back
