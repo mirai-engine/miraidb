@@ -40,7 +40,7 @@ fk_parent_exists :: proc(tx: ^Tx, fk: Foreign_Key, child_values: []Value) -> (bo
 // fk_check_child verifies that every foreign key of a row being written has a
 // parent. A key with a NULL component is not enforced, which is the SQL rule.
 fk_check_child :: proc(tx: ^Tx, table: ^Table, values: []Value) -> Error {
-	if tx.store.foreign_keys_off do return ERROR_NONE
+	if tx_session(tx).foreign_keys_off do return ERROR_NONE
 	for fk in table.schema.foreign_keys {
 		if mismatch_err := fk_mismatch(tx, table.schema.name, fk); mismatch_err.kind != .None do return mismatch_err
 		if fk.deferred {
@@ -152,7 +152,7 @@ fk_parent_delete :: proc(
 	if depth > FK_MAX_DEPTH {
 		return errf(.Invalid_Argument, "foreign key cascade is deeper than %d", FK_MAX_DEPTH)
 	}
-	if tx.store.foreign_keys_off do return ERROR_NONE
+	if tx_session(tx).foreign_keys_off do return ERROR_NONE
 	referencing := fk_referencing(tx, table_name, tx.alloc)
 	for child in referencing {
 		if mismatch_err := fk_mismatch(tx, child.table.schema.name, child.fk); mismatch_err.kind != .None do return mismatch_err
@@ -199,7 +199,7 @@ fk_parent_update :: proc(
 	depth: int = 0,
 ) -> Error {
 	if depth > FK_MAX_DEPTH do return errf(.Invalid_Argument, "foreign key cascade is too deep")
-	if tx.store.foreign_keys_off do return ERROR_NONE
+	if tx_session(tx).foreign_keys_off do return ERROR_NONE
 	referencing := fk_referencing(tx, table_name, tx.alloc)
 	for child in referencing {
 		if mismatch_err := fk_mismatch(tx, child.table.schema.name, child.fk); mismatch_err.kind != .None do return mismatch_err

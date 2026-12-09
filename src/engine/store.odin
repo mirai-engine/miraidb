@@ -233,10 +233,6 @@ Store :: struct {
 	// its connection mid-statement runs it there (sql_run_statement).
 	statement_tx:        ^Tx,
 	statement_thread:    int,
-	// foreign_keys_off is PRAGMA foreign_keys = OFF: the keys are declared and
-	// listed but not enforced. The engine enforces them unless told; the
-	// SQLite face opens with them off, as SQLite does.
-	foreign_keys_off:    bool,
 	// sqlite_rules makes a statement answer as SQLite does where the engine's
 	// own rules differ: a division by zero is NULL, an overflowing integer a
 	// REAL, a CAST reads a number's prefix, case folds ASCII only
@@ -901,9 +897,10 @@ schema_signature :: proc(schema: ^Table_Schema) -> string {
 store_set_sqlite_mirror :: proc(store: ^Store, path: string) {
 	if store == nil do return
 	// A SQLite database keeps SQLite's default: its foreign keys are declared
-	// and enforced after PRAGMA foreign_keys = ON; and its statements answer
-	// with SQLite's rules.
-	store.foreign_keys_off = true
+	// and enforced after PRAGMA foreign_keys = ON (a connection opened on it
+	// starts from its own session's); and its statements answer with SQLite's
+	// rules.
+	store.default_session.foreign_keys_off = true
 	store.sqlite_rules = true
 	delete(store.sqlite_mirror)
 	store.sqlite_mirror = strings.clone(path)

@@ -572,7 +572,8 @@ open_database :: proc(filename: cstring, ppDb: ^rawptr, open_flags: c.int) -> c.
 	conn.store.sqlite_names = true
 	// Foreign keys are off until PRAGMA foreign_keys = ON, and a statement
 	// answers with SQLite's rules, as in SQLite (docs/sqlite-semantics.md).
-	conn.store.foreign_keys_off = true
+	conn.session.foreign_keys_off = true
+	conn.store.default_session.foreign_keys_off = true
 	conn.store.sqlite_rules = true
 	db.in_memory = in_memory
 	db.filename = strings.clone_to_cstring("")

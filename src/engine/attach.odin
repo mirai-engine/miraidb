@@ -255,7 +255,7 @@ attach_open :: proc(parent: ^Store, path: string) -> (^Store, Error) {
 attach_inherit_rules :: proc(parent, attached: ^Store) {
 	attached.sqlite_rules = parent.sqlite_rules
 	attached.sqlite_names = parent.sqlite_names
-	attached.foreign_keys_off = parent.foreign_keys_off
+	attached.default_session.foreign_keys_off = parent.default_session.foreign_keys_off
 	// A read-only connection attaches read-only, as SQLite passes its open
 	// flags on to every database it attaches.
 	if parent.read_only do attached.read_only = true
@@ -438,7 +438,10 @@ attach_copy_table :: proc(tx: ^Tx, schema, name: string, source: ^Table, rows: [
 }
 
 // sql_exec_attach records the database in the catalog and opens it read-only.
-sql_exec_attach :: proc(store: ^Store, stmt: Attach_Stmt) -> (Sql_Result, Error) {
+// The attached database enforces foreign keys as the connection that attached
+// it does.
+sql_exec_attach :: proc(session: ^Session, stmt: Attach_Stmt) -> (Sql_Result, Error) {
+	store := session.store
 	if len(stmt.name) == 0 {
 		return {}, errf(.Sql_Syntax, "ATTACH needs a database name: ATTACH 'path' AS name")
 	}
@@ -452,6 +455,7 @@ sql_exec_attach :: proc(store: ^Store, stmt: Attach_Stmt) -> (Sql_Result, Error)
 		memory, open_err := store_open("", {persistent = false})
 		if open_err.kind != .None do return {}, open_err
 		attach_inherit_rules(store, memory)
+		memory.default_session.foreign_keys_off = session.foreign_keys_off
 		sync.lock(&store.mutex)
 		store.attached[strings.clone(stmt.name, context.allocator)] = memory
 		memory.catalog_parent = store
@@ -468,6 +472,7 @@ sql_exec_attach :: proc(store: ^Store, stmt: Attach_Stmt) -> (Sql_Result, Error)
 	// connection, which is all SQLite's ATTACH ever does.
 	if store.read_only {
 		if add_err := store_attach_add(store, stmt.name, stmt.path); add_err.kind != .None do return {}, add_err
+		attach_follow_session(session, stmt.name)
 		return Sql_Result{kind = .Ack, commit_seq = store.commit_seq}, ERROR_NONE
 	}
 	tx := tx_begin_write(store)
@@ -488,6 +493,7 @@ sql_exec_attach :: proc(store: ^Store, stmt: Attach_Stmt) -> (Sql_Result, Error)
 	if add_err := store_attach_add(store, stmt.name, stmt.path); add_err.kind != .None {
 		return {}, add_err
 	}
+	attach_follow_session(session, stmt.name)
 	return Sql_Result {
 			kind = .Ack,
 			message = strings.clone(fmt.tprintf("attached %s as %s", stmt.path, stmt.name)),
@@ -530,4 +536,16 @@ sql_exec_detach :: proc(store: ^Store, stmt: Detach_Stmt) -> (Sql_Result, Error)
 			commit_seq = store.commit_seq,
 		},
 		ERROR_NONE
+}
+
+// attach_follow_session makes the database just attached as `name` enforce
+// foreign keys as the connection that attached it does.
+@(private)
+attach_follow_session :: proc(session: ^Session, name: string) {
+	store := session.store
+	sync.lock(&store.mutex)
+	defer sync.unlock(&store.mutex)
+	if attached := store.attached[name]; attached != nil {
+		attached.default_session.foreign_keys_off = session.foreign_keys_off
+	}
 }

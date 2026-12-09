@@ -49,6 +49,12 @@ Session :: struct {
 	progress_ctx:   rawptr,
 	progress_every: int,
 	progress_count: int,
+	// foreign_keys_off is PRAGMA foreign_keys = OFF: the keys are declared and
+	// listed but not enforced, on this connection, as in SQLite. The engine
+	// enforces them unless told; the SQLite face and a SQLite file open with
+	// them off, as SQLite does, and a connection starts from its store's own
+	// session's.
+	foreign_keys_off:   bool,
 	// The limits. A connection starts from its store's own session's
 	// (session_init), so what a server or a CLI sets on the store before its
 	// connections open applies to each of them.
@@ -78,6 +84,7 @@ session_init :: proc(session: ^Session, store: ^Store) {
 		session.max_work_per_call = base.max_work_per_call
 		session.recursion_limit = base.recursion_limit
 		session.function_arg_limit = base.function_arg_limit
+		session.foreign_keys_off = base.foreign_keys_off
 	}
 }
 

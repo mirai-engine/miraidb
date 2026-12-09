@@ -19,7 +19,7 @@ face_store :: proc(t: ^testing.T) -> ^db.Store {
 	// The sqlite3_* face's rules.
 	store.sqlite_names = true
 	store.sqlite_rules = true
-	store.foreign_keys_off = true
+	store.default_session.foreign_keys_off = true
 	return store
 }
 

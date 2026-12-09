@@ -1315,9 +1315,9 @@ sqlite_import_tx :: proc(
 ) -> (tables: int, rows: int, err: Error) {
 	// A file's rows are SQLite's, written with its foreign keys off by
 	// default, so the import does not enforce them.
-	saved_keys := tx.store.foreign_keys_off
-	tx.store.foreign_keys_off = true
-	defer tx.store.foreign_keys_off = saved_keys
+	saved_keys := tx_session(tx).foreign_keys_off
+	tx_session(tx).foreign_keys_off = true
+	defer tx_session(tx).foreign_keys_off = saved_keys
 	// A table's parents come first, so its REFERENCES can be declared.
 	created := make(map[string]bool, len(file.tables), context.temp_allocator)
 	for at in sqlite_import_order(file) {

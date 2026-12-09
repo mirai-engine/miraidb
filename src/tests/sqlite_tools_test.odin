@@ -20,7 +20,7 @@ tools_store :: proc(t: ^testing.T) -> ^db.Store {
 	testing.expect(t, db.error_ok(err))
 	store.sqlite_names = true
 	store.sqlite_rules = true
-	store.foreign_keys_off = true
+	store.default_session.foreign_keys_off = true
 	store.host_access = true
 	return store
 }

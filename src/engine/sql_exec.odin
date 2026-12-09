@@ -96,7 +96,7 @@ sql_execute_params_in :: proc(session: ^Session, sql: string, params: []Value) -
 sql_execute_priced :: proc(session: ^Session, sql: string, params: []Value) -> (Sql_Result, Error) {
 	store := session.store
 	if body, is_pragma := sqlite_pragma_statement(sql); is_pragma {
-		return sql_exec_pragma(store, body, false)
+		return sql_exec_pragma(store, body, false, nil, session)
 	}
 	// A query run by its text again is not parsed again: the parse depends on
 	// the text alone (names are resolved at every run), and was 2 µs of a point
@@ -290,7 +290,7 @@ sql_run_statement :: proc(session: ^Session, statement: Statement, params: []Val
 		return sql_exec_vacuum(store, stmt)
 	case Attach_Stmt:
 		if !store.host_access do return {}, host_access_refusal("ATTACH")
-		return sql_exec_attach(store, stmt)
+		return sql_exec_attach(session, stmt)
 	case Detach_Stmt:
 		return sql_exec_detach(store, stmt)
 	case Begin_Stmt, Commit_Stmt, Rollback_Stmt, Savepoint_Stmt:
@@ -441,7 +441,7 @@ insert_without_statement_journal :: proc(tx: ^Tx, statement: Statement) -> bool 
 	if insert.has_select || len(insert.rows) < 2 do return false
 	table := tx_table_probe(tx, insert.table)
 	if table == nil do return false
-	if !tx.store.foreign_keys_off && len(table.schema.foreign_keys) > 0 do return false
+	if !tx_session(tx).foreign_keys_off && len(table.schema.foreign_keys) > 0 do return false
 	if insert.conflict_replace {
 		// REPLACE on a NOT NULL column with no default aborts; NULL for the
 		// INTEGER PRIMARY KEY is a new rowid instead.
@@ -1191,7 +1191,7 @@ prepared_execute :: proc(store: ^Store, prepared: ^Stmt_Prepared, params: []Valu
 prepared_execute_in :: proc(session: ^Session, prepared: ^Stmt_Prepared, params: []Value) -> (Sql_Result, Error) {
 	store := session.store
 	if prepared == nil do return {}, errf(.Invalid_Argument, "no prepared statement")
-	if prepared.is_pragma do return sql_exec_pragma(store, prepared.pragma_body, false)
+	if prepared.is_pragma do return sql_exec_pragma(store, prepared.pragma_body, false, nil, session)
 	if prepared_stale(store, prepared) {
 		if reprepare_err := prepared_reprepare(store, prepared); reprepare_err.kind != .None do return {}, reprepare_err
 	}

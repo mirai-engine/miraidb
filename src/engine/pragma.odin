@@ -315,7 +315,9 @@ pragma_single :: proc(column: string, value: Value, commit_seq: u64) -> Sql_Resu
 // sql_exec_pragma runs a PRAGMA. `locked` says whether the caller already holds
 // the store lock (a transaction does); `tx` is the transaction it runs in, if
 // any.
-sql_exec_pragma :: proc(store: ^Store, body: string, locked: bool, tx: ^Tx = nil) -> (Sql_Result, Error) {
+// `session` is the connection's when there is no transaction (one with a
+// transaction runs in its session).
+sql_exec_pragma :: proc(store: ^Store, body: string, locked: bool, tx: ^Tx = nil, session: ^Session = nil) -> (Sql_Result, Error) {
 	// `PRAGMA aux.name` asks the attached database: through the transaction
 	// that writes it, when there is one, as SQLite reads it there.
 	if schema, rest, attached := pragma_attached(store, body); attached != nil {
@@ -616,14 +618,14 @@ sql_exec_pragma :: proc(store: ^Store, body: string, locked: bool, tx: ^Tx = nil
 		if has_argument && tx == nil {
 			switch strings.to_lower(argument, context.temp_allocator) {
 			case "on", "1", "true", "yes":
-				store.foreign_keys_off = false
+				pragma_session(store, tx, session).foreign_keys_off = false
 			case "off", "0", "false", "no":
-				store.foreign_keys_off = true
+				pragma_session(store, tx, session).foreign_keys_off = true
 			}
 			return Sql_Result{kind = .Ack, message = strings.clone("ok"), commit_seq = store.commit_seq}, ERROR_NONE
 		}
 		if has_argument do return Sql_Result{kind = .Ack, message = strings.clone("ok"), commit_seq = store.commit_seq}, ERROR_NONE
-		return pragma_single("foreign_keys", value_int(store.foreign_keys_off ? 0 : 1), store.commit_seq), ERROR_NONE
+		return pragma_single("foreign_keys", value_int(pragma_session(store, tx, session).foreign_keys_off ? 0 : 1), store.commit_seq), ERROR_NONE
 	case "integrity_check", "quick_check":
 		return pragma_check(store, name, tx), ERROR_NONE
 	case "foreign_key_check":
@@ -1248,4 +1250,13 @@ pragma_table :: proc(store: ^Store, tx: ^Tx, name: string) -> (^Table, bool) {
 		for candidate, held in store.tables do if strings.equal_fold(candidate, name) do return held, true
 	}
 	return table, found
+}
+
+// pragma_session is the connection a PRAGMA sets or reads a setting of: its
+// transaction's, the one it was given, or the store's own.
+@(private)
+pragma_session :: proc(store: ^Store, tx: ^Tx, session: ^Session) -> ^Session {
+	if tx != nil do return tx_session(tx)
+	if session != nil do return session
+	return &store.default_session
 }

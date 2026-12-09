@@ -402,7 +402,7 @@ sqlite_share_refresh :: proc(conn: ^Embed_Conn, attempt := 0) -> Error {
 		return !counted || (now_counted && now == counter)
 	}
 	// What the connection set for itself stays; the content is the file's.
-	foreign_keys_off, sqlite_rules := store.foreign_keys_off, store.sqlite_rules
+	sqlite_rules := store.sqlite_rules
 	// Most commits change a table or two: those are reloaded, and the store
 	// keeps the rest. Anything else (a schema change, a file this cannot hash)
 	// reads the whole file again, as before.
@@ -451,7 +451,7 @@ sqlite_share_refresh :: proc(conn: ^Embed_Conn, attempt := 0) -> Error {
 	} else {
 		sqlite_share_hashes_clear(conn)
 	}
-	store.foreign_keys_off, store.sqlite_rules = foreign_keys_off, sqlite_rules
+	store.sqlite_rules = sqlite_rules
 	if stale {
 		if shared {
 			sqlite_share_read_end(share)
@@ -665,9 +665,9 @@ sqlite_share_catch_up :: proc(conn: ^Embed_Conn, file: ^Sqlite_File, hashes: map
 	saved_commit, saved_row, saved_event := store.default_session.hooks.commit, store.default_session.hooks.row_change, store.default_session.hooks.row_event
 	store.default_session.hooks.commit, store.default_session.hooks.row_change, store.default_session.hooks.row_event = nil, nil, nil
 	defer store.default_session.hooks.commit, store.default_session.hooks.row_change, store.default_session.hooks.row_event = saved_commit, saved_row, saved_event
-	saved_keys := store.foreign_keys_off
-	store.foreign_keys_off = true
-	defer store.foreign_keys_off = saved_keys
+	saved_keys := store.default_session.foreign_keys_off
+	store.default_session.foreign_keys_off = true
+	defer store.default_session.foreign_keys_off = saved_keys
 	// The mirror is set aside, not written, and follows the file afterwards.
 	saved_mirror := store.mirror
 	delete(store.sqlite_mirror)

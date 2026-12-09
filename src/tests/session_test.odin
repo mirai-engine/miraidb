@@ -202,3 +202,32 @@ test_a_connections_hooks_hear_its_own_changes :: proc(t: ^testing.T) {
 	testing.expect(t, db.error_ok(db.embed_exec(a, "ROLLBACK")))
 	testing.expect_value(t, heard, Heard{rows = 2, events = 2, commits = 1, rollbacks = 1})
 }
+
+// PRAGMA foreign_keys is the connection's (A5), as in SQLite: turning the keys
+// off on one connection used to turn them off for every connection to the
+// store.
+@(test)
+test_one_connections_foreign_keys_pragma_leaves_another_alone :: proc(t: ^testing.T) {
+	a, err := db.embed_open(":memory:", {})
+	if !testing.expectf(t, db.error_ok(err), "open: %s", err.message) do return
+	defer db.embed_close(a)
+	b := db.embed_wrap(a.store)
+	defer db.embed_close(b)
+	testing.expect(t, db.error_ok(db.embed_exec(a, "CREATE TABLE p (id INTEGER PRIMARY KEY)")))
+	testing.expect(t, db.error_ok(db.embed_exec(a, "CREATE TABLE c (id INTEGER PRIMARY KEY, p INT REFERENCES p (id))")))
+	testing.expect(t, db.error_ok(db.embed_exec(a, "PRAGMA foreign_keys = OFF")))
+	testing.expect(t, db.error_ok(db.embed_exec(a, "INSERT INTO c (id, p) VALUES (1, 99)")))
+	b_err := db.embed_exec(b, "INSERT INTO c (id, p) VALUES (2, 99)")
+	testing.expect(t, !db.error_ok(b_err))
+	db.error_free(&b_err)
+	keys :: proc(t: ^testing.T, conn: ^db.Embed_Conn) -> i64 {
+		stmt := db.embed_prepare(conn, "PRAGMA foreign_keys")
+		if !testing.expect(t, stmt != nil) do return -1
+		defer db.embed_finalize(stmt)
+		has_row, step_err := db.embed_step(stmt)
+		if !testing.expect(t, db.error_ok(step_err) && has_row) do return -1
+		return db.embed_column_int(stmt, 0)
+	}
+	testing.expect_value(t, keys(t, a), 0)
+	testing.expect_value(t, keys(t, b), 1)
+}

@@ -274,9 +274,9 @@ sqlite3_db_config :: proc "c" (handle: rawptr, op: c.int, first: uintptr, second
 			db.config_set = true
 		}
 		if op == SQLITE_DBCONFIG_ENABLE_FKEY {
-			db.config[index] = db.conn.store.foreign_keys_off ? 0 : 1
-			if onoff >= 0 && db.conn.tx == nil do db.conn.store.foreign_keys_off = onoff == 0
-			db.config[index] = db.conn.store.foreign_keys_off ? 0 : 1
+			db.config[index] = db.conn.session.foreign_keys_off ? 0 : 1
+			if onoff >= 0 && db.conn.tx == nil do db.conn.session.foreign_keys_off = onoff == 0
+			db.config[index] = db.conn.session.foreign_keys_off ? 0 : 1
 		} else if onoff >= 0 {
 			db.config[index] = onoff != 0 ? 1 : 0
 		}
