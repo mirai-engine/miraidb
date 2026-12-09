@@ -179,6 +179,12 @@ Tx :: struct {
 	// row: INSERT OR REPLACE inserts again once the rows it collides with are
 	// gone, and SQLite fires them once (DE-01).
 	before_fired:        bool,
+	// row_staged says the last insert or update got as far as staging its row:
+	// a row that failed before (its own constraints, after its BEFORE trigger)
+	// left only its trigger's work, which SQLite keeps under OR IGNORE, FAIL
+	// and REPLACE, and a statement that treats the row as its own unit takes
+	// back only a row that got further (DE-01).
+	row_staged:          bool,
 	// undo records what each change to the staged rows replaced, while a
 	// statement is open (undo_depth > 0), so a statement that fails halfway can
 	// be taken back without touching the work of the statements before it. A
@@ -1646,6 +1652,7 @@ tx_insert_row :: proc(tx: ^Tx, name: string, values: []Value) -> (Row_Id, Error)
 	// Taken here, whatever the insert comes to: it is for this row only.
 	before_fired := tx.before_fired
 	tx.before_fired = false
+	tx.row_staged = false
 	if tx_write_refused(tx, name) do return 0, errf(.Transaction_Read_Only, "cannot insert in a read transaction")
 	if tx.store.mirror_kept_indexes > 0 {
 		if kept_err := tx_kept_index_refusal(tx, name); kept_err.kind != .None do return 0, kept_err
@@ -1764,6 +1771,8 @@ tx_insert_row :: proc(tx: ^Tx, name: string, values: []Value) -> (Row_Id, Error)
 		if trigger_err := trigger_fire(tx, name, .Insert, .Before, Row{}, before, table.schema); trigger_err.kind != .None {
 			return 0, trigger_err
 		}
+		// The trigger's own statements staged their rows, not this one.
+		tx.row_staged = false
 	}
 	for &column, i in table.schema.columns {
 		if row_values[i].kind == .Null && column.not_null {
@@ -1789,6 +1798,7 @@ tx_insert_row :: proc(tx: ^Tx, name: string, values: []Value) -> (Row_Id, Error)
 		return 0, err
 	}
 	if tx.store.hooks.row_event != nil do hook_row_event(tx, .Insert, name, table, Row{}, Row{id = id, values = row_values})
+	tx.row_staged = true
 	undo_note_insert(tx, writes, id)
 	undo_note_counters(tx, writes)
 	if srows_has(&writes.inserts, id) do writes_int_key_forget(writes)
@@ -1797,17 +1807,10 @@ tx_insert_row :: proc(tx: ^Tx, name: string, values: []Value) -> (Row_Id, Error)
 	// A named rowid below the next one leaves the next one where it was.
 	writes.next_row_id = max(writes.next_row_id, u64(id) + 1)
 	tx_register_keys(tx, writes, keys[:], id)
-	if trigger_err := trigger_fire(
-		tx,
-		name,
-		.Insert,
-		.After,
-		Row{},
-		Row{id = id, values = row_values},
-		table.schema,
-	); trigger_err.kind != .None {
-		return 0, trigger_err
-	}
+	after_err := trigger_fire(tx, name, .Insert, .After, Row{}, Row{id = id, values = row_values}, table.schema)
+	// This row is staged, whatever the trigger's own statements came to.
+	tx.row_staged = true
+	if after_err.kind != .None do return 0, after_err
 	return id, ERROR_NONE
 }
 
@@ -1829,6 +1832,10 @@ tx_update :: proc(tx: ^Tx, name: string, id: Row_Id, values: []Value) -> Error {
 
 @(private)
 tx_update_row :: proc(tx: ^Tx, name: string, id: Row_Id, values: []Value) -> Error {
+	// Taken here, whatever the update comes to: it is for this row only.
+	before_fired := tx.before_fired
+	tx.before_fired = false
+	tx.row_staged = false
 	if tx_write_refused(tx, name) do return errf(.Transaction_Read_Only, "cannot update in a read transaction")
 	if tx.store.mirror_kept_indexes > 0 {
 		if kept_err := tx_kept_index_refusal(tx, name); kept_err.kind != .None do return kept_err
@@ -1892,10 +1899,29 @@ tx_update_row :: proc(tx: ^Tx, name: string, id: Row_Id, values: []Value) -> Err
 		if i == pk_position && coerced.kind != .Int && coerced.kind != .Uint && coerced.kind != .Null {
 			return errf(.Invalid_Type, "datatype mismatch")
 		}
-		if coerced.kind == .Null && column.not_null {
+		row_values[i] = value_clone(coerced, tx.alloc)
+	}
+	// The BEFORE trigger runs first, as in SQLite: before the row's constraints
+	// are checked, so a row that then breaks one has had it run (DE-01).
+	if !before_fired {
+		if trigger_err := trigger_fire(
+			tx,
+			name,
+			.Update,
+			.Before,
+			previous,
+			Row{id = id, values = row_values},
+			table.schema,
+		); trigger_err.kind != .None {
+			return trigger_err
+		}
+		// The trigger's own statements staged their rows, not this one.
+		tx.row_staged = false
+	}
+	for &column, i in table.schema.columns {
+		if row_values[i].kind == .Null && column.not_null {
 			return errf(.Not_Null_Violation, "NOT NULL constraint failed: %s.%s", name, column.name)
 		}
-		row_values[i] = value_clone(coerced, tx.alloc)
 	}
 	if check_err := checks_enforce(tx, table, row_values); check_err.kind != .None {
 		return check_err
@@ -1918,18 +1944,8 @@ tx_update_row :: proc(tx: ^Tx, name: string, id: Row_Id, values: []Value) -> Err
 			return err
 		}
 	}
-	if trigger_err := trigger_fire(
-		tx,
-		name,
-		.Update,
-		.Before,
-		previous,
-		Row{id = id, values = row_values},
-		table.schema,
-	); trigger_err.kind != .None {
-		return trigger_err
-	}
 	if tx.store.hooks.row_event != nil do hook_row_event(tx, .Update, name, table, previous, Row{id = id, values = row_values})
+	tx.row_staged = true
 	if srows_has(&writes.inserts, id) {
 		undo_note_insert(tx, writes, id)
 		writes_int_key_forget(writes)
@@ -1940,21 +1956,12 @@ tx_update_row :: proc(tx: ^Tx, name: string, id: Row_Id, values: []Value) -> Err
 	}
 	if !keys_kept do tx_register_unique(tx, name, table, row_values, id)
 	// ON UPDATE cascades run after the new key is staged, so the children see it.
-	if fk_err := fk_parent_update(tx, name, previous.values, row_values); fk_err.kind != .None {
-		return fk_err
-	}
-	if trigger_err := trigger_fire(
-		tx,
-		name,
-		.Update,
-		.After,
-		previous,
-		Row{id = id, values = row_values},
-		table.schema,
-	); trigger_err.kind != .None {
-		return trigger_err
-	}
-	return ERROR_NONE
+	fk_err := fk_parent_update(tx, name, previous.values, row_values)
+	if fk_err.kind == .None do fk_err = trigger_fire(tx, name, .Update, .After, previous, Row{id = id, values = row_values}, table.schema)
+	// This row is staged, whatever the cascades' and the trigger's own
+	// statements came to.
+	tx.row_staged = true
+	return fk_err
 }
 
 tx_delete :: proc(tx: ^Tx, name: string, id: Row_Id) -> Error {

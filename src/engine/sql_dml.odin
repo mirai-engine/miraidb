@@ -392,7 +392,10 @@ sql_exec_insert :: proc(tx: ^Tx, stmt: Insert_Stmt, params: []Value) -> (Sql_Res
 				if insert_err.kind == .Not_Null_Violation {
 					// REPLACE on NOT NULL stores the column's default instead.
 					if filled, ok := not_null_defaults(tx, table, values); ok {
-						tx_statement_end(tx, row_mark, true)
+						// The row failed its own check: what its BEFORE trigger
+						// did stays, and the trigger does not run again (DE-01).
+						tx_statement_end(tx, row_mark, tx.row_staged)
+						tx.before_fired = !tx.row_staged
 						row_mark = tx_statement_begin(tx)
 						error_free(&insert_err)
 						tx.explicit_row_id, tx.has_explicit_row_id = named_row_id.? or_else 0, named_row_id != nil
@@ -408,7 +411,9 @@ sql_exec_insert :: proc(tx: ^Tx, stmt: Insert_Stmt, params: []Value) -> (Sql_Res
 			case .Abort:
 			}
 		}
-		if row_fail || declares do tx_statement_end(tx, row_mark, insert_err.kind != .None)
+		// A row that failed before it was staged leaves only its BEFORE
+		// trigger's work, which SQLite keeps (DE-01).
+		if row_fail || declares do tx_statement_end(tx, row_mark, insert_err.kind != .None && tx.row_staged)
 		// A BEFORE trigger's RAISE(IGNORE): the row is skipped, the rest go on.
 		if insert_err.kind == .Trigger_Ignore do continue
 		if insert_err.kind != .None && row_ignore && conflict_skippable(insert_err.kind) {
@@ -456,10 +461,10 @@ sql_exec_insert :: proc(tx: ^Tx, stmt: Insert_Stmt, params: []Value) -> (Sql_Res
 				}
 			}
 			if len(conflicts) > 0 {
-				// The row's BEFORE triggers ran on the first try, and SQLite runs
-				// them once (DE-01); a row that is its own unit took that try
-				// back, triggers and all, and runs them again.
-				tx.before_fired = !declares
+				// The row's BEFORE triggers ran on the first try, which failed
+				// before staging and kept their work, and SQLite runs them once
+				// (DE-01).
+				tx.before_fired = true
 				row_id, insert_err = tx_insert(tx, stmt.table, values)
 				if insert_err.kind == .None {
 					if fts_err := fts_index_if_virtual(tx, stmt.table, row_id, values, true); fts_err.kind != .None {
@@ -927,7 +932,10 @@ sql_exec_update :: proc(tx: ^Tx, stmt: Update_Stmt, params: []Value) -> (Sql_Res
 			if resolution == .Rollback do tx.rollback_requested = true
 			if resolution == .Replace && update_err.kind == .Not_Null_Violation {
 				if filled, ok := not_null_defaults(tx, table, new_values); ok {
-					tx_statement_end(tx, row_mark, true)
+					// The row failed its own check: what its BEFORE trigger did
+					// stays, and the trigger does not run again (DE-01).
+					tx_statement_end(tx, row_mark, tx.row_staged)
+					tx.before_fired = !tx.row_staged
 					row_mark = tx_statement_begin(tx)
 					error_free(&update_err)
 					new_values = filled
@@ -937,8 +945,11 @@ sql_exec_update :: proc(tx: ^Tx, stmt: Update_Stmt, params: []Value) -> (Sql_Res
 		}
 		if update_err.kind != .None && resolution == .Replace && (update_err.kind == .Duplicate_Unique || update_err.kind == .Duplicate_Primary_Key) {
 			// UPDATE OR REPLACE: the rows the new values collide with go, without
-			// delete triggers, and the row is written again.
-			tx_statement_end(tx, row_mark, true)
+			// delete triggers, and the row is written again. It failed before it
+			// was staged, so its BEFORE trigger's work stays and the trigger does
+			// not run again, as SQLite runs it once (DE-01).
+			kept := !tx.row_staged
+			tx_statement_end(tx, row_mark, !kept)
 			row_mark = tx_statement_begin(tx)
 			conflicts := unique_conflicts(tx, stmt.table, table, new_values)
 			replaced := false
@@ -951,10 +962,13 @@ sql_exec_update :: proc(tx: ^Tx, stmt: Update_Stmt, params: []Value) -> (Sql_Res
 			delete(conflicts)
 			if replaced {
 				error_free(&update_err)
+				tx.before_fired = kept
 				update_err = tx_update(tx, stmt.table, row.id, new_values)
 			}
 		}
-		if per_row do tx_statement_end(tx, row_mark, update_err.kind != .None)
+		// A row that failed before it was staged leaves only its BEFORE
+		// trigger's work, which SQLite keeps (DE-01).
+		if per_row do tx_statement_end(tx, row_mark, update_err.kind != .None && tx.row_staged)
 		// A BEFORE trigger's RAISE(IGNORE): the row keeps its values.
 		if update_err.kind == .Trigger_Ignore do continue
 		if update_err.kind != .None && resolution == .Ignore && conflict_skippable(update_err.kind) {
