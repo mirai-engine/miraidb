@@ -556,6 +556,9 @@ sql_exec_pragma :: proc(store: ^Store, body: string, locked: bool, tx: ^Tx = nil
 		// an ephemeral log reports `memory`. A set returns the mode in effect,
 		// which is what SQLite does when it cannot switch.
 		mode := store.log.memory_mode || !store.persistent ? "memory" : "delete"
+		// A database that is a .sqlite file commits to it through a rollback
+		// journal it truncates, not deletes, when the commit is done (A4.4).
+		if len(store.sqlite_mirror) > 0 do mode = "truncate"
 		return pragma_single("journal_mode", pragma_text(mode), store.commit_seq), ERROR_NONE
 	case "locking_mode":
 		// A connection takes and drops the file's locks per transaction, which is

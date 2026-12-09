@@ -8157,9 +8157,10 @@ test_mirror_patches_only_the_pages_it_touched :: proc(t: ^testing.T) {
 	testing.expect_value(t, store.mirror_full_writes, 0)
 	testing.expect(t, store.mirror_bytes_written < 64 * 1024, "three commits must not rewrite the table")
 
-	// No journal is left behind once the commits are durable.
-	_, journal_err := os.stat(journal, context.temp_allocator)
-	testing.expect(t, journal_err != nil, "the journal must be gone after a commit")
+	// No journal is left to play back once the commits are durable: it is
+	// truncated, as SQLite's journal_mode=truncate leaves it (A4.4).
+	journal_info, journal_err := os.stat(journal, context.temp_allocator)
+	testing.expect(t, journal_err != nil || journal_info.size == 0, "the journal must be empty after a commit")
 	db.embed_close(conn)
 
 	// The file is still a database: every row but the deleted one is there, and

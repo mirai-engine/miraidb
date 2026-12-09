@@ -466,3 +466,38 @@ test_a_without_rowid_table_leaves_the_others_patched :: proc(t: ^testing.T) {
 	testing.expect_value(t, scalar(t, again.store, "SELECT group_concat(id || v) FROM (SELECT * FROM r ORDER BY id)").s, "2TWO,3three")
 	testing.expect_value(t, scalar(t, again.store, "SELECT group_concat(k || v) FROM (SELECT * FROM kv ORDER BY k)").s, "a1,b2,c3")
 }
+
+// A commit to a .sqlite file truncates its rollback journal when it is done
+// instead of deleting it (journal_mode=truncate, as SQLite's pager does in
+// that mode), and PRAGMA synchronous=OFF reaches the file: its commits are
+// written with no fsync (A4.4, DE-16). An empty journal is not hot: the next
+// open does not roll anything back.
+@(test)
+test_the_mirror_truncates_its_journal_and_hears_synchronous :: proc(t: ^testing.T) {
+	path := "_test_mirror_journal_mode.db"
+	journal := fmt.tprintf("%s-journal", path)
+	defer os.remove(path)
+	defer os.remove(journal)
+	if !mp_export(t, path, {"CREATE TABLE j (id INTEGER PRIMARY KEY, v TEXT)", "INSERT INTO j VALUES (1, 'one')"}) do return
+	conn, open_err := db.embed_open(path, {persistent = true, create = false, durable = false})
+	if !testing.expectf(t, db.error_ok(open_err), "open: %s", open_err.message) do return
+	testing.expect_value(t, scalar(t, conn.store, "PRAGMA journal_mode").s, "truncate")
+	mp_exec(t, conn, "INSERT INTO j VALUES (2, 'two')")
+	info, stat_err := os.stat(journal, context.temp_allocator)
+	testing.expectf(t, stat_err == nil && info.size == 0, "the journal is kept empty: %v", stat_err)
+	mp_exec(t, conn, "PRAGMA synchronous = OFF")
+	testing.expect(t, conn.store.mirror != nil && conn.store.mirror.sync_off == false)
+	mp_exec(t, conn, "INSERT INTO j VALUES (3, 'three')")
+	testing.expect(t, conn.store.mirror != nil && conn.store.mirror.sync_off)
+	mp_exec(t, conn, "PRAGMA synchronous = FULL")
+	mp_exec(t, conn, "INSERT INTO j VALUES (4, 'four')")
+	testing.expect(t, conn.store.mirror != nil && !conn.store.mirror.sync_off)
+	testing.expect_value(t, conn.store.mirror_full_writes, 0)
+	db.embed_close(conn)
+	mp_valid(t, path)
+
+	again, again_err := db.embed_open(path, {persistent = true, create = false, durable = false})
+	if !testing.expectf(t, db.error_ok(again_err), "reopen: %s", again_err.message) do return
+	defer db.embed_close(again)
+	testing.expect_value(t, scalar(t, again.store, "SELECT group_concat(v) FROM (SELECT v FROM j ORDER BY id)").s, "one,two,three,four")
+}

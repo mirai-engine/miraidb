@@ -80,6 +80,21 @@ log_vfs_or_os :: proc(vfs: ^Vfs) -> ^Vfs {
 	return vfs
 }
 
+// sqlite_journal_hot says a rollback journal is there to play back: a file of
+// that name with something in it. The mirror truncates its journal when a
+// commit is done (journal_mode=truncate, A4.4), as SQLite does in that mode, so
+// an empty one is a commit that finished, not one to roll back.
+sqlite_journal_hot :: proc(vfs: ^Vfs, path: string) -> bool {
+	fs := log_vfs_or_os(vfs)
+	file, open_err := fs.ops.open(fs, path, {.Read})
+	if open_err.kind != .None {
+		error_free(&open_err)
+		return false
+	}
+	defer fs.ops.close(file)
+	return fs.ops.size(file) > 0
+}
+
 log_file_exists :: proc(vfs: ^Vfs, path: string) -> bool {
 	if vfs == nil do return os.exists(path)
 	file, open_err := vfs.ops.open(vfs, path, {.Read})

@@ -859,8 +859,10 @@ Three of them do real work:
 
 Settings a client inspects answer what the engine actually does:
 `journal_mode` reports `delete` (there is no WAL; one commit is one durable
-record) or `memory` for an ephemeral log, `synchronous` reports — and changes —
-the log's durability, `locking_mode` is `normal` (a set answers the mode in effect,
+record), `memory` for an ephemeral log, or `truncate` for a database that is a
+`.sqlite` file (its rollback journal is truncated when a commit is done),
+`synchronous` reports — and changes — the log's durability and the `.sqlite`
+file's (`OFF` writes it with no fsync), `locking_mode` is `normal` (a set answers the mode in effect,
 as SQLite does when it cannot switch), `cache_size` and `mmap_size` are `0`, `page_size` is the
 page size of the SQLite form (the file's, 4096 by default; a set takes effect at
 `VACUUM` or on a database with no table), `page_count`/`freelist_count`/`data_version` are real numbers.

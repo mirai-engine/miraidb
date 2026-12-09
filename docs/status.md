@@ -70,7 +70,13 @@ the gaps are named rather than left to be discovered.
   journalled in SQLite's own rollback-journal format (magic, nonce, per-page
   checksum, sector-padded records), page 1 is written last, and whoever owns the
   file applies the journal and deletes it. A plain reader applies it in memory
-  and leaves it on disk.
+  and leaves it on disk. A commit that finishes truncates the journal instead of
+  deleting it (`journal_mode=truncate`, as SQLite's pager does in that mode) and
+  keeps the file open between commits: a one-row commit with an index over
+  10 000 rows went from 3.99 to 2.83 ms with the same durability (A4.4). `PRAGMA
+  synchronous=OFF` reaches the file too: its commits are written with no fsync,
+  0.96 ms. NORMAL and FULL both sync (the journal's record count is written
+  before its one sync, so FULL's extra header sync has nothing left to do).
 - Replay on open, torn-tail detection and truncation.
 - Log compaction (`store_compact`, `miraidb compact`) with continuous commit
   sequences; compaction also writes a snapshot.
@@ -170,7 +176,7 @@ the gaps are named rather than left to be discovered.
   `linux_arm64` and `darwin_arm64`. The POSIX lock is the reason it is checked:
   it carried a missing `core:sys/posix` import and two wrong integer types until
   this round, so the code that a Linux build would run had never been compiled.
-- 563 integration tests covering CRUD, recovery, constraints, transactions,
+- 564 integration tests covering CRUD, recovery, constraints, transactions,
   aggregates, indexes, joins, window functions, triggers, bind parameters,
   snapshots, compaction, migrations, reducers, subscriptions, the scheduler,
   the SQLite reader and writer, the C ABI facade and idempotency.

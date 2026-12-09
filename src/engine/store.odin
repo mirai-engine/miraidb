@@ -967,7 +967,7 @@ store_sqlite_mirror_flush :: proc(store: ^Store, changes: ^Commit_Changes = nil,
 	// A journal a failed write left beside the file goes back into it first: the
 	// next commit's pages would otherwise land on a torn file that no journal
 	// covers any more (D8). The layout is then read again from the file.
-	if store.mirror_vfs != nil || os.exists(strings.concatenate({store.sqlite_mirror, "-journal"}, context.temp_allocator)) {
+	if store.mirror_vfs != nil || sqlite_journal_hot(nil, strings.concatenate({store.sqlite_mirror, "-journal"}, context.temp_allocator)) {
 		exclusive(store, guarded)
 	}
 	recovered, recover_err := sqlite_journal_recover_file(store.sqlite_mirror, store.mirror_vfs)
@@ -1002,6 +1002,8 @@ store_sqlite_mirror_flush :: proc(store: ^Store, changes: ^Commit_Changes = nil,
 	}
 	before_pages = store.mirror.pages_written
 	before_bytes = store.mirror.bytes_written
+	// PRAGMA synchronous=OFF reaches the file too (A4.4, DE-16).
+	store.mirror.sync_off = store.log.durability == .None
 	commit_err := mirror_commit_pages(store.mirror)
 	store.mirror_pages_written += store.mirror.pages_written - before_pages
 	store.mirror_bytes_written += store.mirror.bytes_written - before_bytes
@@ -1013,7 +1015,11 @@ store_sqlite_mirror_flush :: proc(store: ^Store, changes: ^Commit_Changes = nil,
 store_set_mirror_vfs :: proc(store: ^Store, vfs: ^Vfs) {
 	if store == nil do return
 	store.mirror_vfs = vfs
-	if store.mirror != nil do store.mirror.vfs = vfs
+	if store.mirror != nil {
+		// The file stays open through the operating system only (mirror_file).
+		mirror_close_file(store.mirror)
+		store.mirror.vfs = vfs
+	}
 }
 
 // store_mirror_failed answers a commit the file could not take, for a store

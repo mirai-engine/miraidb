@@ -131,6 +131,17 @@ Sqlite_Mirror :: struct {
 	// table patches its counter too. has_sequence says the file has the table.
 	sequence:      map[string]Mirror_Sequence,
 	has_sequence:  bool,
+	// file is the mirrored file, open from the first commit that writes it to
+	// the mirror's end: opening it for every commit cost as much as writing
+	// its pages (A4.4). Only through the operating system: a VFS that breaks
+	// writes (D8) opens it per commit, as it counts its calls.
+	file:          ^Vfs_File,
+	// sync_off is PRAGMA synchronous=OFF (A4.4): a commit writes the journal
+	// and the pages and leaves them to the operating system, with no fsync, as
+	// SQLite does at that level. NORMAL and FULL sync both; the journal's
+	// record count is written before its one sync, so FULL's extra sync of the
+	// journal header has nothing left to do.
+	sync_off:      bool,
 	// What a commit costs: the number this file exists to shrink.
 	bytes_written: u64,
 	pages_written: int,
@@ -142,6 +153,7 @@ Sqlite_Mirror :: struct {
 @(private)
 mirror_destroy :: proc(m: ^Sqlite_Mirror) {
 	if m == nil do return
+	mirror_close_file(m)
 	for _, table in m.tables do mirror_table_free(m, table)
 	delete(m.tables)
 	for name in m.sequence do delete(name, m.alloc)
@@ -167,6 +179,15 @@ mirror_destroy :: proc(m: ^Sqlite_Mirror) {
 	delete(m.image, m.alloc)
 	delete(m.path, m.alloc)
 	free(m, m.alloc)
+}
+
+// mirror_close_file lets the mirrored file go: at the mirror's end, and before
+// the VFS it is written through changes.
+@(private)
+mirror_close_file :: proc(m: ^Sqlite_Mirror) {
+	if m.file == nil do return
+	log_vfs_or_os(nil).ops.close(m.file)
+	m.file = nil
 }
 
 // mirror_page is a mutable view of one page of the pending image.
@@ -958,7 +979,7 @@ mirror_page_checksum :: proc(bytes: []u8, nonce: u32) -> u32 {
 // database moves. A reader that finds it restores those pages, which is what
 // makes a torn commit harmless.
 @(private)
-mirror_write_journal :: proc(m: ^Sqlite_Mirror, original_count: int) -> Error {
+mirror_write_journal :: proc(m: ^Sqlite_Mirror, original_count: int) -> (journal: ^Vfs_File, err: Error) {
 	path := mirror_journal_path(m)
 	defer delete(path, m.alloc)
 	sector := 512
@@ -988,16 +1009,20 @@ mirror_write_journal :: proc(m: ^Sqlite_Mirror, original_count: int) -> Error {
 	fs := log_vfs_or_os(m.vfs)
 	file, open_err := fs.ops.open(fs, path, {.Read, .Write, .Create, .Trunc})
 	if open_err.kind != .None {
-		return error_wrap(open_err, .Io, "cannot write %s: %s", path, open_err.message)
+		return nil, error_wrap(open_err, .Io, "cannot write %s: %s", path, open_err.message)
 	}
-	defer fs.ops.close(file)
 	if write_err := vfs_write_all(file, image); write_err.kind != .None {
-		return error_wrap(write_err, .Io, "cannot write %s: %s", path, write_err.message)
+		fs.ops.close(file)
+		return nil, error_wrap(write_err, .Io, "cannot write %s: %s", path, write_err.message)
 	}
-	if sync_err := fs.ops.sync(file); sync_err.kind != .None {
-		return error_wrap(sync_err, .Io, "cannot flush %s: %s", path, sync_err.message)
+	if !m.sync_off {
+		if sync_err := fs.ops.sync(file); sync_err.kind != .None {
+			fs.ops.close(file)
+			return nil, error_wrap(sync_err, .Io, "cannot flush %s: %s", path, sync_err.message)
+		}
 	}
-	return ERROR_NONE
+	// The caller truncates it once the pages are durable, and closes it.
+	return file, ERROR_NONE
 }
 
 // mirror_commit_pages journals the pages it is about to replace, writes them,
@@ -1020,15 +1045,23 @@ mirror_commit_pages :: proc(m: ^Sqlite_Mirror) -> Error {
 	mirror_put_be32(header, 36, u32(m.freelist_free))
 	mirror_put_be32(header, 92, m.change)
 	if !mirror_stage(m, 1, header) do return errf(.Io, "cannot stage the header")
-	if journal_err := mirror_write_journal(m, original_count); journal_err.kind != .None {
-		return journal_err
-	}
+	journal, journal_err := mirror_write_journal(m, original_count)
+	if journal_err.kind != .None do return journal_err
 	path := mirror_journal_path(m)
 	defer delete(path, m.alloc)
 	fs := log_vfs_or_os(m.vfs)
-	file, open_err := fs.ops.open(fs, m.path, {.Read, .Write})
-	if open_err.kind != .None do return error_wrap(open_err, .Io, "cannot open %s: %s", m.path, open_err.message)
-	file_open := true
+	journal_open := true
+	defer if journal_open do fs.ops.close(journal)
+	// The file is the mirror's own from its first commit through the operating
+	// system; a VFS of a test's is opened per commit, and closed with it.
+	file := m.vfs == nil ? m.file : nil
+	if file == nil {
+		opened, open_err := fs.ops.open(fs, m.path, {.Read, .Write})
+		if open_err.kind != .None do return error_wrap(open_err, .Io, "cannot open %s: %s", m.path, open_err.message)
+		file = opened
+		if m.vfs == nil do m.file = opened
+	}
+	file_open := m.vfs != nil
 	defer if file_open do fs.ops.close(file)
 	written: u64 = 0
 	// Page 1 goes last: until it lands, the file still describes the state the
@@ -1064,10 +1097,9 @@ mirror_commit_pages :: proc(m: ^Sqlite_Mirror) -> Error {
 		written += u64(m.page_size)
 		m.pages_written += 1
 	}
-	if sync_err := fs.ops.sync(file); sync_err.kind != .None do return error_wrap(sync_err, .Io, "cannot flush %s: %s", m.path, sync_err.message)
-	// The pages are durable: the file is closed before the journal goes.
-	fs.ops.close(file)
-	file_open = false
+	if !m.sync_off {
+		if sync_err := fs.ops.sync(file); sync_err.kind != .None do return error_wrap(sync_err, .Io, "cannot flush %s: %s", m.path, sync_err.message)
+	}
 	m.bytes_written += written
 	for page, block in m.dirty {
 		_ = page
@@ -1084,11 +1116,23 @@ mirror_commit_pages :: proc(m: ^Sqlite_Mirror) -> Error {
 	delete(m.dirty_original)
 	m.dirty_original = make(map[int][]u8, m.alloc)
 	clear(&m.dirty_order)
-	// The pages are durable, so the journal has done its job.
-	if remove_err := fs.ops.remove(fs, path); remove_err.kind != .None {
-		// A stale journal would roll the commit back on the next open, so the
-		// commit is not done until it goes.
-		return error_wrap(remove_err, .Io, "cannot remove %s: %s", path, remove_err.message)
+	// The pages are durable, so the journal has done its job: it is truncated,
+	// not deleted (journal_mode=truncate, as SQLite's pager does it), which
+	// spares creating and deleting a file per commit. An empty journal is not
+	// hot (sqlite_journal_hot). Its truncation is synced too, as SQLite syncs
+	// it: one that came back after a crash would roll this commit back.
+	truncate_err := fs.ops.truncate(journal, 0)
+	if truncate_err.kind == .None && !m.sync_off do truncate_err = fs.ops.sync(journal)
+	if truncate_err.kind != .None {
+		// A truncation that may not hold leaves a journal that may roll the
+		// commit back: it goes instead, as it did before A4.4, and the commit
+		// stands once it is gone (the fault walk, D8, fails exactly this sync).
+		error_free(&truncate_err)
+		fs.ops.close(journal)
+		journal_open = false
+		if remove_err := fs.ops.remove(fs, path); remove_err.kind != .None {
+			return error_wrap(remove_err, .Io, "cannot remove %s: %s", path, remove_err.message)
+		}
 	}
 	return ERROR_NONE
 }

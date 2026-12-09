@@ -325,7 +325,7 @@ sqlite_journal_rollback :: proc(file: ^Sqlite_File, path: string) -> bool {
 // there.
 sqlite_journal_recover_file :: proc(path: string, vfs: ^Vfs = nil) -> (recovered: bool, err: Error) {
 	journal_path := strings.concatenate({path, "-journal"}, context.temp_allocator)
-	if !log_file_exists(vfs, journal_path) do return false, ERROR_NONE
+	if !sqlite_journal_hot(vfs, journal_path) do return false, ERROR_NONE
 	fs := log_vfs_or_os(vfs)
 	data, read_err := vfs_read_path(fs, journal_path)
 	if read_err.kind != .None do return true, error_wrap(read_err, .Io, "cannot read %s: %s", journal_path, read_err.message)

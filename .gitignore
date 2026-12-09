@@ -7,6 +7,9 @@
 /*.db/
 /*.miraidb/
 /_test_*/
+# the empty rollback journals the tests' .sqlite files keep: a commit
+# truncates its journal instead of deleting it (journal_mode=truncate, A4.4)
+/_test_*-journal
 # scratch databases the audit harnesses and manual probes leave at the root
 /_*/
 /tmpdb/

@@ -194,8 +194,8 @@ per node out, as a temporary table the executor scans like a view
 
 | Pragma | Answer | Why |
 |---|---|---|
-| `journal_mode` | `delete` for a durable log, `memory` for an ephemeral one | there is no WAL and no rollback journal; a commit is one durable record, which is the `delete` guarantee. A set returns the mode in effect, as SQLite does when it cannot switch |
-| `synchronous` | `0`/`1`/`2` from the log's durability | a real setting: `OFF`/`NORMAL`/`FULL`/`EXTRA` changes `store.log.durability`, so the next commit fsyncs differently; an unknown word is an error |
+| `journal_mode` | `delete` for a durable log, `memory` for an ephemeral one, `truncate` for a `.sqlite` file (A4.4: its rollback journal is truncated when a commit is done) | there is no WAL and no rollback journal; a commit is one durable record, which is the `delete` guarantee. A set returns the mode in effect, as SQLite does when it cannot switch |
+| `synchronous` | `0`/`1`/`2` from the log's durability | a real setting: `OFF`/`NORMAL`/`FULL`/`EXTRA` changes `store.log.durability`, so the next commit fsyncs differently, the `.sqlite` file's included (`OFF` writes it with no fsync, A4.4); an unknown word is an error |
 | `cache_size`, `mmap_size` | `0` | there is no page cache and nothing is mapped |
 | `page_size`, `encoding` | `4096`, `UTF-8` | the export's page size and the only text encoding |
 | `page_count`, `freelist_count`, `data_version` | log pages, `0`, the commit sequence | real numbers, not neutral zeros |

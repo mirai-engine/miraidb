@@ -806,7 +806,7 @@ sqlite_share_follow_mirror :: proc(
 	counted: bool,
 	again: proc(share: ^Sqlite_Share, conn: ^Embed_Conn, shared: ^bool, counter: u32, counted: bool) -> bool,
 ) -> bool {
-	if store.mirror != nil && !os.is_file(strings.concatenate({mirror, "-journal"}, context.temp_allocator)) {
+	if store.mirror != nil && !sqlite_journal_hot(nil, strings.concatenate({mirror, "-journal"}, context.temp_allocator)) {
 		if mirror_refresh(store, store.mirror, file, same) do return true
 	}
 	if !again(share, conn, shared, counter, counted) {
