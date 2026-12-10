@@ -85,6 +85,11 @@ SETUP = [
     "CREATE TRIGGER gone_log AFTER INSERT ON gone BEGIN INSERT INTO audit (k) VALUES ('gone'); END",
     "DROP TABLE gone",
     "CREATE TABLE gone (a INTEGER)",
+    # An UPDATE or DELETE decides its rows before it changes any (AUDIT-14 S-2).
+    "CREATE TABLE sq_m (a INTEGER)",
+    "INSERT INTO sq_m VALUES (2), (2), (3), (4)",
+    "CREATE TABLE sq_n (a INTEGER)",
+    "INSERT INTO sq_n VALUES (1), (2), (3)",
 ]
 
 QUERIES = [
@@ -422,6 +427,12 @@ QUERIES = [
     # A correlated reference reads the row of the statement it is written in.
     "SELECT id FROM emp WHERE EXISTS (SELECT 1 FROM dept WHERE dept.id = emp.dept)",
     "SELECT name FROM emp WHERE salary > (SELECT avg(salary) FROM emp WHERE dept = emp.dept)",
+    # The subquery of a WHERE reads the table as the statement found it, not
+    # after the rows the statement already changed (AUDIT-14 S-2).
+    "DELETE FROM sq_m WHERE a = (SELECT min(a) FROM sq_m) RETURNING a",
+    "SELECT a FROM sq_m ORDER BY a",
+    "UPDATE sq_n SET a = a + 10 WHERE a < (SELECT max(a) FROM sq_n) RETURNING a",
+    "SELECT a FROM sq_n ORDER BY a",
 ]
 
 # The engine refuses these and says why; SQLite answers them. A refusal that

@@ -847,40 +847,21 @@ sql_exec_update :: proc(tx: ^Tx, stmt: Update_Stmt, params: []Value) -> (Sql_Res
 	saved_set := tx.update_set
 	tx.update_set = assignment_columns(tx, stmt.assignments)
 	defer tx.update_set = saved_set
-	for row in rows {
+	targets, target_err := dml_targets(&ctx, &policies, table, rows[:], join_table, join_rows[:], stmt.from.alias, stmt.where_clause)
+	defer delete(targets)
+	if target_err.kind != .None do return {}, target_err
+	for target in targets {
 		if session_cancelled(tx_session(tx)) {
 			return {}, errf(.Cancelled, "statement cancelled")
 		}
+		row := target.row
 		source: [2]Source
 		source[0] = Source{table = table, row = row}
-		if join_table != nil {
-			// The first join row that satisfies the WHERE updates the target row.
-			matched := false
-			for join_row in join_rows {
-				source[1] = Source{table = join_table, row = join_row, alias = stmt.from.alias}
-				ctx.sources = source[:]
-				if stmt.where_clause != nil {
-					value, eval_err := eval_expr(&ctx, stmt.where_clause)
-					if eval_err.kind != .None do return {}, eval_err
-					if !value_is_truthy(value) do continue
-				}
-				matched = true
-				break
-			}
-			if !matched do continue
-		} else {
-			ctx.sources = source[:1]
-			matched := true
-			if stmt.where_clause != nil {
-				value, eval_err := eval_expr(&ctx, stmt.where_clause)
-				if eval_err.kind != .None do return {}, eval_err
-				matched = value_is_truthy(value)
-			}
-			if !matched do continue
+		ctx.sources = source[:1]
+		if target.joined {
+			source[1] = Source{table = join_table, row = target.join_row, alias = stmt.from.alias}
+			ctx.sources = source[:]
 		}
-		allowed, allow_err := policy_allows(&policies, &ctx, false)
-		if allow_err.kind != .None do return {}, allow_err
-		if !allowed do continue
 		new_values := make([]Value, len(table.schema.columns), tx.alloc)
 		for _, i in table.schema.columns {
 			new_values[i] = row.values[i]
@@ -914,7 +895,7 @@ sql_exec_update :: proc(tx: ^Tx, stmt: Update_Stmt, params: []Value) -> (Sql_Res
 		check_source: [1]Source
 		check_source[0] = Source{table = table, row = Row{values = new_values}}
 		ctx.sources = check_source[:]
-		allowed, allow_err = policy_allows(&policies, &ctx, true)
+		allowed, allow_err := policy_allows(&policies, &ctx, true)
 		if allow_err.kind != .None do return {}, allow_err
 		if !allowed {
 			return {}, errf(.Permission_Denied, "update of %s violates a policy", stmt.table)
@@ -1032,39 +1013,14 @@ sql_exec_delete :: proc(tx: ^Tx, stmt: Delete_Stmt, params: []Value) -> (Sql_Res
 	returned := make([dynamic][]Value, 0, len(rows))
 	if stmt.returning == nil do defer delete(returned)
 	result := Sql_Result{kind = .Affected}
-	for row in rows {
+	targets, target_err := dml_targets(&ctx, &policies, table, rows[:], using_table, using_rows[:], stmt.using_ref.alias, stmt.where_clause)
+	defer delete(targets)
+	if target_err.kind != .None do return {}, target_err
+	for target in targets {
 		if session_cancelled(tx_session(tx)) {
 			return {}, errf(.Cancelled, "statement cancelled")
 		}
-		source: [2]Source
-		source[0] = Source{table = table, row = row}
-		if using_table != nil {
-			matched := false
-			for using_row in using_rows {
-				source[1] = Source{table = using_table, row = using_row, alias = stmt.using_ref.alias}
-				ctx.sources = source[:]
-				if stmt.where_clause != nil {
-					value, eval_err := eval_expr(&ctx, stmt.where_clause)
-					if eval_err.kind != .None do return {}, eval_err
-					if !value_is_truthy(value) do continue
-				}
-				matched = true
-				break
-			}
-			if !matched do continue
-		} else {
-			ctx.sources = source[:1]
-			matched := true
-			if stmt.where_clause != nil {
-				value, eval_err := eval_expr(&ctx, stmt.where_clause)
-				if eval_err.kind != .None do return {}, eval_err
-				matched = value_is_truthy(value)
-			}
-			if !matched do continue
-		}
-		allowed, allow_err := policy_allows(&policies, &ctx, false)
-		if allow_err.kind != .None do return {}, allow_err
-		if !allowed do continue
+		row := target.row
 		if returning_err := returning_append(tx, &result, &returned, stmt.returning, table, row); returning_err.kind != .None {
 			return {}, returning_err
 		}
@@ -1089,6 +1045,72 @@ sql_exec_delete :: proc(tx: ^Tx, stmt: Delete_Stmt, params: []Value) -> (Sql_Res
 		result.rows = returned[:]
 	}
 	return result, ERROR_NONE
+}
+
+// Dml_Target is a row an UPDATE or DELETE changes, with the row of its FROM or
+// USING table that matched it.
+@(private)
+Dml_Target :: struct {
+	row:      Row,
+	join_row: Row,
+	joined:   bool,
+}
+
+// dml_targets decides which rows an UPDATE or DELETE changes before it changes
+// any (AUDIT-14 S-2): the WHERE, and a subquery in it, reads the table as it
+// was when the statement began, as in SQLite. Deciding row by row while
+// writing let `DELETE ... WHERE a = (SELECT min(a) ...)` see its own deletes
+// and take every row. The first FROM or USING row that satisfies the WHERE
+// is the one the row is changed with.
+@(private)
+dml_targets :: proc(
+	ctx: ^Eval_Ctx,
+	policies: ^Policy_Set,
+	table: ^Table,
+	rows: []Row,
+	join_table: ^Table,
+	join_rows: []Row,
+	join_alias: string,
+	where_clause: ^Expr,
+) -> (targets: [dynamic]Dml_Target, err: Error) {
+	targets = make([dynamic]Dml_Target, 0, len(rows))
+	for row in rows {
+		if session_cancelled(tx_session(ctx.tx)) {
+			return targets, errf(.Cancelled, "statement cancelled")
+		}
+		source: [2]Source
+		source[0] = Source{table = table, row = row}
+		target := Dml_Target{row = row}
+		if join_table != nil {
+			matched := false
+			for join_row in join_rows {
+				source[1] = Source{table = join_table, row = join_row, alias = join_alias}
+				ctx.sources = source[:]
+				if where_clause != nil {
+					value, eval_err := eval_expr(ctx, where_clause)
+					if eval_err.kind != .None do return targets, eval_err
+					if !value_is_truthy(value) do continue
+				}
+				matched = true
+				target.join_row = join_row
+				target.joined = true
+				break
+			}
+			if !matched do continue
+		} else {
+			ctx.sources = source[:1]
+			if where_clause != nil {
+				value, eval_err := eval_expr(ctx, where_clause)
+				if eval_err.kind != .None do return targets, eval_err
+				if !value_is_truthy(value) do continue
+			}
+		}
+		allowed, allow_err := policy_allows(policies, ctx, false)
+		if allow_err.kind != .None do return targets, allow_err
+		if !allowed do continue
+		append(&targets, target)
+	}
+	return targets, ERROR_NONE
 }
 
 // collect_target_rows gathers the rows an UPDATE or DELETE must consider. It
