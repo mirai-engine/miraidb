@@ -24,6 +24,14 @@ import "core:sync"
 Index_Tree :: struct {
 	root:  ^Ib_Node,
 	count: int,
+	// edge is the rightmost leaf, kept by the last insert that went there
+	// through nodes all this tree's own (edge_root was the root then): keys
+	// that arrive in order (a sequence, an id) are appended to it without a
+	// descent, while the root is still that one and neither it nor the leaf is
+	// shared (a reader's tree pointed at them since). Every other change to
+	// the tree forgets it.
+	edge:      ^Ib_Node,
+	edge_root: ^Ib_Node,
 }
 
 IB_FAN :: 32
@@ -72,6 +80,8 @@ ib_share :: proc(target: ^Index_Tree, source: ^Index_Tree) {
 	ib_free(target)
 	if source.root != nil do sync.atomic_add(&source.root.refs, 1)
 	target^ = source^
+	// The source's edge is the source's: the target finds its own.
+	target.edge, target.edge_root = nil, nil
 }
 
 // ib_own makes the node `at` points at this tree's own to change: a node
@@ -181,6 +191,20 @@ ib_split :: proc(parent: ^Ib_Node, at: int) -> mem.Allocator_Error {
 // the way down. A key not filed yet is filed, copied into `keys` at its exact
 // length, with an empty slot (`inserted`), which the caller fills.
 ib_upsert :: proc(t: ^Index_Tree, key: string, keys: mem.Allocator) -> (slot: ^Index_Slot, inserted: bool, err: mem.Allocator_Error) {
+	// A key past every other goes at the end of the rightmost leaf: no
+	// descent, when the leaf kept from the last such insert is still this
+	// tree's own and has room (Index_Tree.edge).
+	if edge := t.edge; edge != nil && t.root == t.edge_root && sync.atomic_load(&t.root.refs) == 1 && sync.atomic_load(&edge.refs) == 1 && edge.count > 0 && edge.count < IB_FAN && text_compare(edge.keys[edge.count - 1], key) < 0 {
+		stored := make([]u8, len(key), keys) or_return
+		copy(stored, key)
+		at := edge.count
+		edge.keys[at] = string(stored)
+		edge.slots[at] = {}
+		edge.count += 1
+		t.count += 1
+		return &edge.slots[at], true, nil
+	}
+	t.edge, t.edge_root = nil, nil
 	if t.root == nil do t.root = ib_node_new(true) or_return
 	node := ib_own(&t.root) or_return
 	if node.count == IB_FAN {
@@ -196,6 +220,8 @@ ib_upsert :: proc(t: ^Index_Tree, key: string, keys: mem.Allocator) -> (slot: ^I
 		}
 		node = root
 	}
+	// The descent stays on the right edge while it takes the last child.
+	rightmost := true
 	for !node.leaf {
 		at := ib_child_of(node, key)
 		child := ib_own(&node.kids[at]) or_return
@@ -204,10 +230,14 @@ ib_upsert :: proc(t: ^Index_Tree, key: string, keys: mem.Allocator) -> (slot: ^I
 			if text_compare(node.keys[at], key) <= 0 do at += 1
 			child = node.kids[at]
 		}
+		rightmost = rightmost && at == node.count - 1
 		node = child
 	}
 	at, found := ib_leaf_search(node, key)
 	if found do return &node.slots[at], false, nil
+	// Every node on the way is this tree's own now (ib_own): a key at the end
+	// of the rightmost leaf leaves it there for the next one.
+	if rightmost && at == node.count do t.edge, t.edge_root = node, t.root
 	stored := make([]u8, len(key), keys) or_return
 	copy(stored, key)
 	copy(node.keys[at + 1:node.count + 1], node.keys[at:node.count])
@@ -222,6 +252,7 @@ ib_upsert :: proc(t: ^Index_Tree, key: string, keys: mem.Allocator) -> (slot: ^I
 // ib_remove_id takes row `id` out of the slot of `key`; a slot left empty
 // leaves its leaf, and a node left empty leaves its parent.
 ib_remove_id :: proc(t: ^Index_Tree, key: string, id: Row_Id) -> mem.Allocator_Error {
+	t.edge, t.edge_root = nil, nil
 	if t.root == nil || ib_find(t, key) == nil do return nil
 	ib_own(&t.root) or_return
 	ib_remove_in(t, &t.root, key, id) or_return
