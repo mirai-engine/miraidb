@@ -736,6 +736,9 @@ p_next_is :: proc(p: ^Parser, keyword: string) -> bool {
 // make the projection look up the wrong one.
 @(private)
 group_expression_add :: proc(p: ^Parser, groups: ^[dynamic]^Expr, expr: ^Expr) -> int {
+	// A list that ends where an expression was due (`GROUP BY` at the end of
+	// the text) has no expression to look at: the parse already failed.
+	if expr == nil do return 0
 	if column, is_column := expr^.(Column_Expr); is_column {
 		for other, index in groups^ {
 			other_column, other_is_column := other^.(Column_Expr)
@@ -824,6 +827,7 @@ parse_group_by :: proc(p: ^Parser, select: ^Select_Stmt) {
 			continue
 		}
 		index := group_expression_add(p, &groups, parse_expression(p))
+		if p.err.kind != .None do return
 		for k in 0 ..< len(current) do append(&current[k], index)
 		if !p_match_punct(p, ",") do break
 	}
@@ -2074,6 +2078,7 @@ parse_create_trigger :: proc(p: ^Parser) -> Statement {
 		// syntax error is reported at CREATE TRIGGER.
 		when_start := p.lexer.pos - len(p.current.text)
 		_ = parse_expression(p)
+		if p.err.kind != .None do return stmt
 		when_end := p.lexer.pos - len(p.current.text)
 		if when_end <= when_start {
 			p_fail(p, .Sql_Syntax, "WHEN needs a condition")
@@ -2086,6 +2091,8 @@ parse_create_trigger :: proc(p: ^Parser) -> Statement {
 		check, _, check_err := sql_parse_expression(stmt.when_text)
 		if !error_ok(check_err) {
 			p_fail(p, check_err.kind, "trigger WHEN: %s", check_err.message)
+			error_free(&check_err)
+			query_destroy(&check)
 			return stmt
 		}
 		query_destroy(&check)
@@ -2946,6 +2953,11 @@ parse_drop :: proc(p: ^Parser) -> Statement {
 // --- Expressions -----------------------------------------------------------
 
 parse_expression :: proc(p: ^Parser) -> ^Expr {
+	return expr_or_placeholder(p, parse_expression_node(p))
+}
+
+@(private)
+parse_expression_node :: proc(p: ^Parser) -> ^Expr {
 	// The outermost expression is level one: the check runs before the counter
 	// moves, so `MAX_EXPRESSION_DEPTH` nested parentheses parse and one more does
 	// not, which is the boundary the test states.
@@ -3299,6 +3311,11 @@ parse_multiplicative :: proc(p: ^Parser) -> ^Expr {
 
 @(private)
 parse_unary :: proc(p: ^Parser) -> ^Expr {
+	return expr_or_placeholder(p, parse_unary_node(p))
+}
+
+@(private)
+parse_unary_node :: proc(p: ^Parser) -> ^Expr {
 	if p_match_punct(p, "-") {
 		return expr_unary(p, .Neg, parse_unary(p))
 	}
@@ -3346,6 +3363,11 @@ parse_unary :: proc(p: ^Parser) -> ^Expr {
 
 @(private)
 parse_primary :: proc(p: ^Parser) -> ^Expr {
+	return expr_or_placeholder(p, parse_primary_node(p))
+}
+
+@(private)
+parse_primary_node :: proc(p: ^Parser) -> ^Expr {
 	token := p.current
 	switch token.kind {
 	case .Number:
@@ -3672,6 +3694,18 @@ p_compare :: proc(p: ^Parser, op: Binary_Op, left, right: ^Expr) -> ^Expr {
 	}
 	p_fail(p, .Sql_Syntax, "row value misused")
 	return nil
+}
+
+// expr_or_placeholder stands a NULL literal where an expression failed to
+// parse. The parse has failed (p.err says why) and the tree is never run, but
+// the code that reads it on the way out looks inside each node: a nil there
+// crashed the process on text that ends where an expression was due
+// (`SELECT 1 GROUP BY`, `ALTER TABLE t ADD COLUMN c DEFAULT`; AUDIT-14 S-1).
+@(private)
+expr_or_placeholder :: proc(p: ^Parser, e: ^Expr) -> ^Expr {
+	if e != nil do return e
+	if p.err.kind == .None do p_fail(p, .Sql_Syntax, "expected an expression, found %q", p.current.text)
+	return expr_literal(p, Value{kind = .Null})
 }
 
 @(private)
