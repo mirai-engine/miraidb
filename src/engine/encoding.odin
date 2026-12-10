@@ -76,10 +76,17 @@ bw_write_string :: proc(w: ^Byte_Writer, v: string) {
 // Byte_Reader reads what Byte_Writer wrote. A short read sets `bad`; every
 // getter returns zero after that and callers check once at the end.
 Byte_Reader :: struct {
-	data: []u8,
-	pos:  int,
-	bad:  bool,
+	data:  []u8,
+	pos:   int,
+	bad:   bool,
+	// depth is how many arrays and products value_decode has open.
+	depth: int,
 }
+
+// MAX_VALUE_DEPTH bounds the nesting of a decoded value. The bytes come from
+// a file: an array inside an array 2000 deep, under a valid CRC, overflowed
+// the stack of the replay (AUDIT-14 R-6).
+MAX_VALUE_DEPTH :: 64
 
 br_init :: proc(r: ^Byte_Reader, data: []u8) {
 	r.data = data
@@ -248,14 +255,20 @@ value_decode :: proc(r: ^Byte_Reader, alloc: mem.Allocator) -> Value {
 		return value_uuid(u)
 	case .Array, .Product:
 		n := int(br_read_u32(r))
-		if r.bad || n < 0 || n > br_remaining(r) {
+		if r.bad || n < 0 || n > br_remaining(r) || r.depth >= MAX_VALUE_DEPTH {
 			r.bad = true
 			return {}
 		}
+		r.depth += 1
+		defer r.depth -= 1
 		items := make([]Value, n, alloc)
 		for i in 0 ..< n {
 			items[i] = value_decode(r, alloc)
-			if r.bad do return {}
+			if r.bad {
+				for item in items[:i] do value_deep_free(item, alloc)
+				delete(items, alloc)
+				return {}
+			}
 		}
 		if kind == .Array do return value_array(items)
 		return value_product(items)

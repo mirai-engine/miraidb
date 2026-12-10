@@ -176,7 +176,7 @@ the gaps are named rather than left to be discovered.
   `linux_arm64` and `darwin_arm64`. The POSIX lock is the reason it is checked:
   it carried a missing `core:sys/posix` import and two wrong integer types until
   this round, so the code that a Linux build would run had never been compiled.
-- 591 integration tests covering CRUD, recovery, constraints, transactions,
+- 593 integration tests covering CRUD, recovery, constraints, transactions,
   aggregates, indexes, joins, window functions, triggers, bind parameters,
   snapshots, compaction, migrations, reducers, subscriptions, the scheduler,
   the SQLite reader and writer, the C ABI facade and idempotency.
@@ -384,6 +384,11 @@ than 1000 bytes cannot be indexed and the insert says so.
 - **Limits.** An expression may nest 100 levels and no more
   (`MAX_EXPRESSION_DEPTH`, enforced by the parser and by the evaluator, which used
   to die by stack overflow at 155-178 levels of nesting with no message). A
+  chain of postfix or prefix operators (`ISNULL`, `COLLATE`, `BETWEEN`, `NOT`, `-`)
+  counts as deep as it is long. SELECTs nest 20 levels (`MAX_SELECT_DEPTH`:
+  subqueries, derived tables), a compound has at most 500 terms
+  (`MAX_COMPOUND_TERMS`, SQLite's), and a stored value nests 64 levels
+  (`MAX_VALUE_DEPTH`): each used to overflow the stack (AUDIT-14 R-6, R-9). A
   statement without `LIMIT`/`OFFSET` stops producing rows as soon as it passes
   `max_rows_per_query` instead of refusing after the result exists. What is left:
   a join still builds its intermediate before the projection sees it, `LIMIT` is

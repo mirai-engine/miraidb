@@ -33,6 +33,9 @@ Parser :: struct {
 	// counter for the whole parser, not one per rule, because every nesting that
 	// costs stack goes through parse_expression.
 	expression_depth: int,
+	// select_depth is how many SELECTs are open: a subquery, a derived table
+	// or a view body inside another (MAX_SELECT_DEPTH).
+	select_depth: int,
 	// derived_count numbers the derived tables a statement does not name.
 	derived_count: int,
 	// windows are the window calls that name a window of a WINDOW clause, in
@@ -967,6 +970,15 @@ parse_scalar_subquery :: proc(p: ^Parser) -> ^Select_Stmt {
 // compound terms after it. `term` is set for a later term of a compound.
 parse_select :: proc(p: ^Parser, term := false) -> Statement {
 	select: Select_Stmt
+	// A SELECT inside a SELECT nests the parse, the resolve and the run alike;
+	// past MAX_SELECT_DEPTH the statement is refused, as SQLite refuses it with
+	// "parser stack overflow", instead of overflowing the stack (AUDIT-14 R-9).
+	if p.select_depth >= MAX_SELECT_DEPTH {
+		p_fail(p, .Sql_Unsupported, "SELECTs nest deeper than %d levels", MAX_SELECT_DEPTH)
+		return select
+	}
+	p.select_depth += 1
+	defer p.select_depth -= 1
 	if p_is_keyword(p, "values") {
 		select = parse_values_select(p)
 		// A VALUES of several rows is one term of a compound, as in SQLite:
@@ -1118,7 +1130,10 @@ parse_select :: proc(p: ^Parser, term := false) -> Statement {
 		}
 	}
 	resize(&p.windows, windows_mark)
-	parse_select_tail(p, &select)
+	// A term of a compound stops at the next UNION, INTERSECT or EXCEPT: the
+	// compound's loop reads it. A term that read the rest of the chain itself
+	// recursed once per term, and 200 terms overflowed the stack.
+	parse_select_tail(p, &select, compounds = !term)
 	select.id = p_node_id(p)
 	return select
 }
@@ -1127,7 +1142,7 @@ parse_select :: proc(p: ^Parser, term := false) -> Statement {
 // (unless `clauses` is false), and the UNION, INTERSECT and EXCEPT terms that
 // chain more selects.
 @(private)
-parse_select_tail :: proc(p: ^Parser, select: ^Select_Stmt, clauses := true) {
+parse_select_tail :: proc(p: ^Parser, select: ^Select_Stmt, clauses := true, compounds := true) {
 	if clauses && p_match_keyword(p, "limit") {
 		select^.limit = parse_expression(p)
 		// SQLite's `LIMIT <offset>, <count>`: the first number is the offset.
@@ -1143,8 +1158,11 @@ parse_select_tail :: proc(p: ^Parser, select: ^Select_Stmt, clauses := true) {
 	// to right. ORDER BY, LIMIT and OFFSET of any term apply to the compound as a
 	// whole, so they move to this select. A VALUES of several rows comes with
 	// its rows as terms already; the terms after it follow them.
+	if !compounds do return
 	parts := make([dynamic]Compound_Select, 0, 2, p.alloc)
 	for held in select^.compound do append(&parts, held)
+	// The rows of a VALUES are not terms: SQLite does not count them either.
+	terms := 1
 	for {
 		op: Compound_Op
 		all := false
@@ -1157,6 +1175,10 @@ parse_select_tail :: proc(p: ^Parser, select: ^Select_Stmt, clauses := true) {
 		} else if p_match_keyword(p, "except") {
 			op = .Except
 		} else {
+			break
+		}
+		if terms >= MAX_COMPOUND_TERMS {
+			p_fail(p, .Sql_Unsupported, "a compound SELECT has more than %d terms", MAX_COMPOUND_TERMS)
 			break
 		}
 		select_stmt, ok := parse_select(p, true).(Select_Stmt)
@@ -1178,6 +1200,7 @@ parse_select_tail :: proc(p: ^Parser, select: ^Select_Stmt, clauses := true) {
 		inner := select_stmt.compound
 		select_stmt.compound = nil
 		append(&parts, Compound_Select{all = all, op = op, select_stmt = select_stmt})
+		terms += 1
 		for extra in inner do append(&parts, extra)
 	}
 	select^.compound = parts[:]
@@ -2995,9 +3018,30 @@ parse_and :: proc(p: ^Parser) -> ^Expr {
 	return left
 }
 
+// p_nest opens one more level of an operator that nests by recursion
+// (`NOT NOT ...`, `- - ...`): such a chain is an expression as deep as it is
+// long and costs the stack the same, so it counts toward MAX_EXPRESSION_DEPTH
+// like parentheses do (AUDIT-14 R-9). The caller closes it with p_unnest.
+@(private)
+p_nest :: proc(p: ^Parser) -> bool {
+	if p.expression_depth >= MAX_EXPRESSION_DEPTH {
+		p_fail(p, .Sql_Unsupported, "expression nests deeper than %d levels", MAX_EXPRESSION_DEPTH)
+		return false
+	}
+	p.expression_depth += 1
+	return true
+}
+
+@(private)
+p_unnest :: proc(p: ^Parser) {
+	p.expression_depth -= 1
+}
+
 @(private)
 parse_not :: proc(p: ^Parser) -> ^Expr {
 	if p_match_keyword(p, "not") {
+		if !p_nest(p) do return nil
+		defer p_unnest(p)
 		operand := parse_not(p)
 		return expr_unary(p, .Not, operand)
 	}
@@ -3050,6 +3094,7 @@ parse_operand :: proc(p: ^Parser) -> ^Expr {
 		name := p_ident_or_keyword(p)
 		e := new(Expr, p.alloc)
 		e^ = Collate_Expr{operand = expr, name = name}
+		if !expr_deepen(p, e, expr) do return nil
 		expr = e
 	}
 	return expr
@@ -3114,6 +3159,7 @@ parse_comparison :: proc(p: ^Parser) -> ^Expr {
 			p_advance(p)
 			e := new(Expr, p.alloc)
 			e^ = Is_Null_Expr{operand = left, negated = negated}
+			if !expr_deepen(p, e, left) do return nil
 			left = e
 			continue
 		}
@@ -3123,6 +3169,7 @@ parse_comparison :: proc(p: ^Parser) -> ^Expr {
 			if p_match_keyword(p, "null") {
 				e := new(Expr, p.alloc)
 				e^ = Is_Null_Expr{operand = left, negated = true}
+				if !expr_deepen(p, e, left) do return nil
 				left = e
 				continue
 			}
@@ -3133,6 +3180,7 @@ parse_comparison :: proc(p: ^Parser) -> ^Expr {
 			if p_match_keyword(p, "null") {
 				e := new(Expr, p.alloc)
 				e^ = Is_Null_Expr{operand = left, negated = negated}
+				if !expr_deepen(p, e, left) do return nil
 				left = e
 				continue
 			}
@@ -3161,6 +3209,7 @@ parse_comparison :: proc(p: ^Parser) -> ^Expr {
 			high := parse_operand(p)
 			e := new(Expr, p.alloc)
 			e^ = Between_Expr{operand = left, low = low, high = high, negated = negated, low_id = p_node_id(p), high_id = p_node_id(p)}
+			if !expr_deepen(p, e, left, low, high) do return nil
 			left = e
 			continue
 		}
@@ -3171,6 +3220,7 @@ parse_comparison :: proc(p: ^Parser) -> ^Expr {
 				p_expect_punct(p, ")")
 				e := new(Expr, p.alloc)
 				e^ = In_Expr{operand = left, subquery = subquery, negated = negated, id = p_node_id(p)}
+				if !expr_deepen(p, e, left) do return nil
 				left = e
 				continue
 			}
@@ -3195,6 +3245,7 @@ parse_comparison :: proc(p: ^Parser) -> ^Expr {
 			}
 			e := new(Expr, p.alloc)
 			e^ = In_Expr{operand = left, items = items[:], negated = negated, id = p_node_id(p)}
+			if !expr_deepen(p, e, left) do return nil
 			left = e
 			continue
 		}
@@ -3229,6 +3280,7 @@ parse_comparison :: proc(p: ^Parser) -> ^Expr {
 				case_insensitive = case_insensitive,
 				escape           = escape,
 			}
+			if !expr_deepen(p, e, left, pattern) do return nil
 			left = e
 			continue
 		}
@@ -3316,14 +3368,14 @@ parse_unary :: proc(p: ^Parser) -> ^Expr {
 
 @(private)
 parse_unary_node :: proc(p: ^Parser) -> ^Expr {
-	if p_match_punct(p, "-") {
-		return expr_unary(p, .Neg, parse_unary(p))
-	}
-	if p_match_punct(p, "+") {
-		return expr_unary(p, .Plus, parse_unary(p))
-	}
-	if p_match_punct(p, "~") {
-		return expr_unary(p, .Bit_Not, parse_unary(p))
+	if p_is_punct(p, "-") || p_is_punct(p, "+") || p_is_punct(p, "~") {
+		op := Unary_Op.Neg
+		if p_is_punct(p, "+") do op = .Plus
+		if p_is_punct(p, "~") do op = .Bit_Not
+		p_advance(p)
+		if !p_nest(p) do return nil
+		defer p_unnest(p)
+		return expr_unary(p, op, parse_unary(p))
 	}
 	expr := parse_primary(p)
 	// `x[i]` is PostgreSQL's array element, one-based as in PostgreSQL. It binds
@@ -3344,6 +3396,7 @@ parse_unary_node :: proc(p: ^Parser) -> ^Expr {
 		if !target_ok do return nil
 		e := new(Expr, p.alloc)
 		e^ = Cast_Expr{operand = expr, target = target, type_name = p.cast_name}
+		if !expr_deepen(p, e, expr) do return nil
 		expr = e
 	}
 	// `json -> path` and `json ->> path` are SQLite's spellings of a JSON lookup:
@@ -3504,6 +3557,7 @@ parse_primary_node :: proc(p: ^Parser) -> ^Expr {
 			p_expect_punct(p, ")")
 			e := new(Expr, p.alloc)
 			e^ = Cast_Expr{operand = operand, target = target, type_name = p.cast_name}
+			if !expr_deepen(p, e, operand) do return nil
 			return e
 		}
 		if p_is_keyword(p, "exists") {
@@ -3737,7 +3791,28 @@ expr_unary :: proc(p: ^Parser, op: Unary_Op, operand: ^Expr) -> ^Expr {
 	if operand == nil do return nil
 	e := new(Expr, p.alloc)
 	e^ = Unary_Expr{op = op, operand = operand}
+	if !expr_deepen(p, e, operand) do return nil
 	return e
+}
+
+// expr_deepen records how deep the subtree of `e` is, from its children, and
+// fails the parse past MAX_EXPRESSION_DEPTH. The postfix operators (COLLATE,
+// IS NULL, BETWEEN, IN, LIKE, a cast) and the prefix ones build a chain in a
+// loop, so the parse never recursed, but resolving and running the tree did:
+// 1600 `ISNULL`s in a row overflowed the stack (AUDIT-14 R-9).
+@(private)
+expr_deepen :: proc(p: ^Parser, e: ^Expr, children: ..^Expr) -> bool {
+	if p.binary_depth == nil do p.binary_depth = make(map[^Expr]int, 16, p.alloc)
+	depth := 1
+	for child in children {
+		if child != nil do depth = max(depth, 1 + p.binary_depth[child])
+	}
+	if p.expression_depth + depth > MAX_EXPRESSION_DEPTH {
+		p_fail(p, .Sql_Unsupported, "expression nests deeper than %d levels", MAX_EXPRESSION_DEPTH)
+		return false
+	}
+	p.binary_depth[e] = depth
+	return true
 }
 
 // parse_case_expression parses CASE [operand] WHEN ... THEN ... [ELSE ...] END.

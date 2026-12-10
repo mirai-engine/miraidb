@@ -96,7 +96,8 @@ same statements are refused for a client without the right.
   slow query delays the others. Neither flag is on by default, and the row quota
   (`max_rows_per_query`, `--row-quota` on the CLI) has no server flag yet.
 - **Memory.** Expression depth is bounded (100 levels, refused by the parser and
-  the evaluator), and an allocation the system refuses fails its statement with
+  the evaluator), and so are nested SELECTs (20), compound terms (500) and the
+  nesting of a stored value (64); and an allocation the system refuses fails its statement with
   `out of memory` instead of ending the process (backlog D23): a 4 MiB ballast
   carries the statement to its next checkpoint. The temporary allocator and a
   few registries are outside that guard.

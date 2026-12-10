@@ -49,6 +49,16 @@ Unary_Op :: enum u8 {
 // stored view, a generated column) is refused rather than trusted.
 MAX_EXPRESSION_DEPTH :: 100
 
+// MAX_SELECT_DEPTH bounds SELECTs inside SELECTs (subqueries, derived tables).
+// Each level costs the parse, the resolve and the run a frame far larger than
+// an expression's: a debug build died at 27 nested scalar subqueries and 34
+// derived tables (AUDIT-14 R-9). SQLite stops such text with "parser stack
+// overflow".
+MAX_SELECT_DEPTH :: 20
+
+// MAX_COMPOUND_TERMS is SQLite's SQLITE_MAX_COMPOUND_SELECT.
+MAX_COMPOUND_TERMS :: 500
+
 Expr :: union {
 	Literal_Expr,
 	Column_Expr,
