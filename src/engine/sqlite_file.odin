@@ -211,9 +211,31 @@ sqlite_local_size :: proc(payload_len: int, usable: int, table_leaf: bool) -> in
 	return local
 }
 
-// sqlite_wal_load reads a -wal file and keeps its frames as page images. The
-// frames whose salts do not match the header end the log, as SQLite does, and
-// the last frame with a database size marks the last commit.
+// sqlite_wal_checksum continues SQLite's WAL checksum over `data`, a multiple
+// of 8 bytes, from (s0, s1). The words are little-endian under the magic
+// 0x377f0682 and big-endian under 0x377f0683.
+@(private)
+sqlite_wal_checksum :: proc(data: []u8, big_endian: bool, s0, s1: u32) -> (u32, u32) {
+	s0, s1 := s0, s1
+	word :: proc(data: []u8, at: int, big_endian: bool) -> u32 {
+		if big_endian do return u32(data[at]) << 24 | u32(data[at + 1]) << 16 | u32(data[at + 2]) << 8 | u32(data[at + 3])
+		return u32(data[at]) | u32(data[at + 1]) << 8 | u32(data[at + 2]) << 16 | u32(data[at + 3]) << 24
+	}
+	for at := 0; at + 8 <= len(data); at += 8 {
+		s0 += word(data, at, big_endian) + s1
+		s1 += word(data, at + 4, big_endian) + s0
+	}
+	return s0, s1
+}
+
+// sqlite_wal_load reads a -wal file and keeps the pages of its committed
+// transactions, as SQLite reads it: a frame counts only if its salts match
+// the header and its checksum, which runs on from the header's through every
+// frame before it, is right; the first frame that fails ends the log. Only
+// the frames up to the last commit frame (one with a database size) are
+// pages: those after it are a transaction that never committed, which a copy
+// of a database taken while a writer was spilling its cache would otherwise
+// show, and a later rewrite would make permanent (AUDIT-14 R-5).
 @(private)
 sqlite_wal_load :: proc(file: ^Sqlite_File, path: string) -> bool {
 	data, read_err := os.read_entire_file(path, file.alloc)
@@ -222,28 +244,45 @@ sqlite_wal_load :: proc(file: ^Sqlite_File, path: string) -> bool {
 	if len(data) < 32 do return false
 	magic := sqlite_be32(data, 0)
 	if magic != 0x377f0682 && magic != 0x377f0683 do return false
+	big_endian := magic == 0x377f0683
 	page_size := u32(sqlite_be32(data, 8))
-	if page_size < 512 || page_size & (page_size - 1) != 0 do return false
+	if page_size < 512 || page_size > 65536 || page_size & (page_size - 1) != 0 do return false
 	salt1 := sqlite_be32(data, 16)
 	salt2 := sqlite_be32(data, 20)
+	s0, s1 := sqlite_wal_checksum(data[:24], big_endian, 0, 0)
+	if u32(sqlite_be32(data, 24)) != s0 || u32(sqlite_be32(data, 28)) != s1 do return false
 	frame_len := 24 + int(page_size)
 	frame := 32
-	file.wal_pages = make(map[u32][]u8, 8, file.alloc)
+	// The frame where the last committed transaction ends.
+	committed_end := 32
+	committed_size: u32
 	for frame + frame_len <= len(data) {
 		page_no := sqlite_be32(data, frame)
 		db_size := sqlite_be32(data, frame + 4)
 		if sqlite_be32(data, frame + 8) != salt1 || sqlite_be32(data, frame + 12) != salt2 do break
 		if page_no == 0 do break
+		s0, s1 = sqlite_wal_checksum(data[frame:frame + 8], big_endian, s0, s1)
+		s0, s1 = sqlite_wal_checksum(data[frame + 24:frame + frame_len], big_endian, s0, s1)
+		if u32(sqlite_be32(data, frame + 16)) != s0 || u32(sqlite_be32(data, frame + 20)) != s1 do break
+		frame += frame_len
+		if db_size > 0 {
+			committed_end = frame
+			committed_size = u32(db_size)
+		}
+	}
+	if committed_size == 0 do return false
+	file.wal_pages = make(map[u32][]u8, 8, file.alloc)
+	for frame = 32; frame < committed_end; frame += frame_len {
+		page_no := u32(sqlite_be32(data, frame))
 		image := make([]u8, page_size, file.alloc)
 		copy(image, data[frame + 24:frame + 24 + int(page_size)])
 		if previous, exists := file.wal_pages[page_no]; exists do delete(previous, file.alloc)
 		file.wal_pages[page_no] = image
-		if db_size > 0 do file.wal_committed = db_size
-		frame += frame_len
 	}
+	file.wal_committed = committed_size
 	// An empty database takes the page size from the log.
 	if len(file.data) <= int(file.page_size) do file.page_size = page_size
-	return len(file.wal_pages) > 0
+	return true
 }
 
 // Sqlite_Journal is what a rollback journal plays back: the page images it
