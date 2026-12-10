@@ -648,7 +648,6 @@ tx_begin_write_in :: proc(session: ^Session) -> ^Tx {
 	tx.active = true
 	tx_arena_take(store, &tx.arena)
 	tx.alloc = arena_allocator_owned(&tx.arena)
-	tx.read_seq = store.commit_seq
 	tx.read_tables = make(map[string]bool)
 	tx.cte_tables = make(map[string]^Table)
 	tx.cursors = make(map[string]^Cursor)
@@ -659,6 +658,9 @@ tx_begin_write_in :: proc(session: ^Session) -> ^Tx {
 	tx.state.index_ops = make([dynamic]Tx_Index_Op)
 	tx.locked = true
 	sync.lock(&store.mutex)
+	// Read after the lock: a writer that waited for it reads what the writers
+	// before it committed, not the rows they replaced (AUDIT-14 C-1).
+	tx.read_seq = store.commit_seq
 	tx.catalog_seen = store_catalog_generation(store)
 	return tx
 }
