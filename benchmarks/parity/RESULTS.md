@@ -884,3 +884,69 @@ A2.6; three plain rounds put them at 1.33–1.35×, which is the spread of this
 workload. Behind the reference are the unique inserts and the string update;
 behind SQLite, every statement's fixed cost (`SELECT 1`) and the scan's 0.33 µs
 a row.
+
+## The write path by stage, and every workload under the reference (phase 2, 2026-12-09)
+
+A replica of each workload (`benchmarks/zz_*`, not kept) timed its parts with
+the CPU's cycle counter (`read_cycle_counter`, ~22 cycles a probe, taken off
+below), since a `time.tick_now` probe cost ~50 ns, as much as the stages it
+measured. A 256-row unique insert, per row, before phase 2:
+
+| stage | cycles a row |
+|---|---:|
+| staging: a two-element key list in the transaction arena | 128 |
+| staging: each value copied into the transaction arena | 42 a column |
+| staging: the unique check (staged and committed keys) | ~250 |
+| staging: registering the keys | ~110 |
+| commit: making and zeroing the ops array (62 KB) | ~340 |
+| commit: packing the row (one heap allocation) | 273–357 |
+| commit: the unique index, a descent and an insert | ~450 |
+| commit: the integer key map | ~45 |
+
+What each change took, measured interleaved against the build before it
+(`5ed612a`), 10 rounds:
+
+1. **The rightmost leaf of an index tree** is kept by the insert that went
+   there through nodes all its own, and a key past every other is appended to
+   it without a descent, while neither the root nor the leaf is shared with a
+   reader: unique inserts 0.93–0.95×.
+2. **An arena one thread owns allocates without its mutex.** Odin's
+   `virtual.Arena` locks on every allocation; a transaction's, a statement's
+   rows', a parse's and an index's keys (under the write lock) now bump the
+   block's committed memory directly (`arena_allocator_owned`): 0.82–0.94×
+   across the inserts and updates, and every SQL workload 0.89–0.94×.
+3. **The rows of a table come from a pool** (`Row_Pool` in the `Row_Store`):
+   size classes of 32 bytes up to 1 KiB carved from 64 KiB chunks, a heap
+   allocation above that. A row's allocation and its free cost ~75 ns on the
+   system heap: the string insert 0.70× further.
+4. **A value already of its column's type** is taken inline
+   (`value_coerce_fast`), and a number is not cloned into the arena.
+5. **The tables that refer to a parent** are remembered by the transaction for
+   the catalog it read them at (`Tx.fk_memo`): an update walked every table of
+   the store looking for foreign keys, 148 cycles a row with none.
+6. **A transaction's update and delete maps** start with room for 64.
+7. **The commit's ops array is the store's**, kept from commit to commit
+   (`Store.commit_ops`): a 256-row commit made and zeroed 62 KB of 240-byte ops,
+   25 µs of it. Updates 0.52–0.83×, inserts 0.59–0.79×.
+
+A change that did not win was left out: iterating the indexes by reference
+instead of by copy measured within the noise.
+
+`scripts/parity.py`, best of three, against the reference's figures:
+
+| workload | now, µs | reference | ratio |
+|---|---:|---:|---:|
+| insert_bulk u32_u64_str unique_0 | 185.0 | 231 | 0.80× |
+| insert_bulk u32_u64_u64 unique_0 | 145.7 | 186 | 0.78× |
+| insert_bulk u32_u64_str btree_each_column | 261.1 | 534 | 0.49× |
+| insert_bulk u32_u64_u64 btree_each_column | 222.4 | 363 | 0.61× |
+| update_bulk u32_u64_str | 230.3 | 349 | 0.66× |
+| update_bulk u32_u64_u64 | 226.3 | 313 | 0.72× |
+| empty transaction | 0.50 | 0.53 | 0.94× |
+| iterate 256 rows (u32_u64_str) | 1.10 | 1.33 | 0.83× |
+| iterate 256 rows (u32_u64_u64) | 1.20 | 1.99 | 0.60× |
+| filter, string index | 2.10 | 3.25 | 0.65× |
+| filter, u64 index | 2.20 | 3.28 | 0.67× |
+
+All 11 are at or under the reference; `--record` holds them there, and the CI
+gate runs with `--require-target` from now on (O1).

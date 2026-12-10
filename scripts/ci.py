@@ -252,7 +252,9 @@ def build_gates(args: argparse.Namespace) -> list[Gate]:
     # and held. A workload that reached the reference is held under 1.10x of it;
     # the self-test checks those rules on made-up numbers.
     gates.append(Gate("parity rules", [sys.executable, "scripts/parity.py", "--self-test"]))
-    gates.append(Gate("parity budget", [sys.executable, "scripts/parity.py", "--odin", args.odin]))
+    # Every workload is at or under the reference (O1, phase 2): one that is
+    # slower fails the gate, not only one slower than its own baseline.
+    gates.append(Gate("parity budget", [sys.executable, "scripts/parity.py", "--odin", args.odin, "--require-target"]))
     # A library with symbols and no header is not an API: this compares each
     # header with what its package exports, and compiles both on their own.
     gates.append(Gate("ABI headers", [sys.executable, "scripts/abi_header.py"]))
