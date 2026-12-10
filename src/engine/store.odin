@@ -512,9 +512,10 @@ store_open :: proc(path: string, options: Store_Options) -> (^Store, Error) {
 			return nil, snapshot_err
 		}
 		if replay_err := store_replay(store); replay_err.kind != .None {
-			log_close(&store.log)
-			db_lock_release(&store.lock)
-			free(store)
+			// What the replay applied goes with the store, and nothing of it
+			// is written: a damaged store flushes no page (store_close).
+			store.damaged = errf(.Io, "the open failed during replay")
+			store_close(store)
 			return nil, replay_err
 		}
 	}

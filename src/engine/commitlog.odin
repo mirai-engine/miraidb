@@ -781,6 +781,17 @@ log_stream_read :: proc(handle: ^Log_File, buffer: []u8) -> (int, Error) {
 	return total, ERROR_NONE
 }
 
+// Log_Walk_End is how a walk of one segment ended. `short` is a walk that
+// stopped at a record it could not trust (torn, failed CRC, out of sequence)
+// before the end of the file: the end of the log in the last segment, damage
+// in any other. `first_seq` and `last_seq` are the records it visited, 0 if
+// none.
+Log_Walk_End :: struct {
+	short:     bool,
+	first_seq: u64,
+	last_seq:  u64,
+}
+
 // log_stream_at replays one log file from `start`, record by record. It holds one
 // record at a time: the same validation the whole-file reader did (magic and
 // checksum id from the header, CRC per record, consecutive sequences, a torn
@@ -792,6 +803,7 @@ log_stream_at :: proc(
 	ctx: rawptr,
 	visit: Log_Stream_Visitor,
 	stats: ^Log_Stream_Stats = nil,
+	walk: ^Log_Walk_End = nil,
 ) -> (valid_len: i64, base_seq: u64, err: Error) {
 	file, open_err := log_file_open(vfs, path, {.Read})
 	if open_err.kind != .None {
@@ -825,15 +837,28 @@ log_stream_at :: proc(
 	expected_seq := base_seq + 1
 	first := true
 	valid_len = pos
+	end: Log_Walk_End
+	defer if walk != nil do walk^ = end
+	// A read that fails is not the end of the log: stopping there as at a torn
+	// tail made the caller cut every commit after it (AUDIT-14 D-1).
+	read_failed :: proc(path: string, err: Error) -> Error {
+		return error_wrap(err, .Io, "cannot read the commit log %s: %v", path, err.message)
+	}
 	for pos + LOG_RECORD_HEADER_LEN <= size {
 		record_header: [LOG_RECORD_HEADER_LEN]u8
 		n, read_err := log_stream_read(file, record_header[:])
-		if read_err.kind != .None do break
-		if n < LOG_RECORD_HEADER_LEN do break
+		if read_err.kind != .None do return valid_len, base_seq, read_failed(path, read_err)
+		if n < LOG_RECORD_HEADER_LEN {
+			end.short = true
+			break
+		}
 		length := int(get_u32_le(record_header[0:4]))
 		stored_crc := get_u32_le(record_header[4:8])
 		seq := get_u64_le(record_header[8:16])
-		if length < 0 || pos + LOG_RECORD_HEADER_LEN + i64(length) > size do break
+		if length < 0 || pos + LOG_RECORD_HEADER_LEN + i64(length) > size {
+			end.short = true
+			break
+		}
 		if len(buffer) < length {
 			delete(buffer)
 			buffer = make([]u8, length)
@@ -843,16 +868,24 @@ log_stream_at :: proc(
 		}
 		payload := buffer[:length]
 		payload_n, payload_err := log_stream_read(file, payload)
-		if payload_err.kind != .None || payload_n != length do break
-		if checksum_id == u32(Checksum.CRC32C) && crc32c(payload) != stored_crc do break
+		if payload_err.kind != .None do return valid_len, base_seq, read_failed(path, payload_err)
+		if payload_n != length || (checksum_id == u32(Checksum.CRC32C) && crc32c(payload) != stored_crc) {
+			end.short = true
+			break
+		}
 		if first {
 			expected_seq = seq
 			first = false
 		}
-		if seq != expected_seq do break
+		if seq != expected_seq {
+			end.short = true
+			break
+		}
 		pos += LOG_RECORD_HEADER_LEN + i64(length)
 		valid_len = pos
 		expected_seq += 1
+		if end.first_seq == 0 do end.first_seq = seq
+		end.last_seq = seq
 		if stats != nil {
 			stats.records += 1
 			stats.bytes_read += u64(LOG_RECORD_HEADER_LEN + length)
@@ -860,6 +893,9 @@ log_stream_at :: proc(
 		keep := visit(ctx, Log_Record{seq = seq, offset = pos - i64(length) - LOG_RECORD_HEADER_LEN, payload = payload})
 		if !keep do break
 	}
+	// Bytes after the last record too short to hold a record header are a
+	// torn tail as well.
+	if !end.short && valid_len < size && pos + LOG_RECORD_HEADER_LEN > size do end.short = true
 	return valid_len, base_seq, ERROR_NONE
 }
 
@@ -902,6 +938,7 @@ log_stream_segments :: proc(
 		start_index = i
 		if log_segment_base(paths[i], vfs) + 1 > min_seq do break
 	}
+	previous_last: u64
 	for i in start_index ..< count {
 		start := i64(LOG_HEADER_LEN)
 		if i == start_index && vfs == nil {
@@ -911,8 +948,24 @@ log_stream_segments :: proc(
 				}
 			}
 		}
-		segment_valid, _, segment_err := log_stream_at(vfs, paths[i], start, ctx, visit, stats)
+		walk: Log_Walk_End
+		segment_valid, segment_base, segment_err := log_stream_at(vfs, paths[i], start, ctx, visit, stats, &walk)
 		if segment_err.kind != .None do return 0, "", segment_err
+		// Only the last segment may end at a record it cannot trust: that is
+		// where a crash left a commit half written. Anywhere else the records
+		// after the damage were committed, and applying the next segment on top
+		// of the hole would open a database missing them (AUDIT-14 D-2).
+		if walk.short && i < count - 1 {
+			return 0, "", errf(.Corrupt_Log, "%s is damaged at offset %d, before the commits in %s", paths[i], segment_valid, paths[i + 1])
+		}
+		// A segment starts where the one before it ended.
+		if i > start_index && walk.first_seq != 0 && walk.first_seq != segment_base + 1 {
+			return 0, "", errf(.Corrupt_Log, "%s starts at commit %d, after a header that ends at %d", paths[i], walk.first_seq, segment_base)
+		}
+		if i > start_index && previous_last != 0 && segment_base != previous_last {
+			return 0, "", errf(.Corrupt_Log, "%s follows commit %d, but %s ends at %d", paths[i], segment_base, paths[i - 1], previous_last)
+		}
+		if walk.last_seq != 0 do previous_last = walk.last_seq
 		valid_len = segment_valid
 		if last_path != "" do delete(last_path)
 		last_path = strings.clone(paths[i])
