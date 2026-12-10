@@ -713,7 +713,7 @@ sql_exec_select :: proc(tx: ^Tx, stmt: Select_Stmt, params: []Value) -> (Sql_Res
 	sources_arena: virtual.Arena
 	if !query_arena_take(&sources_arena) do return {}, errf(.Out_Of_Memory, "cannot reserve the statement's row sources")
 	defer query_arena_give(&sources_arena)
-	sources_alloc := arena_allocator_guarded(&sources_arena)
+	sources_alloc := arena_allocator_owned(&sources_arena)
 	join_scratch := make([dynamic]Source)
 	defer delete(join_scratch)
 	partials := make([dynamic][]Source)

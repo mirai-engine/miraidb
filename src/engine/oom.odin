@@ -186,6 +186,47 @@ arena_allocator_guarded :: proc(arena: ^virtual.Arena) -> mem.Allocator {
 	return mem.Allocator{oom_arena_proc, arena}
 }
 
+// arena_allocator_owned is arena_allocator_guarded for an arena one thread
+// allocates from at a time: a transaction's, a statement's, a parse's, an
+// index's keys under the write lock. Odin's arena takes its mutex on every
+// allocation, which cost a two-element list 128 cycles of an insert's staging;
+// an allocation that fits the block's committed memory is made here without
+// it. Anything else (a new block, a commit, a resize, an injected failure)
+// goes the guarded way.
+arena_allocator_owned :: proc(arena: ^virtual.Arena) -> mem.Allocator {
+	return mem.Allocator{oom_owned_arena_proc, arena}
+}
+
+@(private = "file")
+oom_owned_arena_proc :: proc(
+	data: rawptr,
+	mode: mem.Allocator_Mode,
+	size, alignment: int,
+	old_memory: rawptr,
+	old_size: int,
+	location := #caller_location,
+) -> ([]byte, mem.Allocator_Error) {
+	if (mode == .Alloc || mode == .Alloc_Non_Zeroed) && size > 0 && oom_fail_from == 0 {
+		arena := (^virtual.Arena)(data)
+		if block := arena.curr_block; block != nil && arena.kind == .Growing {
+			// The arena's memory is zero until it is used (a block comes
+			// committed and zeroed, and arena_free_all zeroes what was used), as
+			// Odin's own allocation assumes.
+			align := uintptr(max(alignment, 1))
+			at := uintptr(block.base) + uintptr(block.used)
+			pad := uint((align - at & (align - 1)) & (align - 1))
+			need := pad + uint(size)
+			if block.used + need <= block.committed {
+				out := block.base[block.used + pad:][:size]
+				block.used += need
+				arena.total_used += need
+				return out, .None
+			}
+		}
+	}
+	return oom_guarded(virtual.arena_allocator_proc, data, mode, size, alignment, old_memory, old_size, location)
+}
+
 // oom_heap_allocator is the heap with the engine's answer to a refused allocation.
 oom_heap_allocator :: proc "contextless" () -> mem.Allocator {
 	return mem.Allocator{oom_heap_proc, nil}

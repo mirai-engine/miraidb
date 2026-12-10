@@ -644,7 +644,7 @@ tx_begin_write_in :: proc(session: ^Session) -> ^Tx {
 	tx.store = store
 	tx.active = true
 	tx_arena_take(store, &tx.arena)
-	tx.alloc = arena_allocator_guarded(&tx.arena)
+	tx.alloc = arena_allocator_owned(&tx.arena)
 	tx.read_seq = store.commit_seq
 	tx.read_tables = make(map[string]bool)
 	tx.cte_tables = make(map[string]^Table)
@@ -673,7 +673,7 @@ tx_begin_read_in :: proc(session: ^Session) -> ^Tx {
 	tx.active = true
 	tx.read_only = true
 	tx_arena_take(store, &tx.arena)
-	tx.alloc = arena_allocator_guarded(&tx.arena)
+	tx.alloc = arena_allocator_owned(&tx.arena)
 	// A read's maps live in its arena, as everything it keeps does: they are
 	// made by bumping a pointer and go with the arena, where a statement made
 	// and freed five of them in the heap (A1.9).

@@ -404,7 +404,7 @@ res_view_columns :: proc(walk: ^Res_Walk, sql: string) -> ([]string, bool) {
 	}
 	defer tree_give(walk.tx, tree)
 	query := tree.query
-	inner := Res_Walk{tx = walk.tx, depth = walk.depth + 1, alloc = arena_allocator_guarded(&query.arena)}
+	inner := Res_Walk{tx = walk.tx, depth = walk.depth + 1, alloc = arena_allocator_owned(&query.arena)}
 	inner.scopes = make([dynamic]Res_Scope, 0, 4, context.temp_allocator)
 	inner.ctes = make([dynamic]Res_Cte, 0, 2, context.temp_allocator)
 	names := make([dynamic]string, 0, 4, context.temp_allocator)

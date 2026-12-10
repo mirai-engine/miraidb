@@ -132,7 +132,7 @@ statement_resolve :: proc(tx: ^Tx, statement: ^Statement, query: ^Query) -> Erro
 		return ERROR_NONE
 	}
 	if root do query.resolved_at = 0
-	alloc := arena_allocator_guarded(&query.arena)
+	alloc := arena_allocator_owned(&query.arena)
 	count := int(query.node_count) + 1
 	if len(bindings.columns) != count {
 		bindings.base = query.node_base

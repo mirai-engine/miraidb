@@ -448,7 +448,7 @@ key_store_make :: proc() -> (^Key_Store, mem.Allocator_Error) {
 		free(store)
 		return nil, .Out_Of_Memory
 	}
-	store.allocator = arena_allocator_guarded(&store.arena)
+	store.allocator = arena_allocator_owned(&store.arena)
 	store.refs = 1
 	return store, nil
 }
