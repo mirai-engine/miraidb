@@ -1670,6 +1670,27 @@ sqlite_strict_type :: proc(declared: string) -> (Column_Type, bool) {
 // value_coerce_into converts a value for column `index` of `schema`. A STRICT
 // table refuses what does not convert, a real that is not whole into an
 // INTEGER column included, in SQLite's words.
+// value_coerce_fast is value_coerce_into's first case, inlined where a row is
+// staged: a value already of its column's kind, in its width, is the value
+// with its subtype cleared. `ok` false leaves the value to value_coerce_into.
+// The call, and the Error it returns, cost an insert's staging ~60 cycles a
+// column (phase 2).
+value_coerce_fast :: #force_inline proc(v: Value, column: ^Column) -> (out: Value, ok: bool) {
+	#partial switch column.type.kind {
+	case .Uint:
+		if v.kind == .Uint && column.type.width != 16 && u64_fits_width(v.u, column.type.width) do return value_uint(v.u), true
+	case .Int:
+		if v.kind == .Int && column.type.width != 16 && i64_fits_width(v.i, column.type.width) do return value_int(v.i), true
+	case .String:
+		if v.kind == .String {
+			out = v
+			out.subtype = 0
+			return out, true
+		}
+	}
+	return {}, false
+}
+
 value_coerce_into :: proc(v: Value, schema: ^Table_Schema, index: int) -> (Value, Error) {
 	column := &schema.columns[index]
 	// A value already of the column's kind, in its width, is what the whole

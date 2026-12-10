@@ -1750,8 +1750,12 @@ tx_insert_row :: proc(tx: ^Tx, name: string, values: []Value) -> (Row_Id, Error)
 		} else if v.kind == .Null && column.auto_increment {
 			v = value_int(writes.next_sequence)
 		}
-		coerced, coerce_err := value_coerce_into(v, &table.schema, i)
-		if coerce_err.kind != .None do return 0, coerce_err
+		coerced, fast := value_coerce_fast(v, &column)
+		if !fast {
+			coerce_err: Error
+			coerced, coerce_err = value_coerce_into(v, &table.schema, i)
+			if coerce_err.kind != .None do return 0, coerce_err
+		}
 		// SQLite's INTEGER PRIMARY KEY is the rowid: what its affinity cannot
 		// make an integer is refused, where another INTEGER column keeps it (a
 		// real key used to reach the file as a rowid nobody wrote).
@@ -1772,7 +1776,13 @@ tx_insert_row :: proc(tx: ^Tx, name: string, values: []Value) -> (Row_Id, Error)
 				writes.next_sequence = next
 			}
 		}
-		row_values[i] = value_clone(coerced, tx.alloc)
+		// A number owns nothing to copy.
+		#partial switch coerced.kind {
+		case .String, .Bytes, .Array, .Product:
+			row_values[i] = value_clone(coerced, tx.alloc)
+		case:
+			row_values[i] = coerced
+		}
 	}
 
 	has_triggers := tx_system_table_exists(tx, TRIGGER_TABLE, &tx.trigger_probe)
@@ -1918,12 +1928,22 @@ tx_update_row :: proc(tx: ^Tx, name: string, id: Row_Id, values: []Value) -> Err
 		} else if v.kind == .Null && column.auto_increment {
 			v = value_uint(u64(id))
 		}
-		coerced, coerce_err := value_coerce_into(v, &table.schema, i)
-		if coerce_err.kind != .None do return coerce_err
+		coerced, fast := value_coerce_fast(v, &column)
+		if !fast {
+			coerce_err: Error
+			coerced, coerce_err = value_coerce_into(v, &table.schema, i)
+			if coerce_err.kind != .None do return coerce_err
+		}
 		if i == pk_position && coerced.kind != .Int && coerced.kind != .Uint && coerced.kind != .Null {
 			return errf(.Invalid_Type, "datatype mismatch")
 		}
-		row_values[i] = value_clone(coerced, tx.alloc)
+		// A number owns nothing to copy.
+		#partial switch coerced.kind {
+		case .String, .Bytes, .Array, .Product:
+			row_values[i] = value_clone(coerced, tx.alloc)
+		case:
+			row_values[i] = coerced
+		}
 	}
 	// The BEFORE trigger runs first, as in SQLite: before the row's constraints
 	// are checked, so a row that then breaks one has had it run (DE-01).
