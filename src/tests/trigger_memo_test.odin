@@ -49,3 +49,31 @@ test_a_transaction_sees_the_triggers_it_creates_and_drops :: proc(t: ^testing.T)
 	exec(t, conn, "INSERT INTO t VALUES (6)")
 	testing.expect_value(t, heard(t, conn), 3)
 }
+
+// A transaction remembers which tables refer to a parent (phase 2), for the
+// catalog it read them at: a child table created after the answer was kept is
+// seen at once, and its foreign key holds.
+@(test)
+test_a_transaction_sees_the_foreign_keys_it_creates :: proc(t: ^testing.T) {
+	conn, err := db.embed_open(":memory:", {})
+	if !testing.expectf(t, db.error_ok(err), "open: %s", err.message) do return
+	defer db.embed_close(conn)
+	exec :: proc(conn: ^db.Embed_Conn, sql: string) -> db.Error_Kind {
+		run_err := db.embed_exec(conn, sql)
+		kind := run_err.kind
+		db.error_free(&run_err)
+		return kind
+	}
+	testing.expect_value(t, exec(conn, "CREATE TABLE p (id INT PRIMARY KEY, v INT)"), db.Error_Kind.None)
+	testing.expect_value(t, exec(conn, "INSERT INTO p VALUES (1, 0), (2, 0)"), db.Error_Kind.None)
+	testing.expect_value(t, exec(conn, "BEGIN"), db.Error_Kind.None)
+	// No table refers to p yet: the transaction keeps that answer.
+	testing.expect_value(t, exec(conn, "UPDATE p SET v = 1 WHERE id = 1"), db.Error_Kind.None)
+	testing.expect_value(t, exec(conn, "CREATE TABLE c (id INT PRIMARY KEY, p INT REFERENCES p (id))"), db.Error_Kind.None)
+	testing.expect_value(t, exec(conn, "INSERT INTO c VALUES (10, 1)"), db.Error_Kind.None)
+	testing.expect(t, exec(conn, "UPDATE p SET id = 5 WHERE id = 1") != .None)
+	testing.expect_value(t, exec(conn, "COMMIT"), db.Error_Kind.None)
+	// A later transaction reads the catalog again, the child included.
+	testing.expect(t, exec(conn, "UPDATE p SET id = 6 WHERE id = 1") != .None)
+	testing.expect_value(t, exec(conn, "UPDATE p SET id = 7 WHERE id = 2"), db.Error_Kind.None)
+}

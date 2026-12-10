@@ -97,6 +97,35 @@ fk_check_deferred :: proc(tx: ^Tx) -> Error {
 // fk_referencing lists the foreign keys of other tables that point at `parent`.
 @(private)
 fk_referencing :: proc(tx: ^Tx, parent: string, alloc: mem.Allocator) -> []Fk_Child {
+	// Every update and delete of a parent asks, and the answer walked every
+	// table of the store: the transaction remembers it for the catalog it read
+	// it at, as it remembers the triggers (phase 2). A transaction that changed
+	// the catalog asks again each time.
+	generation, holds := tx_catalog_generation(tx)
+	if holds {
+		for memo in tx.fk_memo {
+			if memo.generation == generation && memo.parent == parent do return memo.children
+		}
+	}
+	children := fk_referencing_walk(tx, parent, holds ? tx.alloc : alloc)
+	if holds && len(tx.fk_memo) < FK_MEMO_SIZE {
+		if tx.fk_memo == nil do tx.fk_memo = make([dynamic]Fk_Memo, 0, 4, tx.alloc)
+		append(&tx.fk_memo, Fk_Memo{parent = strings.clone(parent, tx.alloc), generation = generation, children = children})
+	}
+	return children
+}
+
+FK_MEMO_SIZE :: 16
+
+// Fk_Memo is one answer of fk_referencing a transaction keeps.
+Fk_Memo :: struct {
+	parent:     string,
+	generation: u64,
+	children:   []Fk_Child,
+}
+
+@(private)
+fk_referencing_walk :: proc(tx: ^Tx, parent: string, alloc: mem.Allocator) -> []Fk_Child {
 	out := make([dynamic]Fk_Child, 0, 4, alloc)
 	for name, table in tx.store.tables {
 		if tx.state.dropped[name] do continue

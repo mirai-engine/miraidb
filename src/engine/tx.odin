@@ -171,6 +171,9 @@ Tx :: struct {
 	// trigger_memo is what trigger_list answered in this transaction, by
 	// table, event, timing and catalog generation (trigger.odin).
 	trigger_memo:        [dynamic]Trigger_Memo,
+	// fk_memo is what fk_referencing answered in this transaction, by parent
+	// table and catalog generation (foreign.odin).
+	fk_memo:             [dynamic]Fk_Memo,
 	// insert_name, insert_table and insert_writes are the table the last insert
 	// or update resolved and its staging record: a statement that writes many
 	// rows names one table, and resolving it went through six maps keyed by name
