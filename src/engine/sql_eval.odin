@@ -549,11 +549,13 @@ eval_binary :: proc(
 			return array_concat(left, right)
 		}
 		// Under SQLite's rules a real reads `1.0`, a blob its bytes.
+		left_text, right_text: string
 		if sqlite_rules_on() {
-			return value_string(strings.concatenate({sqlite_cast(left, "TEXT").s, sqlite_cast(right, "TEXT").s})), ERROR_NONE
+			left_text, right_text = sqlite_cast(left, "TEXT").s, sqlite_cast(right, "TEXT").s
+		} else {
+			left_text, right_text = value_to_text(left), value_to_text(right)
 		}
-		left_text := value_to_text(left)
-		right_text := value_to_text(right)
+		if len(left_text) + len(right_text) > sql_max_length() do return {}, sql_too_big()
 		return value_string(strings.concatenate({left_text, right_text})), ERROR_NONE
 	case .Add, .Sub, .Mul, .Div, .Mod:
 		return eval_arithmetic(op, left, right)

@@ -454,6 +454,10 @@ eval_call_builtin :: proc(ctx: ^Eval_Ctx, call: Call_Expr, lowered: string, disp
 		for arg in args {
 			if arg.kind != .String do return {}, errf(.Invalid_Type, "replace() expects text")
 		}
+		if len(args[1].s) > 0 && len(args[2].s) > len(args[1].s) {
+			grown := len(args[0].s) + strings.count(args[0].s, args[1].s) * (len(args[2].s) - len(args[1].s))
+			if grown > sql_max_length() do return {}, sql_too_big()
+		}
 		replaced, _ := strings.replace_all(args[0].s, args[1].s, args[2].s)
 		return value_string(replaced), ERROR_NONE
 	case "concat":
@@ -462,6 +466,7 @@ eval_call_builtin :: proc(ctx: ^Eval_Ctx, call: Call_Expr, lowered: string, disp
 		for arg in args {
 			if arg.kind == .Null do continue
 			strings.write_string(&builder, value_format(arg, context.temp_allocator))
+			if strings.builder_len(builder) > sql_max_length() do return {}, sql_too_big()
 		}
 		return value_string(strings.clone(strings.to_string(builder))), ERROR_NONE
 	case "sign":
@@ -790,10 +795,15 @@ eval_call_builtin :: proc(ctx: ^Eval_Ctx, call: Call_Expr, lowered: string, disp
 		if args[0].kind == .Null do return value_null(), ERROR_NONE
 		size, ok := value_to_i64(args[0])
 		if !ok do return {}, errf(.Invalid_Type, "%s() expects an integer", call.name)
-		if size < 0 do return value_null(), ERROR_NONE
-		if size > 1 << 20 do size = 1 << 20
+		// As in SQLite: zeroblob of less than nothing is empty, randomblob makes
+		// at least one byte, and past the length limit is "too big". Clamping at
+		// 1 MiB answered a shorter blob than the one asked for (AUDIT-14 R-12).
+		random := strings.equal_fold(call.name, "randomblob")
+		if size < 0 do size = 0
+		if random && size < 1 do size = 1
+		if size > i64(sql_max_length()) do return {}, sql_too_big()
 		buffer := make([]u8, int(size), context.allocator)
-		if strings.equal_fold(call.name, "randomblob") {
+		if random {
 			for i in 0 ..< len(buffer) do buffer[i] = u8(rng_next())
 		}
 		return value_bytes(buffer), ERROR_NONE
@@ -815,6 +825,7 @@ eval_call_builtin :: proc(ctx: ^Eval_Ctx, call: Call_Expr, lowered: string, disp
 			strings.write_string(&builder, piece)
 			delete(piece)
 			first = false
+			if strings.builder_len(builder) > sql_max_length() do return {}, sql_too_big()
 		}
 		return value_string(strings.clone(strings.to_string(builder))), ERROR_NONE
 	case "like":
@@ -1265,6 +1276,7 @@ eval_aggregate_named :: proc(ctx: ^Eval_Ctx, call: Call_Expr, name: string, buil
 			strings.write_string(&builder, piece)
 			delete(piece)
 			seen_any = true
+			if strings.builder_len(builder) > sql_max_length() do return {}, sql_too_big()
 		}
 		if !seen_any do return value_null(), ERROR_NONE
 		return value_string(strings.clone(strings.to_string(builder))), ERROR_NONE

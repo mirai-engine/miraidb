@@ -25,6 +25,33 @@ import "core:strings"
 // PRINTF_LIMIT is the longest text a format makes (SQLITE_MAX_LENGTH).
 PRINTF_LIMIT :: 1_000_000_000
 
+// sql_length_limit lowers the longest string or blob a statement may make on
+// this thread, as sqlite3_limit(SQLITE_LIMIT_LENGTH) lowers it for a
+// connection; zero is SQLite's default, PRINTF_LIMIT. Every function that
+// grows a value checks it before it builds the value, so text that doubles
+// itself in a recursive query stops with "string or blob too big" instead of
+// taking the machine's memory (AUDIT-14 R-11).
+@(thread_local)
+sql_length_limit: int
+
+// sql_max_length is the longest string or blob this thread may make.
+sql_max_length :: proc() -> int {
+	return sql_length_limit > 0 ? min(sql_length_limit, PRINTF_LIMIT) : PRINTF_LIMIT
+}
+
+// sql_set_max_length sets this thread's limit (zero restores the default) and
+// answers the one it replaces.
+sql_set_max_length :: proc(n: int) -> int {
+	previous := sql_max_length()
+	sql_length_limit = max(n, 0)
+	return previous
+}
+
+// sql_too_big is SQLite's error for a value past the limit.
+sql_too_big :: proc() -> Error {
+	return errf(.Invalid_Argument, "string or blob too big")
+}
+
 // Printf_Out is the text a format appends to. too_big is set, and the text
 // emptied, once it would pass the limit; nothing is appended after that.
 Printf_Out :: struct {
@@ -57,7 +84,7 @@ Printf_Args :: struct {
 @(private)
 printf_room :: proc(s: ^Printf_Out, n: int) -> bool {
 	if s.too_big do return false
-	if n < 0 || len(s.text) + n > PRINTF_LIMIT {
+	if n < 0 || len(s.text) + n > sql_max_length() {
 		s.too_big = true
 		clear(&s.text)
 		return false

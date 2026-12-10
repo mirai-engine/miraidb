@@ -176,7 +176,7 @@ the gaps are named rather than left to be discovered.
   `linux_arm64` and `darwin_arm64`. The POSIX lock is the reason it is checked:
   it carried a missing `core:sys/posix` import and two wrong integer types until
   this round, so the code that a Linux build would run had never been compiled.
-- 594 integration tests covering CRUD, recovery, constraints, transactions,
+- 595 integration tests covering CRUD, recovery, constraints, transactions,
   aggregates, indexes, joins, window functions, triggers, bind parameters,
   snapshots, compaction, migrations, reducers, subscriptions, the scheduler,
   the SQLite reader and writer, the C ABI facade and idempotency.
@@ -389,6 +389,9 @@ than 1000 bytes cannot be indexed and the insert says so.
   subqueries, derived tables), a compound has at most 500 terms
   (`MAX_COMPOUND_TERMS`, SQLite's), and a stored value nests 64 levels
   (`MAX_VALUE_DEPTH`): each used to overflow the stack (AUDIT-14 R-6, R-9). A
+  string or blob is at most 10^9 bytes, SQLite's `SQLITE_MAX_LENGTH`: `||`,
+  `replace`, `concat`, `group_concat`, `printf`, `zeroblob` and `randomblob`
+  answer "string or blob too big" before building a longer one (R-11). A
   statement without `LIMIT`/`OFFSET` stops producing rows as soon as it passes
   `max_rows_per_query` instead of refusing after the result exists. What is left:
   a join still builds its intermediate before the projection sees it, `LIMIT` is
