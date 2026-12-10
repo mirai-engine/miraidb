@@ -1408,63 +1408,71 @@ eval_aggregate_named :: proc(ctx: ^Eval_Ctx, call: Call_Expr, name: string, buil
 }
 
 // glob_match implements SQLite's GLOB: case sensitive, * matches any run, ?
-// matches one character and [...] is a character class (^ negates it).
+// matches one character and [...] is a character class (^ negates it, a ]
+// first in it is a member, and a class that never closes matches nothing).
+//
+// It walks once with no recursion, going back only to the last * on a
+// mismatch: a * before it can only have taken less, which the later one
+// covers. The recursive matcher tried every split for every *, so 40
+// characters against `*a*a*a*a*a*a*a*a*b` took 19 s, and 10 000 stars
+// overflowed the stack (AUDIT-14 R-10).
 glob_match :: proc(text, pattern: string) -> bool {
-	return glob_here(text, pattern)
-}
-
-@(private)
-glob_here :: proc(text_in, pattern_in: string) -> bool {
-	text := text_in
-	pattern := pattern_in
-	for len(pattern) > 0 {
-		switch pattern[0] {
-		case '*':
-			for len(pattern) > 0 && pattern[0] == '*' {
-				pattern = pattern[1:]
-			}
-			if len(pattern) == 0 do return true
-			for i in 0 ..= len(text) {
-				if glob_here(text[i:], pattern) do return true
-			}
-			return false
-		case '?':
-			if len(text) == 0 do return false
-			text = text[1:]
-			pattern = pattern[1:]
-		case '[':
-			if len(text) == 0 do return false
-			closing := strings.index_byte(pattern, ']')
-			if closing < 0 {
-				if text[0] != '[' do return false
-				text = text[1:]
-				pattern = pattern[1:]
+	t, p := 0, 0
+	star_p, star_t := -1, 0
+	for t < len(text) {
+		if p < len(pattern) {
+			if pattern[p] == '*' {
+				for p < len(pattern) && pattern[p] == '*' do p += 1
+				if p == len(pattern) do return true
+				star_p, star_t = p, t
 				continue
 			}
-			body := pattern[1:closing]
-			negate := len(body) > 0 && body[0] == '^'
-			if negate do body = body[1:]
-			member := false
-			i := 0
-			for i < len(body) {
-				if i + 2 < len(body) && body[i + 1] == '-' {
-					if text[0] >= body[i] && text[0] <= body[i + 2] do member = true
-					i += 3
-				} else {
-					if text[0] == body[i] do member = true
-					i += 1
-				}
+			if matched, next := glob_one(text[t], pattern, p); matched {
+				t += 1
+				p = next
+				continue
 			}
-			if member == negate do return false
-			text = text[1:]
-			pattern = pattern[closing + 1:]
-		case:
-			if len(text) == 0 || text[0] != pattern[0] do return false
-			text = text[1:]
-			pattern = pattern[1:]
 		}
+		if star_p < 0 do return false
+		star_t += 1
+		t, p = star_t, star_p
 	}
-	return len(text) == 0
+	for p < len(pattern) && pattern[p] == '*' do p += 1
+	return p == len(pattern)
+}
+
+// glob_one matches one character of the text against the pattern element at
+// `p` (a literal, ? or a class) and answers where the next element starts.
+@(private)
+glob_one :: proc(c: u8, pattern: string, p: int) -> (bool, int) {
+	switch pattern[p] {
+	case '?':
+		return true, p + 1
+	case '[':
+		start := p + 1
+		negate := start < len(pattern) && pattern[start] == '^'
+		if negate do start += 1
+		// A ] right after the opening (or the ^) is a member, not the end.
+		search := start
+		if search < len(pattern) && pattern[search] == ']' do search += 1
+		offset := strings.index_byte(pattern[search:], ']')
+		if offset < 0 do return false, p + 1
+		closing := search + offset
+		body := pattern[start:closing]
+		member := false
+		i := 0
+		for i < len(body) {
+			if i + 2 < len(body) && body[i + 1] == '-' {
+				if c >= body[i] && c <= body[i + 2] do member = true
+				i += 3
+			} else {
+				if c == body[i] do member = true
+				i += 1
+			}
+		}
+		return member != negate, closing + 1
+	}
+	return c == pattern[p], p + 1
 }
 
 // like_match implements SQL LIKE with % and _, an optional escape character,
