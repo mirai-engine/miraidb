@@ -127,6 +127,11 @@ Store :: struct {
 	// are its session's (Session.registry). They live in this process, not in
 	// the log: a reopen starts without them.
 	registry:      Registry,
+	// commit_ops is the buffer a commit lists its ops in, kept from commit to
+	// commit (tx_commit); commit_ops_busy marks it taken, so a commit inside
+	// another makes its own.
+	commit_ops:      [dynamic]Store_Op,
+	commit_ops_busy: bool,
 	// statement_cache keeps the parse of the queries run by their text
 	// (sql_execute), up to STATEMENT_CACHE_SIZE, behind statement_cache_mutex.
 	statement_cache:       map[string]Statement_Entry,
@@ -572,6 +577,7 @@ store_close :: proc(store: ^Store) {
 	delete(store.sqlite_mirror)
 	session_destroy(&store.default_session)
 	statement_cache_clear(store)
+	delete(store.commit_ops)
 	tree_cache_clear(store)
 	trigger_lists_clear(store)
 	registry_destroy(&store.registry)

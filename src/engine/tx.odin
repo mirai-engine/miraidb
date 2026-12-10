@@ -2584,8 +2584,25 @@ tx_commit :: proc(tx: ^Tx) -> Error {
 		}
 	}
 	started_us := now_microseconds()
-	ops := tx_build_ops(tx)
-	defer delete(ops)
+	// The ops go in the store's buffer, kept from commit to commit: a 256-row
+	// write made and zeroed 62 KB of them each time, 25 us of its commit
+	// (phase 2). A commit inside another (a hook's) makes its own.
+	store_ops := tx.store
+	reuse := !store_ops.commit_ops_busy
+	ops: []Store_Op
+	if reuse {
+		store_ops.commit_ops_busy = true
+		ops = tx_build_ops(tx, &store_ops.commit_ops)
+	} else {
+		ops = tx_build_ops(tx)
+	}
+	defer {
+		if reuse {
+			store_ops.commit_ops_busy = false
+		} else {
+			delete(ops)
+		}
+	}
 	// A commit hook may turn the commit of a transaction that changed something
 	// into a rollback, which SQLite reports as a failed constraint.
 	if (len(ops) > 0 || tx.wrote) && tx_session(tx).hooks.commit != nil && tx_session(tx).hooks.commit(tx_session(tx).hooks.commit_ctx) {
@@ -2870,14 +2887,25 @@ commit_changes_durable :: proc(changes: ^Commit_Changes, alloc: mem.Allocator) -
 }
 
 @(private)
-tx_build_ops :: proc(tx: ^Tx) -> []Store_Op {
+tx_build_ops :: proc(tx: ^Tx, buffer: ^[dynamic]Store_Op = nil) -> []Store_Op {
 	// An op is 240 bytes; the array is sized once, for every op the commit has,
 	// instead of doubling its way there and being copied again at the end.
 	count := len(tx.state.dropped) + len(tx.state.created) + len(tx.state.altered) + len(tx.state.index_ops)
 	for _, writes in tx.state.writes {
 		count += len(writes.deletes) + len(writes.updates) + srows_len(&writes.inserts) + 1
 	}
-	ops := make([dynamic]Store_Op, 0, count)
+	ops: [dynamic]Store_Op
+	if buffer != nil {
+		// The buffer is the store's, whatever the context of the commit that
+		// grows it: made on the first commit with the store's allocator.
+		if buffer.allocator.procedure == nil do buffer^ = make([dynamic]Store_Op, 0, max(count, 64), tx.store.alloc)
+		clear(buffer)
+		reserve(buffer, count)
+		ops = buffer^
+	} else {
+		ops = make([dynamic]Store_Op, 0, count)
+	}
+	defer if buffer != nil do buffer^ = ops
 	// Drops go first: a table this transaction dropped and created again is
 	// applied in that order, on replay and at commit alike. Each kind goes in
 	// name order, as the alters do: in the order of the map, two stores that ran
