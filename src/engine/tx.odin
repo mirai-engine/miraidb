@@ -1299,8 +1299,10 @@ tx_writes :: proc(tx: ^Tx, name: string, table: ^Table) -> ^Table_Writes {
 	writes := new(Table_Writes)
 	// Sized for a statement that writes a batch (Staged_Rows).
 	srows_init(&writes.inserts, 64)
-	writes.updates = make(map[Row_Id][]Value)
-	writes.deletes = make(map[Row_Id]bool)
+	// Sized like the inserts: a map grown from nothing rehashed its way to a
+	// 256-row update's size, a third of what staging one row cost (phase 2).
+	writes.updates = make(map[Row_Id][]Value, 64)
+	writes.deletes = make(map[Row_Id]bool, 64)
 	writes.unique_keys = make(map[string]Row_Id, 64)
 	staged_ints_init(&writes.unique_ints)
 	writes.next_row_id = table.next_row_id
