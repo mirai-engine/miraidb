@@ -1349,14 +1349,13 @@ store_discard_pages :: proc(store: ^Store) -> Error {
 // whole state.
 @(private)
 store_open_trusted :: proc(store: ^Store) -> (ok: bool, err: Error) {
-	log_path := store_log_path(store.path)
-	defer delete(log_path)
-	last, found := log_index_last(log_path)
-	if !found || last == 0 do return false, ERROR_NONE
 	seq, entries, valid := catalog_read(store)
 	if !valid do return false, ERROR_NONE
 	defer catalog_entries_destroy(entries)
-	if seq != last do return false, ERROR_NONE
+	// The catalog is current only if the log ends with its commit: any record
+	// after it is a commit the pages may not hold, and the replay applies it.
+	if seq == 0 || !log_ends_at(store.path, seq) do return false, ERROR_NONE
+	last := seq
 	opened := make([dynamic]^Table, 0, len(entries))
 	defer {
 		if !ok {

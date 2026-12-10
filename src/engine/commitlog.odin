@@ -590,34 +590,6 @@ log_index_close :: proc(log: ^Commit_Log) {
 	log.index_file = nil
 }
 
-// log_index_last returns the highest sequence the sidecar names, which is the
-// sequence of the last record in the log. It is derived data: a missing or
-// unreadable index reports found = false, and the caller replays instead.
-log_index_last :: proc(log_path: string) -> (seq: u64, found: bool) {
-	index_path := log_index_path(log_path)
-	defer delete(index_path)
-	file, open_err := os.open(index_path, {.Read})
-	if open_err != nil do return 0, false
-	defer os.close(file)
-	header: [LOG_INDEX_HEADER_LEN]u8
-	n, read_err := os.read(file, header[:])
-	if read_err != nil || n != LOG_INDEX_HEADER_LEN do return 0, false
-	if string(header[:8]) != LOG_INDEX_MAGIC do return 0, false
-	if get_u32_le(header[8:12]) != LOG_VERSION do return 0, false
-	if get_u32_le(header[12:16]) != LOG_INDEX_ENTRY_LEN do return 0, false
-	size, size_err := os.file_size(file)
-	entries := (size - LOG_INDEX_HEADER_LEN) / LOG_INDEX_ENTRY_LEN
-	if size_err != nil || entries <= 0 do return 0, false
-	// The sidecar is append-only, so the last entry is the last record.
-	if _, seek_err := os.seek(file, size - LOG_INDEX_ENTRY_LEN, .Start); seek_err != nil {
-		return 0, false
-	}
-	entry: [LOG_INDEX_ENTRY_LEN]u8
-	got, entry_err := os.read(file, entry[:])
-	if entry_err != nil || got != LOG_INDEX_ENTRY_LEN do return 0, false
-	return get_u64_le(entry[0:8]), true
-}
-
 // log_index_ensure creates the sidecar for a log that predates it, or whose
 // index was removed. It is a best-effort cache rebuild.
 @(private)
@@ -670,6 +642,34 @@ log_index_lookup :: proc(log_path: string, seq: u64) -> (offset: i64, found: boo
 			return i64(get_u64_le(entry[8:16])), true
 		}
 	}
+}
+
+// log_ends_at reports whether the log of the database at `db_path` ends with
+// the record of commit `seq`, and holds nothing after it: the last segment's
+// sidecar names where that record starts, and the file must end where it
+// does. A sidecar is a cache written after the record and never synced, so
+// its last entry is not the end of the log: an open that trusted it skipped
+// the commits of every later segment, and of a record whose entry a crash
+// did not let it write (AUDIT-14 D-3).
+log_ends_at :: proc(db_path: string, seq: u64) -> bool {
+	path := log_segment_path(db_path, log_last_segment_index(db_path))
+	defer delete(path)
+	file, open_err := os.open(path, {.Read})
+	if open_err != nil do return false
+	defer os.close(file)
+	size, size_err := os.file_size(file)
+	if size_err != nil do return false
+	header: [LOG_HEADER_LEN]u8
+	if n, read_err := os.read(file, header[:]); read_err != nil || n != LOG_HEADER_LEN do return false
+	// A segment with no record yet ends at the commit its header follows.
+	if size == LOG_HEADER_LEN do return get_u64_le(header[16:24]) == seq
+	offset, found := log_index_lookup(path, seq)
+	if !found do return false
+	if _, seek_err := os.seek(file, offset, .Start); seek_err != nil do return false
+	record: [LOG_RECORD_HEADER_LEN]u8
+	if n, read_err := os.read(file, record[:]); read_err != nil || n != LOG_RECORD_HEADER_LEN do return false
+	if get_u64_le(record[8:16]) != seq do return false
+	return offset + LOG_RECORD_HEADER_LEN + i64(get_u32_le(record[0:4])) == size
 }
 
 @(private)

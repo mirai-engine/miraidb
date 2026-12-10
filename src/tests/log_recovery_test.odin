@@ -99,3 +99,68 @@ test_damage_before_the_last_segment_fails_the_open :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, size_of(last), last_size)
 }
+
+// copy_files copies a database directory, its table files included, as a crash leaves
+// them: what the open store wrote is there, what it would write at close is
+// not.
+@(private = "file")
+copy_files :: proc(t: ^testing.T, from, to: string) {
+	db.remove_tree(to)
+	testing.expect(t, os.make_directory(to) == nil, "make the copy's directory")
+	entries, read_err := os.read_all_directory_by_path(from, context.allocator)
+	if !testing.expectf(t, read_err == nil, "list %s: %v", from, read_err) do return
+	defer os.file_info_slice_delete(entries, context.allocator)
+	for entry in entries {
+		source := fmt.tprintf("%s/%s", from, entry.name)
+		if entry.type == .Directory {
+			copy_files(t, source, fmt.tprintf("%s/%s", to, entry.name))
+			continue
+		}
+		data, data_err := os.read_entire_file(source, context.allocator)
+		if !testing.expectf(t, data_err == nil, "read %s: %v", source, data_err) do continue
+		testing.expect(t, os.write_entire_file(fmt.tprintf("%s/%s", to, entry.name), data) == nil, "copy a file")
+		delete(data)
+	}
+}
+
+// A paged database whose last session rotated to a new segment and crashed
+// before its close opens with every commit that session acknowledged. The
+// catalog names the commit of the clean close before it; the log goes past
+// it, so the open replays (D-3).
+@(test)
+test_a_crash_after_a_rotation_keeps_the_acknowledged_commits :: proc(t: ^testing.T) {
+	path := "_test_trusted_rotation"
+	crashed := "_test_trusted_rotation_crash"
+	db.remove_tree(path)
+	defer db.remove_tree(path)
+	defer db.remove_tree(crashed)
+	options := db.Store_Options{persistent = true, create = true, durable = true, paged_tables = true, log_segment_bytes = 64 << 10}
+	store, err := db.store_open(path, options)
+	if !testing.expectf(t, err.kind == .None, "create: %s", err.message) do return
+	run_done(t, store, "CREATE TABLE t (id INTEGER PRIMARY KEY, pad TEXT)")
+	first := 0
+	for store.log.size < 64 << 10 {
+		first += 1
+		run_done(t, store, fmt.tprintf("INSERT INTO t VALUES (%d, printf('%%.200c', 'x'))", first))
+	}
+	db.store_close(store)
+
+	options.create = false
+	store, err = db.store_open(path, options)
+	if !testing.expectf(t, err.kind == .None, "reopen: %s", err.message) do return
+	for i in 1 ..= 50 do run_done(t, store, fmt.tprintf("INSERT INTO t VALUES (%d, 'acked')", 100000 + i))
+	testing.expect(t, store.log.segment > 0, "the 50 commits rotate to a new segment")
+	copy_files(t, path, crashed)
+	db.store_close(store)
+
+	for round in 0 ..< 2 {
+		reopened, reopen_err := db.store_open(crashed, options)
+		if !testing.expectf(t, reopen_err.kind == .None, "round %d: open the crashed copy: %s", round, reopen_err.message) do return
+		testing.expect_value(t, scalar(t, reopened, "SELECT count(*) FROM t WHERE id > 100000").i, i64(50 + round))
+		testing.expect_value(t, scalar(t, reopened, "SELECT count(*) FROM t").i, i64(first + 50 + round))
+		// A commit after the open gets a sequence of its own, and the next
+		// open keeps it.
+		run_done(t, reopened, fmt.tprintf("INSERT INTO t VALUES (%d, 'after')", 200000 + round))
+		db.store_close(reopened)
+	}
+}
