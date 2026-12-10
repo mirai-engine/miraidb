@@ -494,6 +494,14 @@ sqlite_page :: proc(file: ^Sqlite_File, page_no: u32) -> []u8 {
 	return file.data[offset:end]
 }
 
+// sqlite_page_count is the number of pages the database has: the file's, or
+// the last commit's of its write-ahead log.
+@(private)
+sqlite_page_count :: proc(file: ^Sqlite_File) -> int {
+	count := len(file.data) / max(int(file.page_size), 1)
+	return max(count, int(file.wal_committed))
+}
+
 // sqlite_payload copies a cell payload, following the overflow chain.
 @(private)
 sqlite_payload :: proc(
@@ -505,8 +513,12 @@ sqlite_payload :: proc(
 	alloc: mem.Allocator,
 	pages: ^[dynamic]u32 = nil,
 ) -> ([]u8, bool) {
+	// The length is the file's word: one past what every page of the file
+	// could hold is damage, not an allocation to try (AUDIT-14 R-2, R-3).
+	pages_count := sqlite_page_count(file)
+	if payload_len < 0 || payload_len > pages_count * int(file.usable) do return nil, false
 	local := sqlite_local_size(payload_len, int(file.usable), table_leaf)
-	if at + local > len(cell) do return nil, false
+	if local < 0 || at + local > len(cell) do return nil, false
 	payload := make([]u8, payload_len, alloc)
 	copy(payload[:local], cell[at:at + local])
 	if local < payload_len {
@@ -514,17 +526,30 @@ sqlite_payload :: proc(
 		if at + local + 4 > len(cell) do return nil, false
 		next := sqlite_be32(cell, at + local)
 		written := local
+		// A chain longer than the file has pages goes round a cycle.
+		steps := 0
 		for next != 0 && written < payload_len {
+			steps += 1
+			if steps > pages_count || int(next) > pages_count {
+				delete(payload, alloc)
+				return nil, false
+			}
 			if pages != nil do append(pages, next)
 			page := sqlite_page(file, next)
-			if len(page) < 4 do return nil, false
+			if len(page) < 4 {
+				delete(payload, alloc)
+				return nil, false
+			}
 			next = sqlite_be32(page, 0)
 			available := len(page) - 4
 			take := min(available, payload_len - written)
 			copy(payload[written:written + take], page[4:4 + take])
 			written += take
 		}
-		if written != payload_len do return nil, false
+		if written != payload_len {
+			delete(payload, alloc)
+			return nil, false
+		}
 	}
 	return payload, true
 }
@@ -532,7 +557,10 @@ sqlite_payload :: proc(
 // sqlite_record decodes one record payload into values.
 sqlite_record :: proc(payload: []u8, alloc: mem.Allocator) -> ([]Value, bool) {
 	header_len, header_size := sqlite_varint(payload, 0)
-	if header_size == 0 || int(header_len) > len(payload) || int(header_len) < header_size do return nil, false
+	// Lengths are compared before they become an int: a nine-byte varint
+	// wraps to a negative one, which passed the bound and sliced past the
+	// payload (AUDIT-14 R-1).
+	if header_size == 0 || header_len > u64(len(payload)) || int(header_len) < header_size do return nil, false
 	types := make([dynamic]u64, 0, 8, alloc)
 	defer delete(types)
 	at := header_size
@@ -570,14 +598,24 @@ sqlite_record :: proc(payload: []u8, alloc: mem.Allocator) -> ([]Value, bool) {
 		case serial == 9:
 			values[i] = value_int(1)
 			continue
-		case serial >= 12 && serial % 2 == 0:
-			kind = .Bytes; width = int((serial - 12) / 2)
-		case serial >= 13:
-			kind = .String; width = int((serial - 13) / 2)
+		case serial >= 12:
+			if (serial - 12) / 2 > u64(len(payload)) {
+				for value in values[:i] do value_deep_free(value, alloc)
+				delete(values, alloc)
+				return nil, false
+			}
+			kind = serial % 2 == 0 ? .Bytes : .String
+			width = int((serial - 12) / 2)
 		case:
+			for value in values[:i] do value_deep_free(value, alloc)
+			delete(values, alloc)
 			return nil, false
 		}
-		if body + width > len(payload) do return nil, false
+		if width > len(payload) - body {
+			for value in values[:i] do value_deep_free(value, alloc)
+			delete(values, alloc)
+			return nil, false
+		}
 		#partial switch kind {
 		case .Int:
 			values[i] = value_int(sqlite_read_signed(payload, body, width))
@@ -613,7 +651,28 @@ sqlite_walk :: proc(
 	depth: int,
 	pages: ^[dynamic]u32 = nil,
 ) -> bool {
+	// A page is in one tree once. A tree whose pointers meet again (a cycle,
+	// or one page every interior cell names) is damage: walked as a tree it
+	// made millions of rows out of a few pages (AUDIT-14 R-4).
+	seen := make(map[u32]struct{}, 16, file.alloc)
+	defer delete(seen)
+	return sqlite_walk_pages(file, page_no, table, visit, user, depth, pages, &seen)
+}
+
+@(private)
+sqlite_walk_pages :: proc(
+	file: ^Sqlite_File,
+	page_no: u32,
+	table: bool,
+	visit: proc(user: rawptr, rowid: i64, payload: []u8) -> bool,
+	user: rawptr,
+	depth: int,
+	pages: ^[dynamic]u32,
+	seen: ^map[u32]struct{},
+) -> bool {
 	if depth > 64 do return false
+	if page_no in seen^ do return false
+	seen[page_no] = {}
 	if pages != nil do append(pages, page_no)
 	page := sqlite_page(file, page_no)
 	if len(page) < 8 do return false
@@ -635,7 +694,7 @@ sqlite_walk :: proc(
 			pointer := int(sqlite_be16(page, at))
 			if pointer + 4 > len(page) do return false
 			child := sqlite_be32(page, pointer)
-			if !sqlite_walk(file, child, table, visit, user, depth + 1, pages) do return false
+			if !sqlite_walk_pages(file, child, table, visit, user, depth + 1, pages, seen) do return false
 			if page_type == 2 {
 				cell := page[pointer + 4:]
 				payload_len, size := sqlite_varint(cell, 0)
@@ -649,7 +708,7 @@ sqlite_walk :: proc(
 		}
 		right := sqlite_be32(page, base + 8)
 		if right != 0 {
-			if !sqlite_walk(file, right, table, visit, user, depth + 1, pages) do return false
+			if !sqlite_walk_pages(file, right, table, visit, user, depth + 1, pages, seen) do return false
 		}
 		return true
 	}
@@ -697,7 +756,9 @@ Sqlite_Master_Ctx :: struct {
 sqlite_master_visit :: proc(user: rawptr, rowid: i64, payload: []u8) -> bool {
 	ctx := cast(^Sqlite_Master_Ctx)user
 	values, ok := sqlite_record(payload, ctx.file.alloc)
-	if !ok do return true
+	// A schema row that does not decode is a damaged schema, as SQLite reads
+	// it: skipping it opened the file without the table it names.
+	if !ok do return false
 	// What is kept below is cloned; the decoded row is this call's.
 	defer {
 		for value in values do value_deep_free(value, ctx.file.alloc)
@@ -1220,7 +1281,9 @@ sqlite_table_rows :: proc(file: ^Sqlite_File, table: ^Sqlite_Table, alloc: mem.A
 	visit := proc(user: rawptr, rowid: i64, payload: []u8) -> bool {
 		ctx := cast(^Ctx)user
 		values, ok := sqlite_record(payload, ctx.alloc)
-		if !ok do return true
+		// A row that does not decode is damage: skipping it answered a count
+		// without it, where SQLite reports the file malformed.
+		if !ok do return false
 		if ctx.table.without_rowid {
 			// A WITHOUT ROWID record holds the key first: the columns go back
 			// to the order the table declares them.
@@ -1243,6 +1306,11 @@ sqlite_table_rows :: proc(file: ^Sqlite_File, table: ^Sqlite_Table, alloc: mem.A
 		return true
 	}
 	if !sqlite_walk(file, table.root_page, !table.without_rowid, visit, &ctx, 0) {
+		for row in rows {
+			for value in row do value_deep_free(value, alloc)
+			delete(row, alloc)
+		}
+		delete(rows)
 		return nil, errf(.Corrupt_Log, "table %s has a malformed b-tree", table.name)
 	}
 	return rows[:], ERROR_NONE
