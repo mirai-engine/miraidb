@@ -49,6 +49,15 @@ pg_append :: proc(out: ^[dynamic]u8, message: []u8) {
 	delete(message)
 }
 
+// pg_out_fail ends a message with an error in the response being built, which
+// the caller returns: answering with a separate error left that response
+// unfreed, and the error not marking the extended-query session to skip to
+// the next Sync, as PostgreSQL does after one.
+pg_out_fail :: proc(out: ^[dynamic]u8, message: []u8) -> []u8 {
+	pg_append(out, message)
+	return out[:]
+}
+
 // pg_message wraps a body with its type byte and big-endian length.
 @(private)
 pg_message :: proc(kind: u8, body: []u8) -> []u8 {
@@ -1037,10 +1046,10 @@ pg_handle_session_message_in :: proc(
 	switch data[0] {
 	case 'P':
 		name, consumed := pg_read_cstring(body)
-		if consumed == 0 do return pg_error_response("bad Parse"), true
+		if consumed == 0 do return pg_out_fail(&out, pg_error_response("bad Parse")), true
 		rest := body[consumed:]
 		sql, sql_consumed := pg_read_cstring(rest)
-		if sql_consumed == 0 do return pg_error_response("bad Parse"), true
+		if sql_consumed == 0 do return pg_out_fail(&out, pg_error_response("bad Parse")), true
 		if existing, found := session.statements[name]; found {
 			delete(existing.sql)
 			delete(existing.param_types)
@@ -1051,7 +1060,13 @@ pg_handle_session_message_in :: proc(
 			delete(stored_key)
 		}
 		types_rest := rest[sql_consumed:]
+		// Every count a client sends is checked against the bytes after it,
+		// as PostgreSQL checks them: a negative or too large one sliced past
+		// the message and stopped the server (AUDIT-14 R-7).
 		param_count := int(pg_get_i16(types_rest, 0))
+		if len(types_rest) < 2 || param_count < 0 || 2 + param_count * 4 > len(types_rest) {
+			return pg_out_fail(&out, pg_error_response("bad Parse: parameter types")), true
+		}
 		param_types := make([]u32, param_count)
 		for i in 0 ..< param_count {
 			param_types[i] = u32(pg_get_i32(types_rest, 2 + i * 4))
@@ -1063,10 +1078,10 @@ pg_handle_session_message_in :: proc(
 		pg_append(&out, pg_parse_complete())
 	case 'B':
 		portal_name, consumed := pg_read_cstring(body)
-		if consumed == 0 do return pg_error_response("bad Bind"), true
+		if consumed == 0 do return pg_out_fail(&out, pg_error_response("bad Bind")), true
 		rest := body[consumed:]
 		statement_name, statement_consumed := pg_read_cstring(rest)
-		if statement_consumed == 0 do return pg_error_response("bad Bind"), true
+		if statement_consumed == 0 do return pg_out_fail(&out, pg_error_response("bad Bind")), true
 		statement, found := session.statements[statement_name]
 		if !found {
 			pg_append(&out, pg_error_response(fmt.tprintf("unknown statement %s", statement_name)))
@@ -1074,34 +1089,45 @@ pg_handle_session_message_in :: proc(
 		}
 		cursor := rest[statement_consumed:]
 		format_count := int(pg_get_i16(cursor, 0))
+		if len(cursor) < 2 || format_count < 0 || 2 + format_count * 2 + 2 > len(cursor) {
+			return pg_out_fail(&out, pg_error_response("bad Bind: parameter formats")), true
+		}
 		param_formats := cursor[2:2 + format_count * 2]
 		cursor = cursor[2 + format_count * 2:]
 		param_count := int(pg_get_i16(cursor, 0))
 		cursor = cursor[2:]
+		if param_count < 0 || param_count * 4 > len(cursor) {
+			return pg_out_fail(&out, pg_error_response("bad Bind: parameter count")), true
+		}
 		params := make([dynamic]Value, 0, param_count)
+		bind_fail :: proc(params: ^[dynamic]Value, message: string) -> []u8 {
+			for value in params do value_deep_free(value, context.allocator)
+			delete(params^)
+			return pg_error_response(message)
+		}
 		for param_index in 0 ..< param_count {
+			if len(cursor) < 4 do return pg_out_fail(&out, bind_fail(&params, "bad Bind parameter")), true
 			param_length := int(pg_get_i32(cursor, 0))
 			cursor = cursor[4:]
 			if param_length < 0 {
 				append(&params, value_null())
 				continue
 			}
-			if param_length > len(cursor) {
-				delete(params)
-				return pg_error_response("bad Bind parameter"), true
-			}
+			if param_length > len(cursor) do return pg_out_fail(&out, bind_fail(&params, "bad Bind parameter")), true
 			binary := format_count == 1 ? pg_get_i16(param_formats, 0) == 1 : param_index < format_count && pg_get_i16(param_formats, param_index * 2) == 1
 			var_oid: u32 = 0
 			if param_index < len(statement.param_types) do var_oid = statement.param_types[param_index]
 			decoded, decode_ok := pg_decode_param(cursor[:param_length], binary, var_oid)
 			if !decode_ok {
-				delete(params)
-				return pg_error_response(fmt.tprintf("cannot decode parameter %d (oid %d)", param_index + 1, var_oid)), true
+				return bind_fail(&params, fmt.tprintf("cannot decode parameter %d (oid %d)", param_index + 1, var_oid)), true
 			}
 			append(&params, decoded)
 			cursor = cursor[param_length:]
 		}
 		result_format_count := int(pg_get_i16(cursor, 0))
+		if len(cursor) < 2 || result_format_count < 0 || 2 + result_format_count * 2 > len(cursor) {
+			return pg_out_fail(&out, bind_fail(&params, "bad Bind: result formats")), true
+		}
 		cursor = cursor[2:]
 		formats := make([]i16, result_format_count)
 		for i in 0 ..< result_format_count do formats[i] = pg_get_i16(cursor, i * 2)
@@ -1124,10 +1150,10 @@ pg_handle_session_message_in :: proc(
 		}
 		pg_append(&out, pg_bind_complete())
 	case 'D':
-		if len(body) < 2 do return pg_error_response("bad Describe"), true
+		if len(body) < 2 do return pg_out_fail(&out, pg_error_response("bad Describe")), true
 		target := body[0]
 		name, name_consumed := pg_read_cstring(body[1:])
-		if name_consumed == 0 do return pg_error_response("bad Describe"), true
+		if name_consumed == 0 do return pg_out_fail(&out, pg_error_response("bad Describe")), true
 		if target == 'S' {
 			statement, known := session.statements[name]
 			if !known {
@@ -1161,7 +1187,7 @@ pg_handle_session_message_in :: proc(
 		}
 	case 'E':
 		portal_name, consumed := pg_read_cstring(body)
-		if consumed == 0 do return pg_error_response("bad Execute"), true
+		if consumed == 0 do return pg_out_fail(&out, pg_error_response("bad Execute")), true
 		portal, found := session.portals[portal_name]
 		if !found {
 			pg_append(&out, pg_error_response(fmt.tprintf("unknown portal %s", portal_name)))
@@ -1189,9 +1215,9 @@ pg_handle_session_message_in :: proc(
 	case 'H':
 		// Flush: the response is already buffered here.
 	case 'C':
-		if len(body) < 2 do return pg_error_response("bad Close"), true
+		if len(body) < 2 do return pg_out_fail(&out, pg_error_response("bad Close")), true
 		name, name_consumed := pg_read_cstring(body[1:])
-		if name_consumed == 0 do return pg_error_response("bad Close"), true
+		if name_consumed == 0 do return pg_out_fail(&out, pg_error_response("bad Close")), true
 		if body[0] == 'S' {
 			if existing, found := session.statements[name]; found {
 				delete(existing.sql)
