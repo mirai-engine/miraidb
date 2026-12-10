@@ -53,6 +53,74 @@ Row_Store :: struct {
 	refs:    int,
 	mutex:   sync.Mutex,
 	pending: [dynamic]Row,
+	// pool is where the rows' values live (Row_Pool): the writer takes and
+	// gives back under the write lock, and the last owner gives back what was
+	// deferred, when nobody else holds the store.
+	pool:    Row_Pool,
+}
+
+// A row a memory table keeps took a heap allocation of its own, and gave it
+// back at its delete or its prune: on Windows each pair cost ~75 ns, a fifth
+// of a row's commit (R2, phase 2). The rows of a table's lineage come from a
+// pool instead, by size in steps of ROW_POOL_STEP, carved from chunks of
+// ROW_POOL_CHUNK; a row larger than ROW_POOL_MAX goes to the heap. A row given
+// back waits in its size's list for the next one; the chunks go with the
+// store.
+ROW_POOL_STEP :: 32
+ROW_POOL_MAX :: 1024
+ROW_POOL_CHUNK :: 64 * 1024
+
+Row_Pool :: struct {
+	free:   [ROW_POOL_MAX / ROW_POOL_STEP]rawptr,
+	chunks: [dynamic]rawptr,
+	at:     [^]u8,
+	left:   int,
+	alloc:  mem.Allocator,
+}
+
+@(private)
+row_pool_get :: proc(pool: ^Row_Pool, size: int) -> rawptr {
+	if size > ROW_POOL_MAX {
+		block, err := mem.alloc_bytes_non_zeroed(size, align_of(Value), pool.alloc)
+		if err != nil do return nil
+		return raw_data(block)
+	}
+	class := (size + ROW_POOL_STEP - 1) / ROW_POOL_STEP - 1
+	if head := pool.free[class]; head != nil {
+		pool.free[class] = (^rawptr)(head)^
+		return head
+	}
+	need := (class + 1) * ROW_POOL_STEP
+	if pool.left < need {
+		chunk, err := mem.alloc_bytes_non_zeroed(ROW_POOL_CHUNK, 16, pool.alloc)
+		if err != nil do return nil
+		if pool.chunks == nil do pool.chunks = make([dynamic]rawptr, 0, 4, pool.alloc)
+		append(&pool.chunks, raw_data(chunk))
+		pool.at, pool.left = raw_data(chunk), ROW_POOL_CHUNK
+	}
+	block := rawptr(pool.at)
+	pool.at = pool.at[need:]
+	pool.left -= need
+	return block
+}
+
+@(private)
+row_pool_put :: proc(pool: ^Row_Pool, block: rawptr, size: int) {
+	if block == nil do return
+	if size > ROW_POOL_MAX {
+		mem.free(block, pool.alloc)
+		return
+	}
+	class := (size + ROW_POOL_STEP - 1) / ROW_POOL_STEP - 1
+	(^rawptr)(block)^ = pool.free[class]
+	pool.free[class] = block
+}
+
+@(private)
+row_pool_destroy :: proc(pool: ^Row_Pool) {
+	for chunk in pool.chunks do mem.free(chunk, pool.alloc)
+	delete(pool.chunks)
+	pool^ = {}
 }
 
 Table :: struct {
@@ -139,6 +207,7 @@ table_create :: proc(schema: ^Table_Schema) -> (^Table, Error) {
 	t.schema.ident = schema_ident_next()
 	t.store = new(Row_Store)
 	t.store.refs = 1
+	t.store.pool.alloc = context.allocator
 	// Row ids start at one, as SQLite's rowid does: a program that names a row by
 	// its rowid -- sqlite3_blob_open's iRow, or ORDER BY rowid with a literal --
 	// then finds the same row here as it did there.
@@ -221,8 +290,9 @@ row_store_release :: proc(store: ^Row_Store) {
 	if last do store.pending = nil
 	sync.unlock(&store.mutex)
 	if !last do return
-	for row in pending do table_free_row(row)
+	for row in pending do table_free_row(store, row)
 	delete(pending)
+	row_pool_destroy(&store.pool)
 	free(store)
 }
 
@@ -238,15 +308,15 @@ table_drop_values :: proc(t: ^Table) {
 			for version in row.versions do row_store_defer(t.store, Row{values = version.values})
 			continue
 		}
-		row_values_free(row.values)
-		for version in row.versions do row_values_free(version.values)
+		row_values_free(t.store, row.values)
+		for version in row.versions do row_values_free(t.store, version.values)
 	}
 }
 
 @(private)
-table_free_row :: proc(row: Row) {
-	row_values_free(row.values)
-	for version in row.versions do row_values_free(version.values)
+table_free_row :: proc(store: ^Row_Store, row: Row) {
+	row_values_free(store, row.values)
+	for version in row.versions do row_values_free(store, version.values)
 	delete(row.versions)
 }
 
@@ -258,30 +328,33 @@ table_free_row :: proc(row: Row) {
 // rows (table_insert, table_update, and the frees in this file), so nothing
 // frees one value of a stored row on its own.
 @(private)
-row_values_pack :: proc(values: []Value) -> []Value {
+row_values_pack :: proc(store: ^Row_Store, values: []Value) -> []Value {
 	if len(values) == 0 do return nil
-	extra := 0
-	for value in values do extra += value_packed_size(value)
-	if extra == 0 {
-		// Nothing to place after the array: the array is the row.
-		out := make([]Value, len(values))
-		copy(out, values)
-		return out
-	}
-	size := len(values) * size_of(Value) + extra
-	block, alloc_err := mem.alloc_bytes_non_zeroed(size, align_of(Value))
-	if alloc_err != nil do return nil
-	out := ([^]Value)(raw_data(block))[:len(values)]
+	size := row_values_size(values)
+	raw := row_pool_get(&store.pool, size)
+	if raw == nil do return nil
+	block := ([^]u8)(raw)[:size]
+	out := ([^]Value)(raw)[:len(values)]
 	at := len(values) * size_of(Value)
 	for value, i in values do out[i] = value_pack(value, block, &at)
 	return out
 }
 
+// row_values_size is the bytes a packed row takes: its value array, then what
+// its values place after it. A packed row answers what its packing asked for,
+// which is how row_values_free knows the size it gives back.
+@(private)
+row_values_size :: proc(values: []Value) -> int {
+	size := len(values) * size_of(Value)
+	for value in values do size += value_packed_size(value)
+	return size
+}
+
 // row_values_free releases a row row_values_pack made: the one allocation.
 @(private)
-row_values_free :: proc(values: []Value) {
+row_values_free :: proc(store: ^Row_Store, values: []Value) {
 	if values == nil do return
-	mem.free(raw_data(values))
+	row_pool_put(&store.pool, raw_data(values), row_values_size(values))
 }
 
 // value_packed_size is what a value needs after the row's value array: its
@@ -374,7 +447,7 @@ table_prune_versions :: proc(t: ^Table, before_seq: u64) {
 				if shared && version.created_seq < t.shared_before {
 					row_store_defer(t.store, Row{values = version.values})
 				} else {
-					row_values_free(version.values)
+					row_values_free(t.store, version.values)
 				}
 				continue
 			}
@@ -390,7 +463,7 @@ table_prune_versions :: proc(t: ^Table, before_seq: u64) {
 			if shared && row.created_seq < t.shared_before {
 				row_store_defer(t.store, Row{values = row.values})
 			} else {
-				row_values_free(row.values)
+				row_values_free(t.store, row.values)
 			}
 			delete(row.versions)
 			row.values = nil
@@ -770,7 +843,7 @@ table_insert :: proc(t: ^Table, id: Row_Id, values: []Value, validated := false)
 	if !validated {
 		if err := table_check_unique(t, values); err.kind != .None do return err
 	}
-	stored := row_values_pack(values)
+	stored := row_values_pack(t.store, values)
 	// A value kept in a table has no subtype, as in SQLite: a JSON text read
 	// back from a table, or from a subquery in FROM, is text.
 	for &value in stored do value.subtype = 0
@@ -870,7 +943,7 @@ table_update :: proc(t: ^Table, id: Row_Id, values: []Value, replaced: ^[]Value 
 		created_seq = row.created_seq,
 		deleted_seq = t.apply_seq,
 	})
-	stored := row_values_pack(values)
+	stored := row_values_pack(t.store, values)
 	// A value kept in a table has no subtype, as in SQLite: a JSON text read
 	// back from a table, or from a subquery in FROM, is text.
 	for &value in stored do value.subtype = 0
