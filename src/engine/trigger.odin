@@ -85,6 +85,12 @@ trigger_create :: proc(tx: ^Tx, stmt: Create_Trigger_Stmt) -> Error {
 		query_destroy(&parsed)
 		if parse_err.kind != .None do return parse_err
 	}
+	// A trigger runs as whoever writes the table: a client puts one only on a
+	// table it owns, and never on the engine's own tables (AUDIT-14 Z-4).
+	if client_untrusted(tx.store) && strings.has_prefix(stmt.table, "_") {
+		return client_authority_refusal(stmt.table)
+	}
+	if refusal := tx_check_ddl(tx, stmt.table, "put a trigger on"); refusal.kind != .None do return refusal
 	if ensure_err := trigger_ensure(tx); ensure_err.kind != .None do return ensure_err
 	// A view takes only INSTEAD OF triggers, and a table never does.
 	_, is_view := view_sql(tx, stmt.table)

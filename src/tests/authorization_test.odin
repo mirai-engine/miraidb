@@ -166,3 +166,47 @@ test_a_policy_follows_its_table :: proc(t: ^testing.T) {
 	c.store.host_access = false
 	testing.expect_value(t, count_in(t, c.luis, "SELECT count(*) FROM note2"), i64(1))
 }
+
+// Z-3, Z-4: once the database protects something (a grant, or a row policy
+// on the table), a client does DDL only on a table it owns. It still creates
+// tables, which are its own, and may alter and drop those. It never puts a
+// trigger on the engine's tables.
+@(test)
+test_only_a_tables_owner_changes_it :: proc(t: ^testing.T) {
+	for grants in ([]bool{false, true}) {
+		c, ok := two_clients(t)
+		if !ok do return
+		defer two_clients_close(&c)
+		if grants {
+			c.store.host_access = true
+			run_in(t, &c.store.default_session, "GRANT member TO '*'")
+			run_in(t, &c.store.default_session, "GRANT insert ON note TO member")
+			c.store.host_access = false
+		}
+		for sql in ([]string {
+			"ALTER TABLE note ADD COLUMN extra TEXT",
+			"ALTER TABLE note RENAME TO open_note",
+			"ALTER TABLE note RENAME COLUMN body TO text",
+			"ALTER TABLE note DROP COLUMN body",
+			"CREATE INDEX note_body ON note (body)",
+			"CREATE TRIGGER copy AFTER INSERT ON note BEGIN SELECT 1; END",
+			"DROP TABLE note",
+		}) {
+			refused(t, c.luis, sql)
+		}
+		if grants do refused(t, c.luis, "CREATE TRIGGER t_grant AFTER INSERT ON _grant BEGIN SELECT 1; END")
+		// Luis's own table is his to change.
+		run_in(t, c.luis, "CREATE TABLE spy (body TEXT)")
+		run_in(t, c.luis, "CREATE INDEX spy_body ON spy (body)")
+		run_in(t, c.luis, "CREATE TRIGGER spy_log AFTER INSERT ON spy BEGIN SELECT 1; END")
+		run_in(t, c.luis, "ALTER TABLE spy ADD COLUMN extra TEXT")
+		run_in(t, c.luis, "ALTER TABLE spy RENAME TO spy2")
+		// ... and, once the database grants anything, not Ana's: the owner
+		// follows the rename. A database that protects nothing stays open.
+		if grants do refused(t, c.ana, "DROP TABLE spy2")
+		run_in(t, c.luis, "DROP TABLE spy2")
+		// The notes are still whole, and still filtered.
+		testing.expect_value(t, count_in(t, c.luis, "SELECT count(*) FROM note"), i64(1))
+		testing.expect_value(t, count_in(t, c.ana, "SELECT count(*) FROM note"), i64(2))
+	}
+}

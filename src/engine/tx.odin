@@ -965,6 +965,7 @@ tx_alter_created :: proc(tx: ^Tx, name: string, created: ^Table, next_schema: Ta
 // schema and the store rebuilds the same way on replay.
 tx_alter_table :: proc(tx: ^Tx, name: string, next_schema: Table_Schema) -> Error {
 	if refusal := client_authority_check(tx.store, name); refusal.kind != .None do return refusal
+	if refusal := tx_check_ddl(tx, name, "alter"); refusal.kind != .None do return refusal
 	tx_forget_catalog_cache(tx)
 	if tx_write_refused(tx, name) do return errf(.Transaction_Read_Only, "cannot alter a table in a read transaction")
 	if tx.store.mirror_kept_indexes > 0 {
@@ -1013,6 +1014,7 @@ tx_alter_table :: proc(tx: ^Tx, name: string, next_schema: Table_Schema) -> Erro
 // conversion creates (two texts that become the same integer) are caught by the
 // uniqueness check of the rebuilt table.
 tx_alter_column_type :: proc(tx: ^Tx, name, column_name: string, next_type: Column_Type) -> Error {
+	if refusal := tx_check_ddl(tx, name, "alter"); refusal.kind != .None do return refusal
 	tx_forget_catalog_cache(tx)
 	if tx_write_refused(tx, name) do return errf(.Transaction_Read_Only, "cannot alter a table in a read transaction")
 	if tx.store.mirror_kept_indexes > 0 {
@@ -1053,6 +1055,7 @@ tx_alter_column_type :: proc(tx: ^Tx, name, column_name: string, next_type: Colu
 // rows staged in this transaction. Keys and auto-increment columns cannot go:
 // their identity is part of how the table is written.
 tx_drop_column :: proc(tx: ^Tx, name, column_name: string) -> Error {
+	if refusal := tx_check_ddl(tx, name, "alter"); refusal.kind != .None do return refusal
 	tx_forget_catalog_cache(tx)
 	if tx_write_refused(tx, name) do return errf(.Transaction_Read_Only, "cannot alter a table in a read transaction")
 	if tx.store.mirror_kept_indexes > 0 {
@@ -1198,6 +1201,7 @@ tx_drop_column :: proc(tx: ^Tx, name, column_name: string) -> Error {
 tx_rename_table :: proc(tx: ^Tx, from, to: string) -> Error {
 	if refusal := client_authority_check(tx.store, from); refusal.kind != .None do return refusal
 	if refusal := client_authority_check(tx.store, to); refusal.kind != .None do return refusal
+	if refusal := tx_check_ddl(tx, from, "rename"); refusal.kind != .None do return refusal
 	tx_forget_catalog_cache(tx)
 	if tx_write_refused(tx, from) do return errf(.Transaction_Read_Only, "cannot alter a table in a read transaction")
 	if tx.store.mirror_kept_indexes > 0 {
@@ -1239,6 +1243,7 @@ tx_rename_table :: proc(tx: ^Tx, from, to: string) -> Error {
 // they keep working; text that names the column (a generated expression, a
 // trigger body, a policy) is not rewritten, which is noted in the docs.
 tx_rename_column :: proc(tx: ^Tx, table_name, from, to: string) -> Error {
+	if refusal := tx_check_ddl(tx, table_name, "alter"); refusal.kind != .None do return refusal
 	if tx_write_refused(tx, table_name) do return errf(.Transaction_Read_Only, "cannot alter a table in a read transaction")
 	if tx.store.mirror_kept_indexes > 0 {
 		if kept_err := tx_kept_index_refusal(tx, table_name); kept_err.kind != .None do return kept_err
@@ -1569,6 +1574,7 @@ tx_create_table :: proc(tx: ^Tx, schema: ^Table_Schema) -> Error {
 
 tx_drop_table :: proc(tx: ^Tx, name: string) -> Error {
 	if refusal := client_authority_check(tx.store, name); refusal.kind != .None do return refusal
+	if refusal := tx_check_ddl(tx, name, "drop"); refusal.kind != .None do return refusal
 	tx_forget_catalog_cache(tx)
 	if tx_write_refused(tx, name) do return errf(.Transaction_Read_Only, "cannot drop a table in a read transaction")
 	if tx.store.mirror_kept_indexes > 0 {
@@ -2116,6 +2122,7 @@ tx_truncate :: proc(tx: ^Tx, name: string) -> Error {
 // a table created here, rows inserted here and an index on them still land in one
 // atomic commit.
 tx_create_index :: proc(tx: ^Tx, table_name: string, index: Index_Schema) -> Error {
+	if refusal := tx_check_ddl(tx, table_name, "index"); refusal.kind != .None do return refusal
 	if tx_write_refused(tx, table_name) do return errf(.Transaction_Read_Only, "cannot create an index in a read transaction")
 	table, table_err := tx_table(tx, table_name)
 	if table_err.kind != .None do return table_err
@@ -2149,6 +2156,7 @@ tx_create_index :: proc(tx: ^Tx, table_name: string, index: Index_Schema) -> Err
 }
 
 tx_drop_index :: proc(tx: ^Tx, table_name: string, name: string) -> Error {
+	if refusal := tx_check_ddl(tx, table_name, "index"); refusal.kind != .None do return refusal
 	if tx_write_refused(tx, table_name) do return errf(.Transaction_Read_Only, "cannot drop an index in a read transaction")
 	table, table_err := tx_table(tx, table_name)
 	if table_err.kind != .None do return table_err

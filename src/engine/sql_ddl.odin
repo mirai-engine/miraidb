@@ -402,6 +402,10 @@ sql_exec_create_table :: proc(tx: ^Tx, stmt: Create_Table_Stmt, params: []Value)
 		}
 		return {}, create_err
 	}
+	// A client's table is its own (roles.odin, table owners).
+	if !schema.ephemeral {
+		if owner_err := owner_record(tx, stmt.name); owner_err.kind != .None do return {}, owner_err
+	}
 	return Sql_Result{kind = .Ack}, ERROR_NONE
 }
 

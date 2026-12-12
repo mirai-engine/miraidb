@@ -103,11 +103,16 @@ sql_exec_drop_policy :: proc(tx: ^Tx, stmt: Drop_Policy_Stmt) -> (Sql_Result, Er
 policies_drop_on :: proc(tx: ^Tx, table_name: string) -> Error {
 	// The client dropped its own table; the policies that named it are the
 	// engine's to remove.
+	// Its owner and its grants go with it too: a table made later under the
+	// name starts as nobody's and granted nothing.
 	catalog_scope()
-	if tx_table_probe(tx, POLICY_TABLE) == nil do return ERROR_NONE
-	result, err := sql_execute_in_tx_params(tx, "DELETE FROM _policy WHERE lower(table_name) = lower(?)", []Value{value_string(table_name)})
-	if err.kind != .None do return err
-	sql_result_destroy(&result)
+	for table in ([]string{POLICY_TABLE, GRANT_TABLE, OWNER_TABLE}) {
+		if tx_table_probe(tx, table) == nil do continue
+		sql := fmt.tprintf("DELETE FROM %s WHERE lower(table_name) = lower(?)", table)
+		result, err := sql_execute_in_tx_params(tx, sql, []Value{value_string(table_name)})
+		if err.kind != .None do return err
+		sql_result_destroy(&result)
+	}
 	return ERROR_NONE
 }
 
@@ -155,7 +160,7 @@ policy_parse :: proc(tx: ^Tx, table, sql: string, set: ^Policy_Set) -> (^Expr, E
 @(private)
 policies_follow_rename :: proc(tx: ^Tx, old_name, new_name: string) -> Error {
 	catalog_scope()
-	for table in ([]string{POLICY_TABLE, GRANT_TABLE}) {
+	for table in ([]string{POLICY_TABLE, GRANT_TABLE, OWNER_TABLE}) {
 		if tx_table_probe(tx, table) == nil do continue
 		sql := fmt.tprintf("UPDATE %s SET table_name = ? WHERE lower(table_name) = lower(?)", table)
 		result, err := sql_execute_in_tx_params(tx, sql, []Value{value_string(new_name), value_string(old_name)})

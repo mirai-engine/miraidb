@@ -14,6 +14,7 @@ import "core:strings"
 
 ROLE_TABLE :: "_role"
 GRANT_TABLE :: "_grant"
+OWNER_TABLE :: "_owner"
 
 // --- What a server's client may not reach -----------------------------------
 //
@@ -62,7 +63,7 @@ credential_table :: proc(name: string) -> bool {
 @(private)
 authority_table :: proc(name: string) -> bool {
 	if credential_table(name) do return true
-	return strings.equal_fold(name, ROLE_TABLE) || strings.equal_fold(name, GRANT_TABLE) || strings.equal_fold(name, POLICY_TABLE)
+	return strings.equal_fold(name, ROLE_TABLE) || strings.equal_fold(name, GRANT_TABLE) || strings.equal_fold(name, POLICY_TABLE) || strings.equal_fold(name, OWNER_TABLE)
 }
 
 // client_authority_refusal is the one answer a client gets for reaching the
@@ -227,13 +228,12 @@ has_role :: proc(tx: ^Tx, role: string) -> (bool, Error) {
 	)
 }
 
-// permission_allows says whether the current identity may write to a table.
-// Without a grant catalog every write is allowed, which keeps databases that
-// never asked for roles exactly as open as before.
-permission_allows :: proc(tx: ^Tx, table_name, action: string) -> (bool, Error) {
-	if tx == nil do return true, ERROR_NONE
-	if len(table_name) == 0 || table_name[0] == '_' do return true, ERROR_NONE
-	if !tx_system_table_exists(tx, GRANT_TABLE, &tx.grant_probe) do return true, ERROR_NONE
+// grants_active reports whether the database grants anything: until it does,
+// every client may do everything, which keeps a database that never asked for
+// roles as open as it was.
+@(private)
+grants_active :: proc(tx: ^Tx) -> bool {
+	if !tx_system_table_exists(tx, GRANT_TABLE, &tx.grant_probe) do return false
 	if !tx.store.grants_checked {
 		tx.store.grants_checked = true
 		tx.store.grants_active = false
@@ -242,8 +242,18 @@ permission_allows :: proc(tx: ^Tx, table_name, action: string) -> (bool, Error) 
 			tx.store.grants_active = len(result.rows) > 0
 			sql_result_destroy(&result)
 		}
+		error_free(&err)
 	}
-	if !tx.store.grants_active do return true, ERROR_NONE
+	return tx.store.grants_active
+}
+
+// permission_allows says whether the current identity may write to a table.
+// Without a grant catalog every write is allowed, which keeps databases that
+// never asked for roles exactly as open as before.
+permission_allows :: proc(tx: ^Tx, table_name, action: string) -> (bool, Error) {
+	if tx == nil do return true, ERROR_NONE
+	if len(table_name) == 0 || table_name[0] == '_' do return true, ERROR_NONE
+	if !grants_active(tx) do return true, ERROR_NONE
 	identity := identity_text(tx_session(tx).identity)
 	defer delete(identity)
 	result, err := sql_execute_in_tx_params(
@@ -271,4 +281,71 @@ tx_check_permission :: proc(tx: ^Tx, table_name, action: string) -> Error {
 	if err.kind != .None do return err
 	if allowed do return ERROR_NONE
 	return errf(.Permission_Denied, "the current identity may not %s %s", action, table_name)
+}
+
+// --- Table owners ------------------------------------------------------------
+//
+// A table a client creates is its own (`_owner`); a table without a row is the
+// host's. Once the database protects anything, by granting or by a row policy
+// on the table, a client may alter, rename, drop, index or put a trigger on
+// only a table it owns, as in PostgreSQL. Before this any client could rename
+// a table out of its policy, or put a trigger on it that copied every row the
+// policy hid into a table of its own (AUDIT-14 Z-3, Z-4).
+
+OWNER_SCHEMA_SQL :: `
+	CREATE TABLE IF NOT EXISTS _owner (
+		table_name TEXT PRIMARY KEY,
+		identity TEXT NOT NULL
+	)`
+
+// owner_record makes the current identity the owner of a table it creates.
+@(private)
+owner_record :: proc(tx: ^Tx, table_name: string) -> Error {
+	if !client_untrusted(tx.store) || len(table_name) == 0 || table_name[0] == '_' do return ERROR_NONE
+	identity := identity_text(tx_session(tx).identity)
+	defer delete(identity)
+	catalog_scope()
+	created, create_err := sql_execute_in_tx(tx, OWNER_SCHEMA_SQL)
+	sql_result_destroy(&created)
+	if create_err.kind != .None do return create_err
+	result, err := sql_execute_in_tx_params(
+		tx,
+		"INSERT OR REPLACE INTO _owner (table_name, identity) VALUES (?, ?)",
+		[]Value{value_string(table_name), value_string(identity)},
+	)
+	sql_result_destroy(&result)
+	return err
+}
+
+// table_has_policy reports whether a row policy names the table.
+@(private)
+table_has_policy :: proc(tx: ^Tx, table_name: string) -> bool {
+	if tx_table_probe(tx, POLICY_TABLE) == nil do return false
+	found, err := roles_row_exists(tx, "SELECT 1 FROM _policy WHERE lower(table_name) = lower(?)", []Value{value_string(table_name)})
+	error_free(&err)
+	return found
+}
+
+// tx_check_ddl is the gate of a client's DDL on an existing table: it answers
+// nothing for the host, for a table that does not exist, and while the
+// database protects nothing; otherwise only the table's owner passes.
+tx_check_ddl :: proc(tx: ^Tx, table_name, what: string) -> Error {
+	if tx == nil || !client_untrusted(tx.store) do return ERROR_NONE
+	if len(table_name) == 0 || table_name[0] == '_' do return ERROR_NONE
+	if tx_table_probe(tx, table_name) == nil do return ERROR_NONE
+	if !grants_active(tx) && !table_has_policy(tx, table_name) do return ERROR_NONE
+	identity := identity_text(tx_session(tx).identity)
+	defer delete(identity)
+	owned := false
+	if tx_table_probe(tx, OWNER_TABLE) != nil {
+		found, err := roles_row_exists(
+			tx,
+			"SELECT 1 FROM _owner WHERE lower(table_name) = lower(?) AND identity = ?",
+			[]Value{value_string(table_name), value_string(identity)},
+		)
+		if err.kind != .None do return err
+		owned = found
+	}
+	if owned do return ERROR_NONE
+	return errf(.Permission_Denied, "only the owner of %s may %s it", table_name, what)
 }
