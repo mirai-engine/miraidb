@@ -2469,7 +2469,28 @@ host_on_commit :: proc(ctx: rawptr, store: ^Store, changes: ^Commit_Changes) {
 	ops := changes.ops
 	tables := host_commit_tables(changes)
 	defer host_commit_tables_free(tables, changes)
+	// A subscription is read as the identity that made it, whoever committed:
+	// run in the committer's session, a row policy let a subscriber's delta
+	// carry the rows it hides from that subscriber (AUDIT-14 Z-1). The read
+	// gets a session of its own with the subscriber's identity: the
+	// subscriber's connection may hold a transaction of its own.
+	committer := host.session
+	defer host.session = committer
 	for subscription in host.subscriptions {
+		reader: Session
+		session_init(&reader, store)
+		defer session_destroy(&reader)
+		subscriber := &store.default_session
+		if subscription.owner != 0 {
+			if connected := host_client_session(host, subscription.owner); connected != nil {
+				subscriber = connected
+			} else {
+				continue
+			}
+		}
+		reader.identity = subscriber.identity
+		reader.owner = subscriber.owner
+		host.session = &reader
 		for &entry, i in subscription.queries {
 			own, changed := host_table_changes(tables, entry.table)
 			for joined in entry.join_tables {
