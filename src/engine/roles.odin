@@ -254,8 +254,13 @@ permission_allows :: proc(tx: ^Tx, table_name, action: string) -> (bool, Error) 
 	if tx == nil do return true, ERROR_NONE
 	if len(table_name) == 0 || table_name[0] == '_' do return true, ERROR_NONE
 	if !grants_active(tx) do return true, ERROR_NONE
+	// The host reads everything, as PostgreSQL's superuser does; its writes
+	// keep asking the grants, as they always have.
+	if action == "select" && !client_untrusted(tx.store) do return true, ERROR_NONE
 	identity := identity_text(tx_session(tx).identity)
 	defer delete(identity)
+	// A table's owner has every right on it, as in PostgreSQL.
+	if client_untrusted(tx.store) && table_owned_by(tx, table_name, identity) do return true, ERROR_NONE
 	result, err := sql_execute_in_tx_params(
 		tx,
 		`
@@ -326,6 +331,20 @@ table_has_policy :: proc(tx: ^Tx, table_name: string) -> bool {
 	return found
 }
 
+// table_owned_by reports whether `identity` (as identity_text writes it) owns
+// the table.
+@(private)
+table_owned_by :: proc(tx: ^Tx, table_name, identity: string) -> bool {
+	if tx_table_probe(tx, OWNER_TABLE) == nil do return false
+	found, err := roles_row_exists(
+		tx,
+		"SELECT 1 FROM _owner WHERE lower(table_name) = lower(?) AND identity = ?",
+		[]Value{value_string(table_name), value_string(identity)},
+	)
+	error_free(&err)
+	return found
+}
+
 // tx_check_ddl is the gate of a client's DDL on an existing table: it answers
 // nothing for the host, for a table that does not exist, and while the
 // database protects nothing; otherwise only the table's owner passes.
@@ -336,16 +355,6 @@ tx_check_ddl :: proc(tx: ^Tx, table_name, what: string) -> Error {
 	if !grants_active(tx) && !table_has_policy(tx, table_name) do return ERROR_NONE
 	identity := identity_text(tx_session(tx).identity)
 	defer delete(identity)
-	owned := false
-	if tx_table_probe(tx, OWNER_TABLE) != nil {
-		found, err := roles_row_exists(
-			tx,
-			"SELECT 1 FROM _owner WHERE lower(table_name) = lower(?) AND identity = ?",
-			[]Value{value_string(table_name), value_string(identity)},
-		)
-		if err.kind != .None do return err
-		owned = found
-	}
-	if owned do return ERROR_NONE
+	if table_owned_by(tx, table_name, identity) do return ERROR_NONE
 	return errf(.Permission_Denied, "only the owner of %s may %s it", table_name, what)
 }

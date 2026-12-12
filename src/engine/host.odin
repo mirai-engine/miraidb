@@ -575,6 +575,9 @@ host_subscribe_many_owned :: proc(
 	for _, i in subscription.queries {
 		rows, ids, eval_err := host_evaluate(host, subscription, i)
 		if eval_err.kind != .None {
+			// A query refused (a SELECT not granted, say) takes the snapshot
+			// built so far with it.
+			host_snapshot_destroy(snapshot)
 			host_unsubscribe(host, subscription.id)
 			return 0, nil, eval_err
 		}

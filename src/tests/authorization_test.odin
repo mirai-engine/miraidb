@@ -181,6 +181,7 @@ test_only_a_tables_owner_changes_it :: proc(t: ^testing.T) {
 			c.store.host_access = true
 			run_in(t, &c.store.default_session, "GRANT member TO '*'")
 			run_in(t, &c.store.default_session, "GRANT insert ON note TO member")
+			run_in(t, &c.store.default_session, "GRANT select ON note TO member")
 			c.store.host_access = false
 		}
 		for sql in ([]string {
@@ -209,4 +210,48 @@ test_only_a_tables_owner_changes_it :: proc(t: ^testing.T) {
 		testing.expect_value(t, count_in(t, c.luis, "SELECT count(*) FROM note"), i64(1))
 		testing.expect_value(t, count_in(t, c.ana, "SELECT count(*) FROM note"), i64(2))
 	}
+}
+
+// Z-5: once the database grants anything, a client reads a table only with
+// SELECT on it, however the read is spelled. Its own tables it reads without
+// one, and the host reads everything.
+@(test)
+test_select_is_granted :: proc(t: ^testing.T) {
+	c, ok := two_clients(t)
+	if !ok do return
+	defer two_clients_close(&c)
+	host := &c.store.default_session
+	c.store.host_access = true
+	run_in(t, host, "CREATE TABLE secret (v TEXT)")
+	run_in(t, host, "INSERT INTO secret VALUES ('s')")
+	run_in(t, host, "CREATE VIEW secret_view AS SELECT v FROM secret")
+	run_in(t, host, "GRANT member TO '*'")
+	run_in(t, host, "GRANT select ON note TO member")
+	c.store.host_access = false
+	for sql in ([]string {
+		"SELECT v FROM secret",
+		"SELECT (SELECT v FROM secret)",
+		"SELECT count(*) FROM note WHERE EXISTS (SELECT 1 FROM secret)",
+		"SELECT v FROM secret_view",
+		"SELECT n.body FROM note n JOIN secret s ON 1",
+	}) {
+		refused(t, c.luis, sql)
+	}
+	testing.expect_value(t, count_in(t, c.luis, "SELECT count(*) FROM note"), i64(1))
+	// A subscription is a read too.
+	c.host.session = c.luis
+	_, snapshot, err := db.host_subscribe_many_owned(c.host, []string{"SELECT v FROM secret"}, 2)
+	db.host_snapshot_destroy(snapshot)
+	c.host.session = nil
+	testing.expectf(t, err.kind == .Permission_Denied, "subscribe: %v %s", err.kind, err.message)
+	db.error_free(&err)
+	// Luis's own table needs no grant, and the host reads everything.
+	run_in(t, c.luis, "CREATE TABLE mine (v TEXT)")
+	run_in(t, c.luis, "INSERT INTO mine VALUES ('m')")
+	testing.expect_value(t, count_in(t, c.luis, "SELECT count(*) FROM mine"), i64(1))
+	c.store.host_access = true
+	testing.expect_value(t, count_in(t, host, "SELECT count(*) FROM secret"), i64(1))
+	run_in(t, host, "GRANT select ON secret TO member")
+	c.store.host_access = false
+	testing.expect_value(t, count_in(t, c.luis, "SELECT count(*) FROM secret"), i64(1))
 }

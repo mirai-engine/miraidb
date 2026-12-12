@@ -70,7 +70,8 @@ nothing changes) when it:
 - reads `_token` or `_meta`: `_meta` holds the key that signs every token and
   JWT, and reading it was minting any identity;
 - creates, writes, alters, renames or drops `_token`, `_meta`, `_role`,
-  `_grant` or `_policy`, directly or through a trigger or a view;
+  `_grant`, `_policy` or `_owner`, directly or through a trigger or a view, or
+  puts a trigger on any table whose name starts with `_`;
 - runs `GRANT`, `REVOKE`, `CREATE POLICY` or `DROP POLICY`;
 - runs `SET identity`, which named any identity without a token.
 
@@ -81,8 +82,26 @@ host and is not refused.
 
 **Grants are opt-in.** A database with no grant rows allows everything to every
 client that is let in: create, read, write and drop. A deployment that must keep
-an authenticated client from writing creates its grants first, and then the
-same statements are refused for a client without the right.
+an authenticated client from reading or writing creates its grants first, and
+then the same statements are refused for a client without the right: `SELECT`
+for a read (a subquery, a view and a subscription read too), `insert`,
+`update` or `delete` for a write. A table's owner has every right on it
+without a grant, and the host reads every table, as PostgreSQL's superuser
+does; the host's writes ask the grants as a client's do.
+
+**A table has an owner.** A table a client creates is that client's (`_owner`);
+one the host creates is the host's. Once the database grants anything, or the
+table has a row policy, only its owner (or the host) may alter, rename, drop,
+index or put a trigger on it, as in PostgreSQL. A client still creates tables,
+which are its own. A table's policies, grants and owner follow it when it is
+renamed and go with it when it is dropped, and a column a policy reads cannot
+be dropped or renamed. Before this, any client could rename a table out of its
+policy, or put a trigger on it that copied the rows the policy hid into a table
+of its own (AUDIT-14 Z-2 to Z-4).
+
+**A subscription reads as its subscriber.** A change is re-read for each
+subscription with the identity that made the subscription, whoever committed
+it, so a row policy filters every delta as it filters the snapshot (Z-1).
 
 ## What is not defended
 

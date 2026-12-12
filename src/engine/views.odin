@@ -169,6 +169,13 @@ tx_source_table :: proc(
 		if len(args) > 0 {
 			return nil, false, errf(.Sql_Unsupported, "table %s does not take parameters", name)
 		}
+		// Once the database grants anything, reading a table takes SELECT, as
+		// writing it takes its action: GRANT SELECT was accepted and never
+		// asked (AUDIT-14 Z-5). Every read of a table comes through here: a
+		// FROM, a subquery, a view's tables, a subscription.
+		allowed, allow_err := permission_allows(tx, name, "select")
+		if allow_err.kind != .None do return nil, false, allow_err
+		if !allowed do return nil, false, errf(.Permission_Denied, "the current identity may not select %s", name)
 		return resolved, false, ERROR_NONE
 	}
 	if table_err.kind != .Table_Not_Found do return nil, false, table_err
