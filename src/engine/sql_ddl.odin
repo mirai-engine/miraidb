@@ -80,6 +80,14 @@ sql_exec_alter_table :: proc(tx: ^Tx, stmt: Alter_Table_Stmt) -> (Sql_Result, Er
 		}
 		return Sql_Result{kind = .Ack, commit_seq = tx.store.commit_seq}, ERROR_NONE
 	}
+	for column in ([]string{stmt.drop_column, stmt.rename_column}) {
+		if len(column) == 0 do continue
+		policy, used, policy_err := policy_using_column(tx, stmt.table, column)
+		if policy_err.kind != .None do return {}, policy_err
+		if used {
+			return {}, errf(.Invalid_Argument, "column %s of %s is read by policy %s: drop the policy first", column, stmt.table, policy)
+		}
+	}
 	if len(stmt.drop_column) > 0 {
 		if drop_err := tx_drop_column(tx, stmt.table, stmt.drop_column); drop_err.kind != .None {
 			return {}, drop_err
@@ -100,6 +108,9 @@ sql_exec_alter_table :: proc(tx: ^Tx, stmt: Alter_Table_Stmt) -> (Sql_Result, Er
 			return {}, rename_err
 		}
 		if follow_err := alter_follow_rename_table(tx, stmt.table, stmt.rename_to); follow_err.kind != .None {
+			return {}, follow_err
+		}
+		if follow_err := policies_follow_rename(tx, stmt.table, stmt.rename_to); follow_err.kind != .None {
 			return {}, follow_err
 		}
 		return Sql_Result{kind = .Ack, commit_seq = tx.store.commit_seq}, ERROR_NONE

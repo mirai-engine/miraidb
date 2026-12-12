@@ -1,5 +1,6 @@
 package engine
 
+import "core:fmt"
 import "core:strings"
 
 // Row-level security is declarative data: `_policy` holds one row per policy
@@ -145,6 +146,66 @@ policy_parse :: proc(tx: ^Tx, table, sql: string, set: ^Policy_Set) -> (^Expr, E
 		return nil, errf(.Sql_Syntax, "policy %s is not a predicate", sql)
 	}
 	return select_stmt.where_clause, ERROR_NONE
+}
+
+// policies_follow_rename moves what names a table by its name, its policies and
+// its grants, to the new name, as PostgreSQL's follow the table itself. Left
+// behind, the renamed table had no policy, and a table made later under the
+// old name inherited it (AUDIT-14 Z-2).
+@(private)
+policies_follow_rename :: proc(tx: ^Tx, old_name, new_name: string) -> Error {
+	catalog_scope()
+	for table in ([]string{POLICY_TABLE, GRANT_TABLE}) {
+		if tx_table_probe(tx, table) == nil do continue
+		sql := fmt.tprintf("UPDATE %s SET table_name = ? WHERE lower(table_name) = lower(?)", table)
+		result, err := sql_execute_in_tx_params(tx, sql, []Value{value_string(new_name), value_string(old_name)})
+		if err.kind != .None do return err
+		sql_result_destroy(&result)
+	}
+	return ERROR_NONE
+}
+
+// policy_using_column names a policy on `table` whose predicate reads
+// `column`, which an ALTER must not drop or rename from under it: every read
+// of the table would fail on the missing column.
+@(private)
+policy_using_column :: proc(tx: ^Tx, table, column: string) -> (name: string, found: bool, err: Error) {
+	if tx_table_probe(tx, POLICY_TABLE) == nil do return
+	rows := make([dynamic]Row)
+	defer delete(rows)
+	if collect_err := tx_collect(tx, POLICY_TABLE, &rows); collect_err.kind != .None do return "", false, collect_err
+	for row in rows {
+		if row.values[1].kind != .String || !strings.equal_fold(row.values[1].s, table) do continue
+		for text in ([]Value{row.values[2], row.values[3]}) {
+			if text.kind != .String || len(text.s) == 0 do continue
+			if sql_reads_column(text.s, column) do return row.values[0].s, true, ERROR_NONE
+		}
+	}
+	return
+}
+
+// sql_reads_column reports whether an expression's text names a column.
+@(private)
+sql_reads_column :: proc(sql, column: string) -> bool {
+	Probe :: struct {
+		column: string,
+		found:  bool,
+	}
+	query, expr, err := sql_parse_expression(sql)
+	defer query_destroy(&query)
+	if err.kind != .None {
+		error_free(&err)
+		return false
+	}
+	probe := Probe{column = column}
+	expr_walk(expr, proc(node: ^Expr, user: rawptr) -> bool {
+		probe := (^Probe)(user)
+		if reference, ok := node^.(Column_Expr); ok && strings.equal_fold(reference.name, probe.column) {
+			probe.found = true
+		}
+		return true
+	}, &probe)
+	return probe.found
 }
 
 // policy_load parses every policy that applies to `table`. An absent `_policy`

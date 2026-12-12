@@ -134,3 +134,35 @@ test_a_subscription_reads_as_its_subscriber :: proc(t: ^testing.T) {
 	for body in captured.bodies do if body == "ana-new" do saw_own = true
 	testing.expect(t, saw_own, "Ana's subscription sees her own new note")
 }
+
+// Z-2: a policy goes with its table when the table is renamed, and a table
+// made later under the old name does not inherit it. A column a policy reads
+// cannot be dropped or renamed from under it. (Run by the host: who may
+// rename is Z-3's.)
+@(test)
+test_a_policy_follows_its_table :: proc(t: ^testing.T) {
+	c, ok := two_clients(t)
+	if !ok do return
+	defer two_clients_close(&c)
+	host := &c.store.default_session
+	c.store.host_access = true
+	run_in(t, host, "ALTER TABLE note RENAME TO note2")
+	c.store.host_access = false
+	testing.expect_value(t, count_in(t, c.luis, "SELECT count(*) FROM note2"), i64(1))
+	testing.expect_value(t, count_in(t, c.ana, "SELECT count(*) FROM note2"), i64(2))
+	c.store.host_access = true
+	run_in(t, host, "CREATE TABLE note (id INTEGER PRIMARY KEY, owner IDENTITY, body TEXT)")
+	run_in(t, host, fmt.tprintf("INSERT INTO note (owner, body) VALUES ('%s', 'x'), ('%s', 'y')", ANA, LUIS))
+	c.store.host_access = false
+	testing.expect_value(t, count_in(t, c.luis, "SELECT count(*) FROM note"), i64(2))
+	c.store.host_access = true
+	for sql in ([]string{"ALTER TABLE note2 DROP COLUMN owner", "ALTER TABLE note2 RENAME COLUMN owner TO who"}) {
+		result, err := db.sql_execute_in(host, sql)
+		testing.expectf(t, err.kind == .Invalid_Argument, "%s: %v %s", sql, err.kind, err.message)
+		db.error_free(&err)
+		db.sql_result_destroy(&result)
+	}
+	run_in(t, host, "ALTER TABLE note2 DROP COLUMN body")
+	c.store.host_access = false
+	testing.expect_value(t, count_in(t, c.luis, "SELECT count(*) FROM note2"), i64(1))
+}
