@@ -567,16 +567,12 @@ serve :: proc(connection: ^Connection) {
 		return
 	}
 	statement_begin(connection.port)
-	// The request runs in a session of its own, as its token's identity or as
-	// nobody, never as the identity a previous request left (A5).
-	request_session: db.Session
-	db.host_session_init(host, &request_session)
-	db.session_set_identity(&request_session, identity)
-	outer := host.session
-	host.session = &request_session
-	response := db.http_handle(host, request)
-	host.session = outer
-	db.session_destroy(&request_session)
+	// The request runs in its connection's session, which is new, as its
+	// token's identity or as nobody, never as the identity a previous request
+	// left (A5). What it subscribes to or listens on is the connection's, and
+	// goes with it (AUDIT-16 NET-8).
+	if session := db.host_client_session(host, owner); session != nil do db.session_set_identity(session, identity)
+	response := db.http_handle_owned(host, request, owner)
 	db.http_request_destroy(&request)
 	statement_end(connection.port)
 	_ = send(connection, response)

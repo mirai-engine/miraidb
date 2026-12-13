@@ -344,7 +344,9 @@ wire_dispatch_owned :: proc(host: ^Host, data: []u8, owner: u64) -> []u8 {
 		)
 	case WIRE_UNSUBSCRIBE:
 		id := br_read_u64(&r)
-		removed := host_unsubscribe(host, id)
+		// Only the connection that made a subscription ends it: any client could
+		// end another's by its id (AUDIT-16 NET-7).
+		removed := host_unsubscribe_owned(host, id, owner)
 		return wire_encode_result(
 			Sql_Result {
 				kind = .Ack,

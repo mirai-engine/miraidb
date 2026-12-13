@@ -647,8 +647,19 @@ host_drop_owned :: proc(host: ^Host, owner: u64) -> int {
 }
 
 host_unsubscribe :: proc(host: ^Host, id: u64) -> bool {
+	for subscription in host.subscriptions {
+		if subscription.id != id do continue
+		return host_unsubscribe_owned(host, id, subscription.owner)
+	}
+	return false
+}
+
+// host_unsubscribe_owned drops a subscription only when `owner` made it, and
+// says whether it did.
+host_unsubscribe_owned :: proc(host: ^Host, id: u64, owner: u64) -> bool {
 	for subscription, i in host.subscriptions {
 		if subscription.id != id do continue
+		if subscription.owner != owner do return false
 		free_subscription_queries(subscription.queries)
 		delete(subscription.queries)
 		free(subscription)

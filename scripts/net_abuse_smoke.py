@@ -32,6 +32,7 @@ from broker_smoke import (
     query_message,
     read_pg_message,
     send_pg_message,
+    subscribe_message,
     wait_healthy,
     ws_open,
     ws_read_frames,
@@ -378,6 +379,37 @@ def main() -> int:
         check("a message sent in two fragments is answered whole", answer.startswith(b"\x82") and is_result(answer[2:]), answer[:30])
         check("a close is answered with a close", after(frame(b"\x03\xe8", opcode=8)).startswith(b"\x88\x02\x03\xe8"))
         check("the server is up after the frame checks", healthy(server, port))
+    finally:
+        stop(server)
+
+    # --- A subscription is its connection's (NET-7, NET-8). ---------------
+    server, port, _ = start("owners")
+    try:
+        def metric(name: str) -> int:
+            text = raw(port, b"GET /metrics HTTP/1.1\r\n\r\n").split(b"\r\n\r\n", 1)[1].decode()
+            for line in text.splitlines():
+                if line.startswith(name + " "):
+                    return int(line.split()[1])
+            return -1
+
+        raw(port, http_post("/query", query_message("CREATE TABLE watched (id INTEGER PRIMARY KEY, v TEXT)")))
+        connection, pending = ws_open(port)
+        ws_send(connection, subscribe_message("SELECT * FROM watched"))
+        frames, pending = ws_read_frames(connection, pending, 1)
+        subscription = struct.unpack_from("<Q", frames[0][1], 4)[0]
+        answer = raw(port, http_post("/unsubscribe", struct.pack("<IQ", 4, subscription)))
+        raw(port, http_post("/query", query_message("INSERT INTO watched VALUES (1, 'x')")))
+        delta = ws_answer(connection, pending, 5)
+        check("another client cannot end a subscription by its id", delta is not None, answer[-20:])
+        connection.close()
+        time.sleep(0.5)
+        baseline = metric("miraidb_subscriptions")
+        for _ in range(100):
+            raw(port, http_post("/subscribe", subscribe_message("SELECT * FROM watched WHERE v <> 'q'")))
+        time.sleep(0.5)
+        left = metric("miraidb_subscriptions")
+        check("subscriptions made over HTTP go with their connection", left == baseline, f"{baseline} -> {left}")
+        check("the server is up after the subscription checks", healthy(server, port))
     finally:
         stop(server)
 

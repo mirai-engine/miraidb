@@ -215,6 +215,14 @@ client_drops :: proc(host: ^Host) -> u64 {
 // message, so the same dispatcher serves plain queries, reducer calls and
 // subscriptions.
 http_handle :: proc(host: ^Host, request: Http_Request) -> []u8 {
+	return http_handle_owned(host, request, 0)
+}
+
+// http_handle_owned is http_handle for a connection the host registered: what
+// the request subscribes to belongs to `owner` and goes with the connection.
+// Subscriptions made over HTTP had no owner, and stayed after every request
+// (AUDIT-16 NET-8).
+http_handle_owned :: proc(host: ^Host, request: Http_Request, owner: u64) -> []u8 {
 	if host != nil && host.max_request_bytes > 0 && len(request.body) > host.max_request_bytes {
 		return http_response(413, "text/plain", transmute([]u8)string("request body too large"))
 	}
@@ -229,7 +237,7 @@ http_handle :: proc(host: ^Host, request: Http_Request) -> []u8 {
 		}
 		effective.body = body
 	}
-	response := http_dispatch(host, effective)
+	response := http_dispatch(host, effective, owner)
 	if request.accepts_zlib && len(response) > 0 {
 		// The compressed message is a new one; the plain one goes.
 		compressed := http_compress_response(response)
@@ -275,7 +283,7 @@ http_compress_response :: proc(raw: []u8) -> []u8 {
 }
 
 @(private)
-http_dispatch :: proc(host: ^Host, request: Http_Request) -> []u8 {
+http_dispatch :: proc(host: ^Host, request: Http_Request, owner: u64) -> []u8 {
 	if request.method == "GET" && request.path == "/health" {
 		return http_response(200, "text/plain", transmute([]u8)string("ok"))
 	}
@@ -306,7 +314,7 @@ http_dispatch :: proc(host: ^Host, request: Http_Request) -> []u8 {
 	}
 	switch request.path {
 	case "/call", "/query", "/subscribe", "/unsubscribe", "/wire":
-		body := wire_request(host, request.body)
+		body := wire_request_owned(host, request.body, owner)
 		response := http_response(200, "application/octet-stream", body)
 		delete(body)
 		return response
