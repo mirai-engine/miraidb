@@ -454,9 +454,15 @@ sqlite_file_write_journaled :: proc(path: string, image: []u8, vfs: ^Vfs = nil) 
 				return error_wrap(sync_err, .Io, "cannot flush %s: %s", journal_path, sync_err.message)
 			}
 			fs.ops.close(file)
+			// The journal is new: its name must survive a power loss before
+			// the file it can restore moves (AUDIT-14 D-4).
+			if dir_err := fs.ops.sync_dir(fs, vfs_parent(journal_path)); dir_err.kind != .None {
+				return error_wrap(dir_err, .Io, "cannot sync the directory of %s: %s", journal_path, dir_err.message)
+			}
 			journaled = true
 		}
 	}
+	created := !log_file_exists(vfs, path)
 	file, open_err := fs.ops.open(fs, path, {.Read, .Write, .Create})
 	if open_err.kind != .None do return error_wrap(open_err, .Io, "cannot write %s: %s", path, open_err.message)
 	if _, seek_err := fs.ops.seek(file, 0); seek_err.kind != .None {
@@ -476,6 +482,11 @@ sqlite_file_write_journaled :: proc(path: string, image: []u8, vfs: ^Vfs = nil) 
 		return error_wrap(sync_err, .Io, "cannot flush %s: %s", path, sync_err.message)
 	}
 	fs.ops.close(file)
+	if created {
+		if dir_err := fs.ops.sync_dir(fs, vfs_parent(path)); dir_err.kind != .None {
+			return error_wrap(dir_err, .Io, "cannot sync the directory of %s: %s", path, dir_err.message)
+		}
+	}
 	if journaled {
 		if remove_err := fs.ops.remove(fs, journal_path); remove_err.kind != .None {
 			return error_wrap(remove_err, .Io, "cannot remove %s: %s", journal_path, remove_err.message)

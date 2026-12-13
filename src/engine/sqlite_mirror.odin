@@ -962,8 +962,6 @@ mirror_journal_path :: proc(m: ^Sqlite_Mirror) -> string {
 	return strings.concatenate({m.path, "-journal"}, m.alloc)
 }
 
-// mirror_page_checksum is SQLite's own journal checksum: every two-hundredth
-// byte of the page, added to the nonce that heads the journal.
 // mirror_journal_nonce is the random number a journal's page checksums start
 // from, as SQLite's. One derived from the change counter repeats across
 // journals, so pages a crash left from an earlier journal of the same layout
@@ -974,6 +972,8 @@ mirror_journal_nonce :: proc() -> u32 {
 	return u32(bytes[0]) | u32(bytes[1]) << 8 | u32(bytes[2]) << 16 | u32(bytes[3]) << 24
 }
 
+// mirror_page_checksum is SQLite's own journal checksum: every two-hundredth
+// byte of the page, added to the nonce that heads the journal.
 @(private)
 mirror_page_checksum :: proc(bytes: []u8, nonce: u32) -> u32 {
 	sum := nonce
@@ -1018,6 +1018,9 @@ mirror_write_journal :: proc(m: ^Sqlite_Mirror, original_count: int) -> (journal
 		at += stride
 	}
 	fs := log_vfs_or_os(m.vfs)
+	// The journal is truncated after a commit, not removed, so only the commit
+	// that creates it syncs its directory, as SQLite's does (AUDIT-14 D-4).
+	created := !log_file_exists(m.vfs, path)
 	file, open_err := fs.ops.open(fs, path, {.Read, .Write, .Create, .Trunc})
 	if open_err.kind != .None {
 		return nil, error_wrap(open_err, .Io, "cannot write %s: %s", path, open_err.message)
@@ -1030,6 +1033,14 @@ mirror_write_journal :: proc(m: ^Sqlite_Mirror, original_count: int) -> (journal
 		if sync_err := fs.ops.sync(file); sync_err.kind != .None {
 			fs.ops.close(file)
 			return nil, error_wrap(sync_err, .Io, "cannot flush %s: %s", path, sync_err.message)
+		}
+		// A journal whose name a power loss takes cannot roll back the pages
+		// that move next.
+		if created {
+			if dir_err := fs.ops.sync_dir(fs, vfs_parent(path)); dir_err.kind != .None {
+				fs.ops.close(file)
+				return nil, error_wrap(dir_err, .Io, "cannot sync the directory of %s: %s", path, dir_err.message)
+			}
 		}
 	}
 	// The caller truncates it once the pages are durable, and closes it.

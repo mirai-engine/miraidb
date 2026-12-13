@@ -2,6 +2,7 @@ package tests
 
 import "core:fmt"
 import "core:log"
+import "core:os"
 import "core:strings"
 import "core:testing"
 
@@ -223,4 +224,39 @@ test_journal_nonce_is_random :: proc(t: ^testing.T) {
 	differs := false
 	for _ in 0 ..< 8 do if db.mirror_journal_nonce() != first do differs = true
 	testing.expect(t, differs, "eight journals did not all start from the same nonce")
+}
+
+// A rollback journal a commit creates is a new name in the directory: until the
+// directory is synced, a power loss may take the journal and leave the pages it
+// was there to restore half written. The commit that creates it syncs the
+// directory; the commits after it, which find it truncated, do not
+// (AUDIT-14 D-4, as SQLite's journal_mode=truncate).
+@(test)
+test_new_journal_syncs_its_directory :: proc(t: ^testing.T) {
+	path := "_test_journal_dir.db"
+	journal := "_test_journal_dir.db-journal"
+	os.remove(path)
+	os.remove(journal)
+	defer os.remove(path)
+	defer os.remove(journal)
+	if !testing.expect(t, db.sqlite_create_empty_file(path)) do return
+	conn, open_err := db.embed_open(path)
+	if !testing.expectf(t, db.error_ok(open_err), "open: %s", open_err.message) do return
+	defer db.embed_close(conn)
+	fault := db.vfs_fault_new(db.vfs_os())
+	defer db.vfs_fault_destroy(fault)
+	db.store_set_mirror_vfs(conn.store, fault)
+	// Armed past any call it will see: it only counts.
+	db.vfs_fault_arm(fault, .Sync_Dir, max(u64))
+	exec_ok :: proc(t: ^testing.T, conn: ^db.Embed_Conn, sql: string) {
+		err := db.embed_exec(conn, sql)
+		testing.expectf(t, db.error_ok(err), "%s: %s", sql, err.message)
+		db.error_free(&err)
+	}
+	exec_ok(t, conn, "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
+	exec_ok(t, conn, "INSERT INTO t (v) VALUES ('first')")
+	first := db.vfs_fault_calls(fault)
+	testing.expectf(t, first >= 1, "creating the journal synced its directory %d times", first)
+	exec_ok(t, conn, "INSERT INTO t (v) VALUES ('second')")
+	testing.expectf(t, db.vfs_fault_calls(fault) == first, "a commit that reuses the journal synced the directory: %d, then %d", first, db.vfs_fault_calls(fault))
 }
