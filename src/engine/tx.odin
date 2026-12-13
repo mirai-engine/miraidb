@@ -2813,14 +2813,6 @@ tx_commit :: proc(tx: ^Tx) -> Error {
 			return sync_err
 		}
 	}
-	// The attached databases commit first; one that fails is the transaction's
-	// failure.
-	if tx.attached_txs != nil {
-		if attached_err := tx_attached_commit(tx); attached_err.kind != .None {
-			tx_discard(tx)
-			return attached_err
-		}
-	}
 	started_us := now_microseconds()
 	// The ops go in the store's buffer, kept from commit to commit: a 256-row
 	// write made and zeroed 62 KB of them each time, 25 us of its commit
@@ -2843,12 +2835,22 @@ tx_commit :: proc(tx: ^Tx) -> Error {
 	}
 	// A commit hook may turn the commit of a transaction that changed something
 	// into a rollback, which SQLite reports as a failed constraint.
-	if (len(ops) > 0 || tx.wrote) && tx_session(tx).hooks.commit != nil && tx_session(tx).hooks.commit(tx_session(tx).hooks.commit_ctx) {
+	// It is asked before any database commits: the attached ones committed
+	// first and kept their part when the hook refused the rest (DUR-6).
+	if (len(ops) > 0 || tx.wrote || len(tx.attached_txs) > 0) && tx_session(tx).hooks.commit != nil && tx_session(tx).hooks.commit(tx_session(tx).hooks.commit_ctx) {
 		// The discard frees the transaction, so the session is read before it.
 		session := tx_session(tx)
 		tx_discard(tx)
 		session_fire_rollback(session)
 		return errf(.Check_Violation, "constraint failed")
+	}
+	// The attached databases commit next; one that fails is the transaction's
+	// failure.
+	if tx.attached_txs != nil {
+		if attached_err := tx_attached_commit(tx); attached_err.kind != .None {
+			tx_discard(tx)
+			return attached_err
+		}
 	}
 	// Ephemeral operations are applied to the live store but never logged, so
 	// temporary tables and their rows vanish on reopen.
@@ -3310,9 +3312,11 @@ tx_prepare :: proc(tx: ^Tx) -> (^Prepared_Tx, Error) {
 	// may refuse it, a .sqlite file kept current, virtual tables that commit
 	// their part. A transaction that needs one commits by itself; it used to be
 	// grouped and skip them.
-	if tx_session(tx).hooks.commit != nil || len(tx.store.sqlite_mirror) > 0 || len(tx.vtabs_written) > 0 {
+	// One that wrote an attached database commits by itself too: the group
+	// commits the main store's part, and the attached part was dropped.
+	if tx_session(tx).hooks.commit != nil || len(tx.store.sqlite_mirror) > 0 || len(tx.vtabs_written) > 0 || len(tx.attached_txs) > 0 {
 		tx_discard(tx)
-		return nil, errf(.Sql_Unsupported, "a transaction with a commit hook, a .sqlite file or virtual tables commits by itself, not in a group")
+		return nil, errf(.Sql_Unsupported, "a transaction with a commit hook, a .sqlite file, virtual tables or attached databases commits by itself, not in a group")
 	}
 	ops := tx_build_ops(tx)
 	temp := make([]bool, len(ops), context.temp_allocator)
