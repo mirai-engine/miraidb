@@ -273,6 +273,16 @@ fp_decode :: proc(value: f64, iRound_in: int, mxRound: int) -> Fp_Decode {
 }
 
 
+// fp_put_zeros appends `n` zeros at once: a precision of 10^8 appended them a
+// byte at a time, three times slower than SQLite (DE-73).
+@(private = "file")
+fp_put_zeros :: proc(out: ^[dynamic]u8, n: int) {
+	if n <= 0 do return
+	start := len(out)
+	resize(out, start + n)
+	mem.set(&out[start], '0', n)
+}
+
 // sqlite_format_double renders a double as SQLite's printf does for %f, %e,
 // %E, %g and %G with the flags given: the text without the width's padding,
 // the sign it starts with, and whether padding goes between the sign and the
@@ -368,13 +378,13 @@ sqlite_format_double :: proc(
 		j = min(e2 + 1, d.n)
 		append(&out, ..d.buffer[d.start:d.start + j])
 		e2 -= j
-		for ; e2 >= 0; e2 -= 1 do append(&out, '0')
+		if e2 >= 0 do fp_put_zeros(&out, e2 + 1)
 		e2 = -1
 	}
 	if dp_flag do append(&out, '.')
 	if e2 < -1 && precision > 0 {
 		nn := min(-1 - e2, precision)
-		for _ in 0 ..< nn do append(&out, '0')
+		fp_put_zeros(&out, nn)
 		precision -= nn
 	}
 	if precision > 0 {
@@ -383,7 +393,7 @@ sqlite_format_double :: proc(
 			append(&out, ..d.buffer[d.start + j:d.start + j + nn])
 			precision -= nn
 		}
-		if precision > 0 && !rtz do for _ in 0 ..< precision do append(&out, '0')
+		if precision > 0 && !rtz do fp_put_zeros(&out, precision)
 	}
 	if rtz && dp_flag {
 		for len(out) > 0 && out[len(out) - 1] == '0' do pop(&out)

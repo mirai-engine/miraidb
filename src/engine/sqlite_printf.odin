@@ -106,7 +106,11 @@ printf_put_string :: proc(s: ^Printf_Out, text: string) {
 // printf_put_char appends `n` copies of a byte, as sqlite3_str_appendchar.
 printf_put_char :: proc(s: ^Printf_Out, n: int, ch: u8) {
 	if n <= 0 || !printf_room(s, n) do return
-	for _ in 0 ..< n do append(&s.text, ch)
+	// Grown once and filled: a byte at a time, a width of 10^9 spent its time
+	// in the appends (AUDIT-16 follow-up, DE-73).
+	start := len(s.text)
+	resize(&s.text, start + n)
+	mem.set(&s.text[start], ch, n)
 }
 
 // The arguments, read as SQLite reads them: from a SQL call with
