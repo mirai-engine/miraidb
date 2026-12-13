@@ -63,13 +63,6 @@ KNOWN = {
     # An index page typed as a table page, in an index the engine does not
     # walk when it opens the file.
     "index_leaf_as_table_leaf": "lax",
-    # Schemas SQLite refuses as malformed (SQF-10).
-    "schema_dup_table_name": "lax",
-    "schema_sql_garbage": "lax",
-    "schema_trigger_bad": "lax",
-    "schema_type_null": "lax",
-    "schema_unknown_type_row": "lax",
-    "schema_view_bad": "lax",
 }
 
 

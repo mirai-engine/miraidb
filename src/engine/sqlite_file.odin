@@ -868,6 +868,8 @@ Sqlite_Master_Ctx :: struct {
 	trees:   [dynamic]Sqlite_Index_Tree,
 	sequence_root: u32,
 	catalog: [dynamic]string,
+	// odd_name is the first schema row of a type SQLite does not know.
+	odd_name: string,
 }
 
 @(private)
@@ -886,6 +888,19 @@ sqlite_master_visit :: proc(user: rawptr, rowid: i64, payload: []u8) -> bool {
 	kind := values[0]
 	name := values[1]
 	sql := values[4]
+	// A row of no type SQLite knows, or of none, with a statement to run is a
+	// schema SQLite refuses as malformed (SQF-10); the engine skipped it.
+	if sql.kind == .String && len(sql.s) > 0 && len(ctx.odd_name) == 0 {
+		known := kind.kind == .String
+		if known {
+			switch strings.to_lower(kind.s, context.temp_allocator) {
+			case "table", "index", "view", "trigger":
+			case:
+				known = false
+			}
+		}
+		if !known do ctx.odd_name = name.kind == .String ? strings.clone(name.s, context.temp_allocator) : "?"
+	}
 	if name.kind == .String && sql.kind == .String && len(sql.s) > 0 {
 		append(&ctx.catalog, strings.clone(name.s, ctx.file.alloc))
 	}
@@ -1359,6 +1374,10 @@ sqlite_file_parse :: proc(
 	file.index_trees = ctx.trees[:]
 	file.sequence_root = ctx.sequence_root
 	file.catalog = ctx.catalog[:]
+	if len(ctx.odd_name) > 0 {
+		sqlite_file_destroy(&file)
+		return {}, errf(.Corrupt_Log, "malformed database schema (%s)", ctx.odd_name)
+	}
 	if bad, detail := sqlite_schema_check(&file); len(bad) > 0 {
 		err := len(detail) > 0 ? errf(.Corrupt_Log, "malformed database schema (%s) - %s", bad, detail) : errf(.Corrupt_Log, "malformed database schema (%s)", bad)
 		sqlite_file_destroy(&file)
@@ -1383,6 +1402,18 @@ sqlite_schema_check :: proc(file: ^Sqlite_File) -> (bad: string, detail: string)
 		return true
 	}
 	if file.sequence_root != 0 do roots[file.sequence_root] = true
+	// A CREATE that names another table than its row, one the schema already
+	// has: SQLite runs it and finds the table there (SQF-10).
+	names := make(map[string]bool, 8, context.temp_allocator)
+	for table in file.tables do names[strings.to_lower(table.name, context.temp_allocator)] = true
+	for object in file.others do if strings.equal_fold(object.kind, "view") do names[strings.to_lower(object.name, context.temp_allocator)] = true
+	for table in file.tables {
+		created := sqlite_create_name(table.sql)
+		if len(created) > 0 && !strings.equal_fold(created, table.name) && strings.to_lower(created, context.temp_allocator) in names do return table.name, ""
+	}
+	for object in file.others {
+		if problem := sqlite_object_sql_problem(object.kind, object.sql); len(problem) > 0 do return object.name, problem
+	}
 	for &table in file.tables {
 		upper := strings.to_upper(strings.trim_space(table.sql), context.temp_allocator)
 		if strings.has_prefix(upper, "CREATE VIRTUAL") do continue
@@ -1414,8 +1445,17 @@ sqlite_table_sql_problem :: proc(sql: string) -> string {
 	depth := 0
 	close := -1
 	at := 0
+	// expect_item: a column or a constraint must come next, after the opening
+	// parenthesis or a comma of the column list; an empty one (`x,,y`) is
+	// SQLite's syntax error, which the engine read past (SQF-10).
+	expect_item := false
 	for at < len(sql) {
 		c := sql[at]
+		if depth == 1 && expect_item && c != ' ' && c != '\t' && c != '\n' && c != '\r' {
+			if c == ',' || c == ')' do return fmt.tprintf("near \"%c\": syntax error", c)
+			expect_item = false
+		}
+		if depth == 1 && c == ',' do expect_item = true
 		switch c {
 		case '\'', '"', '`':
 			// A quoted name or string, a doubled quote inside it.
@@ -1435,6 +1475,7 @@ sqlite_table_sql_problem :: proc(sql: string) -> string {
 		case '(':
 			if open < 0 do open = at
 			depth += 1
+			if depth == 1 do expect_item = true
 		case ')':
 			depth -= 1
 			if depth < 0 do return "near \")\": syntax error"
@@ -1453,6 +1494,89 @@ sqlite_table_sql_problem :: proc(sql: string) -> string {
 		case:
 			return fmt.tprintf("near \"%s\": syntax error", word)
 		}
+	}
+	return ""
+}
+
+// sqlite_object_sql_problem reads the head of a view's or a trigger's CREATE
+// as SQLite's grammar has it, up to the word that says what it is: a view's
+// AS is followed by SELECT, VALUES or WITH, and a trigger names INSERT, UPDATE
+// or DELETE after its timing. What else either says is left to the parser
+// that runs it; a file whose head SQLite cannot parse is a malformed schema
+// SQLite refuses, which the engine kept as text (SQF-10).
+@(private)
+sqlite_object_sql_problem :: proc(kind, sql: string) -> string {
+	lexer := lexer_init(sql, context.temp_allocator)
+	next :: proc(l: ^Lexer) -> (Token, string) {
+		token := lexer_next(l)
+		return token, strings.to_upper(token.text, context.temp_allocator)
+	}
+	near :: proc(token: Token) -> string {
+		if token.kind == .EOF do return "incomplete input"
+		return fmt.tprintf("near \"%s\": syntax error", token.text)
+	}
+	token, word := next(&lexer)
+	if word != "CREATE" do return near(token)
+	token, word = next(&lexer)
+	if word == "TEMP" || word == "TEMPORARY" do token, word = next(&lexer)
+	if word != strings.to_upper(kind, context.temp_allocator) do return near(token)
+	token, word = next(&lexer)
+	if word == "IF" {
+		_, not_word := next(&lexer)
+		exists, exists_word := next(&lexer)
+		if not_word != "NOT" || exists_word != "EXISTS" do return near(exists)
+		token, word = next(&lexer)
+	}
+	if token.kind != .Ident && token.kind != .Quoted_Ident && token.kind != .String do return near(token)
+	token, word = next(&lexer)
+	if token.text == "." {
+		token, word = next(&lexer)
+		if token.kind != .Ident && token.kind != .Quoted_Ident && token.kind != .String do return near(token)
+		token, word = next(&lexer)
+	}
+	if strings.equal_fold(kind, "view") {
+		if token.text == "(" {
+			depth := 1
+			for depth > 0 {
+				token, word = next(&lexer)
+				if token.kind == .EOF do return near(token)
+				if token.text == "(" do depth += 1
+				if token.text == ")" do depth -= 1
+			}
+			token, word = next(&lexer)
+		}
+		if word != "AS" do return near(token)
+		token, word = next(&lexer)
+		if word != "SELECT" && word != "VALUES" && word != "WITH" do return near(token)
+		return ""
+	}
+	if word == "BEFORE" || word == "AFTER" {
+		token, word = next(&lexer)
+	} else if word == "INSTEAD" {
+		token, word = next(&lexer)
+		if word != "OF" do return near(token)
+		token, word = next(&lexer)
+	}
+	if word != "INSERT" && word != "UPDATE" && word != "DELETE" do return near(token)
+	return ""
+}
+
+// sqlite_create_name is the name a CREATE statement gives its object, ""
+// when the head does not read.
+@(private)
+sqlite_create_name :: proc(sql: string) -> string {
+	lexer := lexer_init(sql, context.temp_allocator)
+	for i := 0; i < 8; i += 1 {
+		token := lexer_next(&lexer)
+		if token.kind == .EOF || token.text == "(" do return ""
+		upper := strings.to_upper(token.text, context.temp_allocator)
+		switch upper {
+		case "CREATE", "TEMP", "TEMPORARY", "TABLE", "VIEW", "IF", "NOT", "EXISTS", "UNIQUE", "INDEX", "TRIGGER", "VIRTUAL":
+			if token.kind == .Ident do continue
+		}
+		after := lexer_next(&lexer)
+		if after.text == "." do return lexer_next(&lexer).text
+		return token.text
 	}
 	return ""
 }
