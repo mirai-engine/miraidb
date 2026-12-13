@@ -69,3 +69,35 @@ test_iif_takes_pairs :: proc(t: ^testing.T) {
 	testing.expect_value(t, scalar(t, store, "SELECT iif(0, 'a', 0, 'b', 'c')").s, "c")
 	testing.expect_value(t, scalar(t, store, "SELECT if('0', 'a', 'b')").s, "b")
 }
+
+// Names that need quotes survive the statements the engine writes for them:
+// an export, PRAGMA table_info of a view, and the tables behind fts5 and
+// rtree (AUDIT-16 SQL-7, SQL-21, SQL-22).
+@(test)
+test_names_that_need_quotes :: proc(t: ^testing.T) {
+	store, host := fresh_host(t, "quoted_names")
+	if store == nil do return
+	defer destroy_host(store, host, "quoted_names")
+	run_done(t, store, `CREATE TABLE "my t" (a INTEGER)`)
+	run_done(t, store, `INSERT INTO "my t" VALUES (1)`)
+	run_done(t, store, `CREATE TABLE "order" (b TEXT)`)
+	run_done(t, store, `INSERT INTO "order" VALUES ('x')`)
+	dump := db.export_sql(host, context.temp_allocator)
+	testing.expectf(t, strings_contains(dump, `INSERT INTO "my t" VALUES (1);`), "%s", dump)
+	testing.expectf(t, strings_contains(dump, `INSERT INTO "order" VALUES ('x');`), "%s", dump)
+
+	run_done(t, store, `CREATE VIEW "my view" AS SELECT a FROM "my t"`)
+	// A view's columns are SQLite's answer, under its rules.
+	store.sqlite_rules = true
+	info := run(t, store, `PRAGMA table_info("my view")`)
+	testing.expect_value(t, len(info.rows), 1)
+	db.sql_result_destroy(&info)
+	store.sqlite_rules = false
+
+	run_done(t, store, `CREATE VIRTUAL TABLE "my docs" USING fts5(body)`)
+	run_done(t, store, `INSERT INTO "my docs" (body) VALUES ('hello world')`)
+	testing.expect_value(t, scalar(t, store, `SELECT count(*) FROM "my docs" WHERE "my docs" MATCH 'hello'`).i, i64(1))
+	run_done(t, store, `CREATE VIRTUAL TABLE "my boxes" USING rtree(id, x0, x1, y0, y1)`)
+	run_done(t, store, `INSERT INTO "my boxes" VALUES (1, 0, 1, 0, 1)`)
+	testing.expect_value(t, scalar(t, store, `SELECT count(*) FROM "my boxes"`).i, i64(1))
+}

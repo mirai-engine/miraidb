@@ -17,10 +17,16 @@ export_sql :: proc(host: ^Host, alloc: mem.Allocator) -> string {
 	slice_sort_strings(names[:])
 	builder := strings.builder_make(alloc)
 	for name in names {
-		result, select_err := sql_execute(host.store, fmt.tprintf("SELECT * FROM %s", name))
+		// The name is quoted where it needs it, as SQLite's .dump writes it:
+		// "my t" was left out of the dump in silence and a table named order
+		// came out as INSERT INTO order (AUDIT-16 SQL-7).
+		spelled := strings.builder_make(context.temp_allocator)
+		sqlite_ident_put(&spelled, name)
+		quoted := strings.to_string(spelled)
+		result, select_err := sql_execute(host.store, fmt.tprintf("SELECT * FROM %s", quoted))
 		if select_err.kind != .None do continue
 		for row in result.rows {
-			fmt.sbprintf(&builder, "INSERT INTO %s VALUES (", name)
+			fmt.sbprintf(&builder, "INSERT INTO %s VALUES (", quoted)
 			for v, i in row {
 				if i > 0 do fmt.sbprint(&builder, ", ")
 				fmt.sbprint(&builder, value_sql_literal(v))

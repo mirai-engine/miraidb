@@ -120,7 +120,7 @@ fts_create :: proc(tx: ^Tx, name: string, module: string, columns: []string) -> 
 	}
 	settings := strings.join(columns, ",", tx.alloc)
 
-	create := strings.concatenate({"CREATE TABLE IF NOT EXISTS ", name, " ("}, tx.alloc)
+	create := strings.concatenate({"CREATE TABLE IF NOT EXISTS ", sql_text_quote(name, tx.alloc), " ("}, tx.alloc)
 	for column, i in columns {
 		if i > 0 do create = strings.concatenate({create, ", "}, tx.alloc)
 		create = strings.concatenate({create, column, " TEXT"}, tx.alloc)
@@ -130,19 +130,19 @@ fts_create :: proc(tx: ^Tx, name: string, module: string, columns: []string) -> 
 
 	terms := fts_terms_name(name, tx.alloc)
 	terms_sql := strings.concatenate(
-		{"CREATE TABLE IF NOT EXISTS ", terms, " (term TEXT NOT NULL, doc INTEGER NOT NULL, tf INTEGER NOT NULL)"},
+		{"CREATE TABLE IF NOT EXISTS ", sql_text_quote(terms, tx.alloc), " (term TEXT NOT NULL, doc INTEGER NOT NULL, tf INTEGER NOT NULL)"},
 		tx.alloc,
 	)
 	if err := fts_run(tx, terms_sql); err.kind != .None do return err
 	docs := fts_docs_name(name, tx.alloc)
 	docs_sql := strings.concatenate(
-		{"CREATE TABLE IF NOT EXISTS ", docs, " (doc INTEGER PRIMARY KEY, length INTEGER NOT NULL)"},
+		{"CREATE TABLE IF NOT EXISTS ", sql_text_quote(docs, tx.alloc), " (doc INTEGER PRIMARY KEY, length INTEGER NOT NULL)"},
 		tx.alloc,
 	)
 	if err := fts_run(tx, docs_sql); err.kind != .None do return err
 	stats := fts_stats_name(name, tx.alloc)
 	stats_sql := strings.concatenate(
-		{"CREATE TABLE IF NOT EXISTS ", stats, " (id INTEGER PRIMARY KEY, docs INTEGER NOT NULL, tokens INTEGER NOT NULL)"},
+		{"CREATE TABLE IF NOT EXISTS ", sql_text_quote(stats, tx.alloc), " (id INTEGER PRIMARY KEY, docs INTEGER NOT NULL, tokens INTEGER NOT NULL)"},
 		tx.alloc,
 	)
 	if err := fts_run(tx, stats_sql); err.kind != .None do return err
@@ -151,22 +151,22 @@ fts_create :: proc(tx: ^Tx, name: string, module: string, columns: []string) -> 
 	// instead of a scan of every document (the difference between O(1) and O(N)
 	// per insert).
 	docs_index := strings.concatenate(
-		{"CREATE INDEX IF NOT EXISTS ", docs, "_doc ON ", docs, " (doc)"},
+		{"CREATE INDEX IF NOT EXISTS ", sql_text_quote(strings.concatenate({docs, "_doc"}, tx.alloc), tx.alloc), " ON ", sql_text_quote(docs, tx.alloc), " (doc)"},
 		tx.alloc,
 	)
 	if err := fts_run(tx, docs_index); err.kind != .None do return err
-	seed := strings.concatenate({"INSERT INTO ", stats, " (id, docs, tokens) VALUES (1, 0, 0)"}, tx.alloc)
+	seed := strings.concatenate({"INSERT INTO ", sql_text_quote(stats, tx.alloc), " (id, docs, tokens) VALUES (1, 0, 0)"}, tx.alloc)
 	if err := fts_run(tx, seed); err.kind != .None do return err
 	// The postings index is created in this same transaction (index DDL is
 	// staged like rows), so the first query already reads an index. The cost of a
 	// query follows its matches; maintaining an index costs one probe per write.
 	term_index := strings.concatenate(
-		{"CREATE INDEX IF NOT EXISTS ", terms, "_term ON ", terms, " (term)"},
+		{"CREATE INDEX IF NOT EXISTS ", sql_text_quote(strings.concatenate({terms, "_term"}, tx.alloc), tx.alloc), " ON ", sql_text_quote(terms, tx.alloc), " (term)"},
 		tx.alloc,
 	)
 	if err := fts_run(tx, term_index); err.kind != .None do return err
 	doc_index := strings.concatenate(
-		{"CREATE INDEX IF NOT EXISTS ", terms, "_doc ON ", terms, " (doc)"},
+		{"CREATE INDEX IF NOT EXISTS ", sql_text_quote(strings.concatenate({terms, "_doc"}, tx.alloc), tx.alloc), " ON ", sql_text_quote(terms, tx.alloc), " (doc)"},
 		tx.alloc,
 	)
 	if err := fts_run(tx, doc_index); err.kind != .None do return err
@@ -341,7 +341,7 @@ fts_index_row :: proc(tx: ^Tx, table: Fts_Table, doc: Row_Id, values: []Value, i
 		length, existed := fts_doc_length(tx, table, doc)
 		old_length = length
 		had_doc = existed
-		del_terms := strings.concatenate({"DELETE FROM ", table.terms, " WHERE doc = ?"}, tx.alloc)
+		del_terms := strings.concatenate({"DELETE FROM ", sql_text_quote(table.terms, tx.alloc), " WHERE doc = ?"}, tx.alloc)
 		if delete_err := fts_run(tx, del_terms, []Value{value_int(i64(doc))}); delete_err.kind != .None {
 			return delete_err
 		}
@@ -349,7 +349,7 @@ fts_index_row :: proc(tx: ^Tx, table: Fts_Table, doc: Row_Id, values: []Value, i
 	seen := make(map[string]int, 8, tx.alloc)
 	defer delete(seen)
 	insert := strings.concatenate(
-		{"INSERT INTO ", table.terms, " (term, doc, tf) VALUES (?, ?, ?)"},
+		{"INSERT INTO ", sql_text_quote(table.terms, tx.alloc), " (term, doc, tf) VALUES (?, ?, ?)"},
 		tx.alloc,
 	)
 	total := 0
@@ -379,12 +379,12 @@ fts_index_row :: proc(tx: ^Tx, table: Fts_Table, doc: Row_Id, values: []Value, i
 	}
 	docs_table := fts_docs_name(table.name, tx.alloc)
 	if had_doc {
-		update := strings.concatenate({"UPDATE ", docs_table, " SET length = ? WHERE doc = ?"}, tx.alloc)
+		update := strings.concatenate({"UPDATE ", sql_text_quote(docs_table, tx.alloc), " SET length = ? WHERE doc = ?"}, tx.alloc)
 		if err := fts_run(tx, update, []Value{value_int(i64(total)), value_int(i64(doc))}); err.kind != .None {
 			return err
 		}
 	} else {
-		insert_length := strings.concatenate({"INSERT INTO ", docs_table, " (doc, length) VALUES (?, ?)"}, tx.alloc)
+		insert_length := strings.concatenate({"INSERT INTO ", sql_text_quote(docs_table, tx.alloc), " (doc, length) VALUES (?, ?)"}, tx.alloc)
 		if err := fts_run(tx, insert_length, []Value{value_int(i64(doc)), value_int(i64(total))}); err.kind != .None {
 			return err
 		}
@@ -417,13 +417,13 @@ fts_remove_row :: proc(tx: ^Tx, table: Fts_Table, doc: Row_Id) -> Error {
 		delete_key(documents, doc)
 	}
 	length, existed := fts_doc_length(tx, table, doc)
-	del_terms := strings.concatenate({"DELETE FROM ", table.terms, " WHERE doc = ?"}, tx.alloc)
+	del_terms := strings.concatenate({"DELETE FROM ", sql_text_quote(table.terms, tx.alloc), " WHERE doc = ?"}, tx.alloc)
 	if delete_err := fts_run(tx, del_terms, []Value{value_int(i64(doc))}); delete_err.kind != .None {
 		return delete_err
 	}
 	if !existed do return ERROR_NONE
 	del_docs := strings.concatenate(
-		{"DELETE FROM ", fts_docs_name(table.name, tx.alloc), " WHERE doc = ?"},
+		{"DELETE FROM ", sql_text_quote(fts_docs_name(table.name, tx.alloc), tx.alloc), " WHERE doc = ?"},
 		tx.alloc,
 	)
 	if delete_err := fts_run(tx, del_docs, []Value{value_int(i64(doc))}); delete_err.kind != .None {
@@ -437,13 +437,13 @@ fts_remove_row :: proc(tx: ^Tx, table: Fts_Table, doc: Row_Id) -> Error {
 @(private)
 fts_remove_row_length :: proc(tx: ^Tx, table: Fts_Table, doc: Row_Id) -> (length: int, existed: bool, err: Error) {
 	length, existed = fts_doc_length(tx, table, doc)
-	del_terms := strings.concatenate({"DELETE FROM ", table.terms, " WHERE doc = ?"}, tx.alloc)
+	del_terms := strings.concatenate({"DELETE FROM ", sql_text_quote(table.terms, tx.alloc), " WHERE doc = ?"}, tx.alloc)
 	if delete_err := fts_run(tx, del_terms, []Value{value_int(i64(doc))}); delete_err.kind != .None {
 		return 0, false, delete_err
 	}
 	if !existed do return 0, false, ERROR_NONE
 	del_docs := strings.concatenate(
-		{"DELETE FROM ", fts_docs_name(table.name, tx.alloc), " WHERE doc = ?"},
+		{"DELETE FROM ", sql_text_quote(fts_docs_name(table.name, tx.alloc), tx.alloc), " WHERE doc = ?"},
 		tx.alloc,
 	)
 	if delete_err := fts_run(tx, del_docs, []Value{value_int(i64(doc))}); delete_err.kind != .None {
@@ -472,7 +472,7 @@ fts_docs_name :: proc(name: string, alloc := context.temp_allocator) -> string {
 @(private)
 fts_stats_read :: proc(tx: ^Tx, table: Fts_Table) -> (docs: int, tokens: int) {
 	sql := strings.concatenate(
-		{"SELECT docs, tokens FROM ", fts_stats_name(table.name, tx.alloc), " WHERE id = 1"},
+		{"SELECT docs, tokens FROM ", sql_text_quote(fts_stats_name(table.name, tx.alloc), tx.alloc), " WHERE id = 1"},
 		tx.alloc,
 	)
 	result, err := sql_execute_in_tx(tx, sql)
@@ -490,7 +490,7 @@ fts_stats_adjust :: proc(tx: ^Tx, table: Fts_Table, docs_delta: int, tokens_delt
 	if next_docs < 0 do next_docs = 0
 	if next_tokens < 0 do next_tokens = 0
 	sql := strings.concatenate(
-		{"UPDATE ", fts_stats_name(table.name, tx.alloc), " SET docs = ?, tokens = ? WHERE id = 1"},
+		{"UPDATE ", sql_text_quote(fts_stats_name(table.name, tx.alloc), tx.alloc), " SET docs = ?, tokens = ? WHERE id = 1"},
 		tx.alloc,
 	)
 	return fts_run(tx, sql, []Value{value_int(i64(next_docs)), value_int(i64(next_tokens))})
@@ -500,7 +500,7 @@ fts_stats_adjust :: proc(tx: ^Tx, table: Fts_Table, docs_delta: int, tokens_delt
 @(private)
 fts_doc_length :: proc(tx: ^Tx, table: Fts_Table, doc: Row_Id) -> (length: int, found: bool) {
 	sql := strings.concatenate(
-		{"SELECT length FROM ", fts_docs_name(table.name, tx.alloc), " WHERE doc = ?"},
+		{"SELECT length FROM ", sql_text_quote(fts_docs_name(table.name, tx.alloc), tx.alloc), " WHERE doc = ?"},
 		tx.alloc,
 	)
 	result, err := sql_execute_in_tx_params(tx, sql, []Value{value_int(i64(doc))})
@@ -850,10 +850,10 @@ fts_prefix_rows :: proc(tx: ^Tx, table: Fts_Table, prefix: string) -> (map[Row_I
 	sql: string
 	params: []Value
 	if len(high) > 0 {
-		sql = strings.concatenate({"SELECT doc, tf FROM ", table.terms, " WHERE term >= ? AND term < ?"}, tx.alloc)
+		sql = strings.concatenate({"SELECT doc, tf FROM ", sql_text_quote(table.terms, tx.alloc), " WHERE term >= ? AND term < ?"}, tx.alloc)
 		params = []Value{value_string(low), value_string(high)}
 	} else {
-		sql = strings.concatenate({"SELECT doc, tf FROM ", table.terms, " WHERE term >= ?"}, tx.alloc)
+		sql = strings.concatenate({"SELECT doc, tf FROM ", sql_text_quote(table.terms, tx.alloc), " WHERE term >= ?"}, tx.alloc)
 		params = []Value{value_string(low)}
 	}
 	result, err := sql_execute_in_tx_params(tx, sql, params)
@@ -889,7 +889,7 @@ fts_merge_group :: proc(docs: ^map[Row_Id]bool, group: []map[Row_Id]int) {
 @(private)
 fts_term_rows :: proc(tx: ^Tx, table: Fts_Table, word: string) -> (map[Row_Id]int, Error) {
 	postings := make(map[Row_Id]int)
-	sql := strings.concatenate({"SELECT doc, tf FROM ", table.terms, " WHERE term = ?"}, tx.alloc)
+	sql := strings.concatenate({"SELECT doc, tf FROM ", sql_text_quote(table.terms, tx.alloc), " WHERE term = ?"}, tx.alloc)
 	result, err := sql_execute_in_tx_params(tx, sql, []Value{value_string(fts_fold_word(word, tx.alloc))})
 	if err.kind != .None do return postings, err
 	defer sql_result_destroy(&result)
@@ -1117,7 +1117,7 @@ rtree_create :: proc(tx: ^Tx, name: string, module: string, columns: []string) -
 	)
 	if err := fts_ensure(tx); err.kind != .None do return err
 	integer := strings.equal_fold(module, "rtree_i32")
-	create := strings.concatenate({"CREATE TABLE IF NOT EXISTS ", name, " ("}, tx.alloc)
+	create := strings.concatenate({"CREATE TABLE IF NOT EXISTS ", sql_text_quote(name, tx.alloc), " ("}, tx.alloc)
 	for column, i in columns {
 		if i > 0 do create = strings.concatenate({create, ", "}, tx.alloc)
 		if i == 0 {

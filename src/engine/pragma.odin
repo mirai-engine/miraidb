@@ -172,7 +172,8 @@ pragma_view_info :: proc(store: ^Store, tx: ^Tx, name: string) -> (Sql_Result, b
 	defer if tx == nil do tx_end(reader)
 	body, is_view := view_sql(reader, name)
 	if !is_view do return {}, false
-	probe := strings.concatenate({"SELECT * FROM ", name, " LIMIT 0"}, context.temp_allocator)
+	// Quoted: PRAGMA table_info("my view") was empty (AUDIT-16 SQL-21).
+	probe := strings.concatenate({"SELECT * FROM ", sql_text_quote(name, context.temp_allocator), " LIMIT 0"}, context.temp_allocator)
 	shape, shape_err := sql_execute_in_tx(reader, probe)
 	if shape_err.kind != .None {
 		error_free(&shape_err)
