@@ -364,10 +364,10 @@ sql_exec_pragma :: proc(store: ^Store, body: string, locked: bool, tx: ^Tx = nil
 	// These two are stored data, written and read through a transaction, so
 	// they are taken before the catalog lock the others read under.
 	if name == "user_version" || name == "application_id" {
-		return pragma_header_value(store, tx, name, argument, has_argument)
+		return pragma_header_value(store, tx, name, argument, has_argument, session)
 	}
 	if name == "page_size" && has_argument {
-		return pragma_page_size_set(store, tx, argument)
+		return pragma_page_size_set(store, tx, argument, session)
 	}
 	if !locked {
 		sync.shared_lock(&store.mutex)
@@ -923,7 +923,7 @@ HEADER_TABLE :: "_sqlite_header"
 // pragma_header_value reads or writes one of the header integers. SQLite
 // stores a 32-bit signed integer.
 @(private)
-pragma_header_value :: proc(store: ^Store, tx: ^Tx, name, argument: string, has_argument: bool) -> (Sql_Result, Error) {
+pragma_header_value :: proc(store: ^Store, tx: ^Tx, name, argument: string, has_argument: bool, session: ^Session = nil) -> (Sql_Result, Error) {
 	if !has_argument {
 		reader := tx
 		if reader == nil do reader = tx_begin_read(store)
@@ -935,7 +935,11 @@ pragma_header_value :: proc(store: ^Store, tx: ^Tx, name, argument: string, has_
 	value, parsed := strconv.parse_i64(argument)
 	if !parsed || value < i64(min(i32)) || value > i64(max(i32)) do value = 0
 	writer := tx
-	if writer == nil do writer = tx_begin_write(store)
+	if writer == nil {
+		begun, begin_err := pragma_writer(store, session)
+		if begin_err.kind != .None do return {}, begin_err
+		writer = begun
+	}
 	if set_err := header_set(writer, name, value); set_err.kind != .None {
 		if tx == nil do tx_rollback(writer)
 		return {}, set_err
@@ -951,7 +955,7 @@ pragma_header_value :: proc(store: ^Store, tx: ^Tx, name, argument: string, has_
 // holds no table yet. A size that is not a power of two from 512 to 65536 is
 // ignored, as SQLite ignores it; either way the set answers no row.
 @(private)
-pragma_page_size_set :: proc(store: ^Store, tx: ^Tx, argument: string) -> (Sql_Result, Error) {
+pragma_page_size_set :: proc(store: ^Store, tx: ^Tx, argument: string, session: ^Session = nil) -> (Sql_Result, Error) {
 	answer := pragma_result([]string{"page_size"}, nil, store.commit_seq)
 	size, parsed := strconv.parse_int(argument)
 	if !parsed || !sqlite_page_size_valid(size) do return answer, ERROR_NONE
@@ -968,7 +972,7 @@ pragma_page_size_set :: proc(store: ^Store, tx: ^Tx, argument: string) -> (Sql_R
 		}
 	}
 	if empty {
-		if apply_err := store_apply_page_size(store, tx); apply_err.kind != .None {
+		if apply_err := store_apply_page_size(store, tx, session); apply_err.kind != .None {
 			sql_result_destroy(&answer)
 			return {}, apply_err
 		}
@@ -979,19 +983,38 @@ pragma_page_size_set :: proc(store: ^Store, tx: ^Tx, argument: string) -> (Sql_R
 // store_apply_page_size makes the noted page size the store's: a header
 // integer, so the commit rewrites a mirrored SQLite file at that size (a change
 // to the header table is one the page patcher leaves to a full write).
-store_apply_page_size :: proc(store: ^Store, tx: ^Tx) -> Error {
+store_apply_page_size :: proc(store: ^Store, tx: ^Tx, session: ^Session = nil) -> Error {
 	size := store.sqlite_page_size_pending
 	if size == 0 do return ERROR_NONE
-	store.sqlite_page_size_pending = 0
-	if size == store_sqlite_page_size(store) do return ERROR_NONE
+	if size == store_sqlite_page_size(store) {
+		store.sqlite_page_size_pending = 0
+		return ERROR_NONE
+	}
 	writer := tx
-	if writer == nil do writer = tx_begin_write(store)
+	if writer == nil {
+		begun, begin_err := pragma_writer(store, session)
+		// Refused, the size stays noted for the next try.
+		if begin_err.kind != .None do return begin_err
+		writer = begun
+	}
+	store.sqlite_page_size_pending = 0
 	if set_err := header_set(writer, "page_size", i64(size)); set_err.kind != .None {
 		if tx == nil do tx_rollback(writer)
 		return set_err
 	}
 	if tx == nil do return tx_commit(writer)
 	return ERROR_NONE
+}
+
+// pragma_writer opens the write transaction a pragma makes outside one: as the
+// store's default session, waiting for another connection's transaction as the
+// caller's session says, and refused with "database is locked" when that wait
+// gives up. Waiting without a limit held a server's statement lock while the
+// transaction it waited for needed that lock to commit (AUDIT-16 CON-1).
+@(private)
+pragma_writer :: proc(store: ^Store, session: ^Session) -> (^Tx, Error) {
+	if session == nil do return tx_begin_write(store), ERROR_NONE
+	return tx_begin_write_checked(&store.default_session, session)
 }
 
 // header_value is one header integer as the transaction sees it, 0 when unset.

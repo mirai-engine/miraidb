@@ -1840,7 +1840,10 @@ store_vacuum_into :: proc(store: ^Store, path: string) -> Error {
 // store_compact writes a snapshot and rewrites the log as one record holding the
 // whole state. Startup becomes O(state) instead of O(history) and the file
 // shrinks. The snapshot makes the checkpoint reusable for the next rounds.
-store_compact :: proc(store: ^Store) -> Error {
+// waiter, when given, is the session whose writer_wait bounds the wait for an
+// open write transaction (VACUUM); without one the compaction waits as long as
+// it takes.
+store_compact :: proc(store: ^Store, waiter: ^Session = nil) -> Error {
 	if store.read_only {
 		return errf(.Transaction_Read_Only, "a read-only database cannot be compacted")
 	}
@@ -1852,7 +1855,7 @@ store_compact :: proc(store: ^Store) -> Error {
 	}
 	// The log is the writer's: a compaction waits for an open write
 	// transaction, which no longer holds the store's lock (AUDIT-14 C-3).
-	sync.mutex_lock(&store.writer)
+	if !tx_writer_take(store, waiter) do return errf(.Locked, "database is locked")
 	defer sync.mutex_unlock(&store.writer)
 	sync.lock(&store.mutex)
 	defer sync.unlock(&store.mutex)

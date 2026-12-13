@@ -335,6 +335,14 @@ def main() -> int:
         status, result = http_query(port, "INSERT INTO t VALUES (4)")
         waited = time.time() - started
         check("HTTP: a writer gives up with database is locked", "database is locked" in str(result) and waited < 10, (status, result, waited))
+        # So do the pragmas that write the header and VACUUM: they waited for
+        # the writer without a limit, holding the statement lock, and the whole
+        # server hung (AUDIT-16 CON-1).
+        for statement in ("PRAGMA user_version = 7", "PRAGMA application_id = 3", "VACUUM"):
+            started = time.time()
+            _, error = pg_query(other, statement)
+            waited = time.time() - started
+            check(f"PG: {statement} gives up with database is locked", "database is locked" in error and waited < 10, (error, waited))
         _, error = pg_query(idle, "COMMIT")
         check("PG: the idle transaction commits", not error, error)
         rows, error = pg_query(other, "SELECT count(*) FROM t")

@@ -295,7 +295,7 @@ sql_run_statement :: proc(session: ^Session, statement: Statement, params: []Val
 	case Analyze_Stmt:
 		return sql_exec_analyze(store, stmt)
 	case Vacuum_Stmt:
-		return sql_exec_vacuum(store, stmt)
+		return sql_exec_vacuum(store, stmt, session)
 	case Attach_Stmt:
 		if !store.host_access do return {}, host_access_refusal("ATTACH")
 		return sql_exec_attach(session, stmt)
@@ -823,20 +823,20 @@ sql_exec_copy :: proc(tx: ^Tx, stmt: Copy_Stmt) -> (Sql_Result, Error) {
 
 // sql_exec_vacuum compacts the live log, or writes a compacted copy.
 @(private)
-sql_exec_vacuum :: proc(store: ^Store, stmt: Vacuum_Stmt) -> (Sql_Result, Error) {
+sql_exec_vacuum :: proc(store: ^Store, stmt: Vacuum_Stmt, session: ^Session = nil) -> (Sql_Result, Error) {
 	if len(stmt.path) != 0 && !store.host_access {
 		return {}, host_access_refusal("VACUUM INTO")
 	}
 	if len(stmt.path) == 0 {
 		// A page size set since the last VACUUM takes effect now, as in SQLite:
 		// a mirrored SQLite file is written again at that size.
-		if size_err := store_apply_page_size(store, nil); size_err.kind != .None do return {}, size_err
+		if size_err := store_apply_page_size(store, nil, session); size_err.kind != .None do return {}, size_err
 		// A database in memory has no file to compact: VACUUM does nothing, as
 		// in SQLite.
 		if !store.persistent || store.log.memory_mode {
 			return Sql_Result{kind = .Ack, commit_seq = store.commit_seq}, ERROR_NONE
 		}
-		if compact_err := store_compact(store); compact_err.kind != .None {
+		if compact_err := store_compact(store, session); compact_err.kind != .None {
 			return {}, compact_err
 		}
 		return Sql_Result{kind = .Ack, commit_seq = store.commit_seq}, ERROR_NONE
