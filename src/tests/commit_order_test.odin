@@ -1,5 +1,6 @@
 package tests
 
+import "base:runtime"
 import "core:sync"
 import "core:testing"
 import "core:thread"
@@ -15,6 +16,7 @@ import db "../engine"
 @(private = "file")
 Order_State :: struct {
 	store:     ^db.Store,
+	allocator: runtime.Allocator,
 	mutex:     sync.Mutex,
 	published: [dynamic]u64,
 	answered:  [dynamic]u64,
@@ -33,6 +35,9 @@ order_note :: proc(ctx: rawptr, store: ^db.Store, changes: ^db.Commit_Changes) {
 order_writer :: proc(data: rawptr) {
 	context = db.oom_context()
 	state := (^Order_State)(data)
+	// The rows these inserts allocate are freed when the test closes the
+	// store, so they come from the test's allocator.
+	context.allocator = state.allocator
 	session: db.Session
 	db.session_init(&session, state.store)
 	defer db.session_destroy(&session)
@@ -56,7 +61,7 @@ test_commits_publish_in_order :: proc(t: ^testing.T) {
 	if !testing.expectf(t, db.error_ok(open_err), "open: %s", open_err.message) do return
 	defer db.store_close(store)
 	if err := run_err(t, store, "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)"); !testing.expect(t, db.error_ok(err)) do return
-	state := Order_State{store = store}
+	state := Order_State{store = store, allocator = context.allocator}
 	defer delete(state.published)
 	defer delete(state.answered)
 	store.on_commit = order_note
