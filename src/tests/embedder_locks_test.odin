@@ -258,3 +258,61 @@ test_sqlite_schema_reads_while_the_kept_catalog_is_rebuilt :: proc(t: ^testing.T
 	testing.expect(t, sync.atomic_load(&state.reads) > 0, "the readers read")
 	testing.expect_value(t, sync.atomic_load(&state.mismatches), i32(0))
 }
+
+@(private = "file")
+Stats_Readers :: struct {
+	store:  ^db.Store,
+	stop:   i32,
+	reads:  i32,
+	errors: i32,
+}
+
+// ANALYZE installs a table's statistics, freeing the ones it replaces, while
+// a statement plans from them without the store's lock: the planner read
+// freed columns (DE-47). The map has its own lock now, and a plan reads a
+// copy.
+@(test)
+test_queries_plan_while_analyze_replaces_the_statistics :: proc(t: ^testing.T) {
+	context = locks_shared_context()
+	store, err := db.store_open("", {persistent = false})
+	if !testing.expectf(t, db.error_ok(err), "open: %s", err.message) do return
+	defer db.store_close(store)
+	run_done(t, store, "CREATE TABLE t (a INTEGER PRIMARY KEY, b INTEGER, c TEXT)")
+	run_done(t, store, "CREATE INDEX t_b ON t (b)")
+	run_done(t, store, "CREATE INDEX t_c ON t (c)")
+	run_done(t, store, "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2000) INSERT INTO t SELECT i, i % 37, 'v' || (i % 101) FROM n")
+	run_done(t, store, "ANALYZE")
+	// What a plan reads is its own: the columns the store keeps go with the
+	// next ANALYZE.
+	{
+		seen, has := db.stats_get(store, "t")
+		kept := store.stats["t"]
+		if testing.expect(t, has && len(seen.columns) > 0 && len(kept.columns) == len(seen.columns), "t has statistics") {
+			testing.expect(t, raw_data(seen.columns) != raw_data(kept.columns), "stats_get hands out a copy, not the store's columns")
+		}
+	}
+	state := Stats_Readers{store = store}
+	readers: [3]^thread.Thread
+	for &reader in readers {
+		reader = thread.create_and_start_with_data(&state, proc(data: rawptr) {
+			state := (^Stats_Readers)(data)
+			context = db.oom_context()
+			for sync.atomic_load(&state.stop) == 0 {
+				result, err := db.sql_execute(state.store, "SELECT count(*) FROM t WHERE b = 5 AND c > 'v50' AND a > 10")
+				if !db.error_ok(err) do sync.atomic_add(&state.errors, 1)
+				db.sql_result_destroy(&result)
+				db.error_free(&err)
+				sync.atomic_add(&state.reads, 1)
+			}
+		})
+	}
+	deadline := time.tick_add(time.tick_now(), 2 * time.Second)
+	for time.tick_diff(time.tick_now(), deadline) > 0 do run_done(t, store, "ANALYZE")
+	sync.atomic_store(&state.stop, 1)
+	for reader in readers {
+		thread.join(reader)
+		thread.destroy(reader)
+	}
+	testing.expect(t, sync.atomic_load(&state.reads) > 0, "the readers read")
+	testing.expect_value(t, sync.atomic_load(&state.errors), i32(0))
+}

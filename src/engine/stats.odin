@@ -100,6 +100,8 @@ stats_analyze :: proc(store: ^Store, only: string) -> (count: int, err: Error) {
 	}
 	sync.lock(&store.mutex)
 	defer sync.unlock(&store.mutex)
+	sync.rw_mutex_lock(&store.stats_lock)
+	defer sync.rw_mutex_unlock(&store.stats_lock)
 	for name, stats in measured {
 		stats_store_put(store, name, stats)
 	}
@@ -489,8 +491,18 @@ value_as_f64 :: proc(v: Value) -> (number: f64, ok: bool) {
 
 // --- Storage ---------------------------------------------------------------
 
+// stats_get is a table's statistics, its columns copied into the temporary
+// allocator: an ANALYZE may replace them as soon as the lock goes, and the
+// planner read columns it had freed (DE-47).
 stats_get :: proc(store: ^Store, name: string) -> (Table_Stats, bool) {
+	sync.rw_mutex_shared_lock(&store.stats_lock)
+	defer sync.rw_mutex_shared_unlock(&store.stats_lock)
 	stats, found := store.stats[name]
+	if found && stats.columns != nil {
+		columns := make([]Column_Stats, len(stats.columns), context.temp_allocator)
+		copy(columns, stats.columns)
+		stats.columns = columns
+	}
 	return stats, found
 }
 
@@ -518,6 +530,8 @@ stats_remove :: proc(store: ^Store, name: string) {
 // stats_forget drops the statistics of one table, which is what a DROP TABLE
 // owes the planner: a plan built from a table that is gone would be wrong.
 stats_forget :: proc(store: ^Store, name: string) {
+	sync.rw_mutex_lock(&store.stats_lock)
+	defer sync.rw_mutex_unlock(&store.stats_lock)
 	stats_remove(store, name)
 }
 

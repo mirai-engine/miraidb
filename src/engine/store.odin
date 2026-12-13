@@ -378,6 +378,9 @@ Store :: struct {
 	// stats holds what ANALYZE measured, keyed by table name, and stats_seq the
 	// sequence it was measured at. It is a planner cache: see stats.odin.
 	stats:     map[string]Table_Stats,
+	// stats_lock guards `stats`: ANALYZE installs and frees entries while a
+	// statement plans, without the store's lock, from the map (DE-47).
+	stats_lock: sync.RW_Mutex,
 	stats_seq: u64,
 	// replays_skipped counts opens that used the catalog and the page files
 	// instead of replaying. One means the database opened without walking the log.
