@@ -69,9 +69,9 @@ KNOWN = {
     "freelist_trunk_cycle": "lax",
     "freelist_trunk_page1": "lax",
     "freelist_trunk_past_end": "lax",
-    # A page of the wrong type, a right child of 0 (SQF-9).
+    # An index page typed as a table page, in an index the engine does not
+    # walk when it opens the file.
     "index_leaf_as_table_leaf": "lax",
-    "interior_right_zero": "lax",
     # Schemas SQLite refuses as malformed (SQF-10).
     "schema_dup_table_name": "lax",
     "schema_sql_garbage": "lax",

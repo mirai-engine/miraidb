@@ -780,6 +780,10 @@ sqlite_walk_pages :: proc(
 	base := page_no == 1 ? SQLITE_HEADER_MIN : 0
 	if len(page) < base + 12 do return false
 	page_type := page[base]
+	// A table's tree holds table pages and an index's index pages: a page of
+	// the other kind is damage, as SQLite's cursor finds it.
+	if table && (page_type == 2 || page_type == 10) do return false
+	if !table && (page_type == 5 || page_type == 13) do return false
 	cell_count := int(sqlite_be16(page, base + 3))
 	header := base + 8
 	if page_type == 5 || page_type == 2 do header = base + 12
@@ -805,11 +809,12 @@ sqlite_walk_pages :: proc(
 				if !keep_going do return false
 			}
 		}
+		// Every interior page has a right-most child: a 0 there is damage. It
+		// was read as "no child", the rows under it were left out, and the next
+		// write made the loss permanent (SQF-9).
 		right := sqlite_be32(page, base + 8)
-		if right != 0 {
-			if !sqlite_walk_pages(file, right, table, visit, user, depth + 1, pages, seen) do return false
-		}
-		return true
+		if right == 0 do return false
+		return sqlite_walk_pages(file, right, table, visit, user, depth + 1, pages, seen)
 	}
 	leaf_table := page_type == 13
 	if page_type != 13 && page_type != 10 do return false
