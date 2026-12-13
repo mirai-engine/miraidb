@@ -8,7 +8,6 @@ package engine
 import "core:fmt"
 import "core:mem"
 import "core:mem/virtual"
-import "core:sync"
 import "core:strings"
 import "core:slice"
 
@@ -253,8 +252,30 @@ Index_Exprs :: struct {
 	where_expr: ^Expr,
 	parts:      []^Expr,
 	queries:    [dynamic]Query,
-	scratch:    virtual.Arena,
-	mutex:      sync.Mutex,
+}
+
+// The values an index expression gives live in the evaluating thread's
+// scratch until the key is encoded. It was the index's own arena under a
+// mutex held while the expression ran, user functions and their SQL
+// included: a thread holding it waited for the store's lock that a commit,
+// applying the same index, held while it waited for the mutex (CON-6). A
+// function that evaluates another index on the same thread nests: the scratch
+// is emptied when the outermost evaluation is done.
+@(thread_local, private = "file")
+index_scratch: virtual.Arena
+@(thread_local, private = "file")
+index_scratch_depth: int
+
+@(private)
+index_scratch_enter :: proc() -> mem.Allocator {
+	index_scratch_depth += 1
+	return arena_allocator_guarded(&index_scratch)
+}
+
+@(private)
+index_scratch_leave :: proc() {
+	index_scratch_depth -= 1
+	if index_scratch_depth == 0 do virtual.arena_free_all(&index_scratch)
 }
 
 // index_exprs_make parses a partial or expression index's texts once, when the
@@ -262,7 +283,7 @@ Index_Exprs :: struct {
 index_exprs_make :: proc(schema: Index_Schema) -> (^Index_Exprs, Error) {
 	if index_is_plain(schema) do return nil, ERROR_NONE
 	exprs := new(Index_Exprs)
-	if arena_err := virtual.arena_init_growing(&exprs.scratch); arena_err != .None {
+	if false {
 		free(exprs)
 		return nil, errf(.Out_Of_Memory, "cannot create the scratch of index %s", schema.name)
 	}
@@ -294,7 +315,6 @@ index_exprs_destroy :: proc(exprs: ^Index_Exprs) {
 	for &query in exprs.queries do query_destroy(&query)
 	delete(exprs.queries)
 	delete(exprs.parts)
-	virtual.arena_destroy(&exprs.scratch)
 	free(exprs)
 }
 
@@ -311,7 +331,6 @@ index_eval :: proc(t: ^Table, exprs: ^Index_Exprs, expr: ^Expr, values: []Value)
 	// for every row, its index held NULL keys, a UNIQUE one enforced nothing,
 	// and SQLite found the file's index missing every row (D24).
 	ctx := eval_context(Eval_Ctx{sources = sources[:], index_store = statement_store()})
-	context.allocator = arena_allocator_guarded(&exprs.scratch)
 	value, err := eval_expr(&ctx, expr)
 	if err.kind != .None {
 		error_free(&err)
@@ -325,9 +344,8 @@ index_eval :: proc(t: ^Table, exprs: ^Index_Exprs, expr: ^Expr, values: []Value)
 index_row_included :: proc(t: ^Table, index: int, values: []Value) -> bool {
 	exprs := t.indexes[index].exprs
 	if exprs == nil || exprs.where_expr == nil do return true
-	sync.mutex_lock(&exprs.mutex)
-	defer sync.mutex_unlock(&exprs.mutex)
-	defer virtual.arena_free_all(&exprs.scratch)
+	context.allocator = index_scratch_enter()
+	defer index_scratch_leave()
 	value := index_eval(t, exprs, exprs.where_expr, values)
 	return value.kind != .Null && value_is_truthy(value)
 }
@@ -345,16 +363,19 @@ index_encode_parts :: proc(w: ^Byte_Writer, t: ^Table, index: int, values: []Val
 		}
 		return
 	}
-	sync.mutex_lock(&exprs.mutex)
-	defer sync.mutex_unlock(&exprs.mutex)
-	defer virtual.arena_free_all(&exprs.scratch)
+	scratch := index_scratch_enter()
+	defer index_scratch_leave()
 	for col, i in t.indexes[index].schema.columns {
 		if i >= len(exprs.parts) || exprs.parts[i] == nil {
 			if values[col].kind == .Null do has_null = true
 			index_encode_value(w, t, col, values)
 			continue
 		}
-		value := index_eval(t, exprs, exprs.parts[i], values)
+		value: Value
+		{
+			context.allocator = scratch
+			value = index_eval(t, exprs, exprs.parts[i], values)
+		}
 		if value.kind == .Null do has_null = true
 		if collation, has := collate_name(exprs.parts[i]); has && len(collation) > 0 {
 			value = collate_ordered_value(value, collation)
@@ -376,11 +397,16 @@ index_part_values :: proc(t: ^Table, index: int, values: []Value, alloc: mem.All
 			if col >= 0 && col < len(values) do out[i] = values[col]
 			continue
 		}
-		sync.mutex_lock(&exprs.mutex)
-		value := index_eval(t, exprs, exprs.parts[i], values)
-		out[i] = value_clone(value, alloc)
-		virtual.arena_free_all(&exprs.scratch)
-		sync.mutex_unlock(&exprs.mutex)
+		{
+			scratch := index_scratch_enter()
+			defer index_scratch_leave()
+			value: Value
+			{
+				context.allocator = scratch
+				value = index_eval(t, exprs, exprs.parts[i], values)
+			}
+			out[i] = value_clone(value, alloc)
+		}
 	}
 	return out
 }

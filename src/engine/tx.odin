@@ -2570,7 +2570,9 @@ tx_staged_unique_holders :: proc(tx: ^Tx, name: string, table: ^Table, values: [
 // partial index leaves out, and `has_null` says a part is NULL.
 @(private)
 tx_staged_index_key :: proc(table: ^Table, index: Index_Schema, exprs: ^Index_Exprs, values: []Value) -> (key: string, included: bool, has_null: bool) {
-	defer if exprs != nil do virtual.arena_free_all(&exprs.scratch)
+	// The expressions' values live in the thread's index scratch (CON-6).
+	context.allocator = index_scratch_enter()
+	defer index_scratch_leave()
 	if exprs != nil && exprs.where_expr != nil {
 		held := index_eval(table, exprs, exprs.where_expr, values)
 		if held.kind == .Null || !value_is_truthy(held) do return "", false, false

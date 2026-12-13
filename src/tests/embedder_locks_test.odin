@@ -127,3 +127,58 @@ test_a_subscriber_that_commits_from_its_callback_does_not_hang_a_writer :: proc(
 	testing.expect_value(t, scalar(t, store, "SELECT count(*) FROM t").i, i64(2))
 	testing.expect_value(t, scalar(t, store, "SELECT count(*) FROM audit").i, i64(1))
 }
+
+@(private = "file")
+Nested_Index :: struct {
+	store:  ^db.Store,
+	nested: bool,
+	calls:  i32,
+	done:   i32,
+	err:    db.Error_Kind,
+	ctx:    runtime.Context,
+}
+
+// A function an expression index calls that evaluates the same index again,
+// on its thread: the index's scratch was guarded by a mutex held while the
+// expression ran, which was not recursive, so the thread waited on itself;
+// between two threads the same mutex made a cycle with the store's lock
+// (CON-6). The values live in the thread's own scratch now, nesting.
+@(test)
+test_an_index_expression_may_evaluate_its_index_again :: proc(t: ^testing.T) {
+	store, err := db.store_open("", {persistent = false})
+	if !testing.expectf(t, db.error_ok(err), "open: %s", err.message) do return
+	defer db.store_close(store)
+	state := Nested_Index{store = store, ctx = context}
+	reenter :: proc(args: []db.Value, user: rawptr) -> (db.Value, db.Error) {
+		state := (^Nested_Index)(user)
+		sync.atomic_add(&state.calls, 1)
+		if !state.nested {
+			state.nested = true
+			defer state.nested = false
+			table := state.store.tables["t"]
+			if table != nil && len(table.indexes) > 0 {
+				again := db.index_part_values(table, 0, []db.Value{db.value_int(7)}, context.temp_allocator)
+				_ = again
+			}
+		}
+		return args[0], db.ERROR_NONE
+	}
+	testing.expect(t, db.error_ok(db.store_register_function(store, "reenter", 1, reenter, &state)))
+	run_done(t, store, "CREATE TABLE t (a INTEGER)")
+	run_done(t, store, "CREATE INDEX t_reenter ON t (reenter(a))")
+	worker := thread.create_and_start_with_data(&state, proc(data: rawptr) {
+		state := (^Nested_Index)(data)
+		context = state.ctx
+		result, err := db.sql_execute(state.store, "INSERT INTO t VALUES (1)")
+		db.sql_result_destroy(&result)
+		state.err = err.kind
+		db.error_free(&err)
+		sync.atomic_store(&state.done, 1)
+	})
+	if !testing.expect(t, locks_wait(&state.done, 3), "the insert returned within 3 s") do return
+	thread.join(worker)
+	thread.destroy(worker)
+	testing.expect_value(t, state.err, db.Error_Kind.None)
+	testing.expect(t, sync.atomic_load(&state.calls) >= 2, "the function ran, and ran again inside itself")
+	testing.expect_value(t, scalar(t, store, "SELECT count(*) FROM t WHERE reenter(a) = 1").i, i64(1))
+}
