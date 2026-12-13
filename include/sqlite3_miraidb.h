@@ -2,9 +2,10 @@
 ** sqlite3_miraidb.h -- the subset of SQLite's C API that sqlite3_miraidb.dll
 ** implements, declared so a C program can compile against it.
 **
-** This is not sqlite3.h. It declares the 119 functions the facade exports and the
+** This is not sqlite3.h. It declares the functions the facade exports and the
 ** result codes they answer; a program that uses anything else will not link, and
-** that is the honest state of the facade (119 of SQLite's 315 symbols). Look at
+** that is the honest state of the facade (265 of the 307 functions that
+** scripts/sqlite_gaps.py measures; docs/sqlite-roadmap.md has the counts). Look at
 ** docs/sqlite.md for what each one does here and where it differs.
 **
 ** Build the library with:
@@ -15,9 +16,10 @@
 ** this header and sqlite3.h in one translation unit: the names are the same on
 ** purpose, and the point is that one replaces the other.
 **
-** Opening a SQLite file imports it into memory: writes do not reach the file the
-** engine did not create. Opening any other path creates an engine database
-** directory, which persists.
+** Opening a SQLite file works on that file: each commit is written back to it
+** (page by page where it can, with a rollback journal), so another SQLite
+** process sees it. Opening any other path creates an engine database directory,
+** which persists.
 */
 #ifndef SQLITE3_MIRAIDB_H
 #define SQLITE3_MIRAIDB_H
