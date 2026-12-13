@@ -59,6 +59,10 @@ ix_load :: proc(t: ^Ix_Tree, page_no: int) -> ^Ix_Page {
 	data := mirror_page(t.m, page_no)
 	kinds := t.intkey ? [2]u8{5, 13} : [2]u8{2, 10}
 	if data == nil || page_no == 1 || (data[0] != kinds[0] && data[0] != kinds[1]) {
+		// A page of the tree that is not one (past the end, page 1, another
+		// kind of page) is damage SQLite refuses to write over: the commit
+		// fails instead of rewriting the file whole without it (SQF-9).
+		t.m.damaged = true
 		t.ok = false
 		return nil
 	}

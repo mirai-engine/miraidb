@@ -59,11 +59,7 @@ PS = 1024
 # The cases the facade still gets wrong, by the rule they break (DE-60). The
 # gate is a ratchet: one of these that passes fails the gate until it is
 # taken off the list, and any other case that breaks a rule fails it.
-KNOWN = {
-    # An index page typed as a table page, in an index the engine does not
-    # walk when it opens the file.
-    "index_leaf_as_table_leaf": "lax",
-}
+KNOWN: dict[str, str] = {}
 
 
 def generate(C: str) -> dict[str, str]:
