@@ -4,6 +4,7 @@ package tests
 // after a one-sector header, and one header more each time the transaction
 // spills its cache.
 
+import "core:os"
 import "core:testing"
 
 import db "../engine"
@@ -87,4 +88,54 @@ test_a_journal_with_contiguous_records_and_two_headers_plays_back_whole :: proc(
 	testing.expect_value(t, after[1 * JOURNAL_PAGE], u8('b'))
 	testing.expect_value(t, after[2 * JOURNAL_PAGE], u8('c'))
 	testing.expect_value(t, after[3 * JOURNAL_PAGE], u8('d'))
+}
+
+// A .sqlite file with a -wal beside it belongs to a connection in WAL mode:
+// the engine wrote its commit into the file, and the WAL, played back at the
+// next open, put the file back over it (SQF-4). The engine refuses the commit
+// while the WAL is there, keeps what the file held, and writes again once it
+// is gone.
+@(test)
+test_a_file_with_a_foreign_wal_is_not_written :: proc(t: ^testing.T) {
+	path :: "_test_foreign_wal.sqlite"
+	wal :: path + "-wal"
+	journal :: path + "-journal"
+	os.remove(path)
+	os.remove(wal)
+	os.remove(journal)
+	defer os.remove(path)
+	defer os.remove(wal)
+	defer os.remove(journal)
+	testing.expect(t, db.sqlite_create_empty_file(path))
+	conn, err := db.embed_open(path, {persistent = true, create = false, durable = true})
+	if !testing.expectf(t, db.error_ok(err), "open: %s", err.message) do return
+	defer db.embed_close(conn)
+	journal_ok(t, conn, "CREATE TABLE t (v INT)")
+	journal_ok(t, conn, "INSERT INTO t VALUES (1)")
+	testing.expect(t, os.write_entire_file(wal, transmute([]u8)string("a write-ahead log of another connection")) == nil)
+	refused := db.embed_exec(conn, "INSERT INTO t VALUES (2)")
+	testing.expectf(t, refused.kind == .Locked, "the commit under a foreign WAL answered %v: %s", refused.kind, refused.message)
+	db.error_free(&refused)
+	testing.expect_value(t, journal_count(t, conn, "SELECT count(*) FROM t"), i64(1))
+	os.remove(wal)
+	journal_ok(t, conn, "INSERT INTO t VALUES (3)")
+	testing.expect_value(t, journal_count(t, conn, "SELECT count(*) FROM t"), i64(2))
+}
+
+@(private = "file")
+journal_ok :: proc(t: ^testing.T, conn: ^db.Embed_Conn, sql: string, loc := #caller_location) {
+	err := db.embed_exec(conn, sql)
+	defer db.error_free(&err)
+	testing.expectf(t, db.error_ok(err), "%s: %s", sql, err.message, loc = loc)
+}
+
+@(private = "file")
+journal_count :: proc(t: ^testing.T, conn: ^db.Embed_Conn, sql: string, loc := #caller_location) -> i64 {
+	stmt := db.embed_prepare(conn, sql)
+	if !testing.expectf(t, stmt != nil, "prepare %s: %s", sql, db.embed_error(conn), loc = loc) do return -1
+	defer db.embed_finalize(stmt)
+	has_row, err := db.embed_step(stmt)
+	defer db.error_free(&err)
+	if !testing.expectf(t, db.error_ok(err) && has_row, "step %s: %s", sql, err.message, loc = loc) do return -1
+	return db.embed_column_int(stmt, 0)
 }

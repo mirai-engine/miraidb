@@ -1016,6 +1016,15 @@ store_sqlite_mirror_flush :: proc(store: ^Store, changes: ^Commit_Changes = nil,
 		store.mirror_guard(store.mirror_guard_ctx, true)
 		guarded^ = true
 	}
+	// A file another process keeps in WAL mode is not written: its commits
+	// live in the -wal, which a later open plays back over whatever the engine
+	// wrote into the file, so the engine's commit was lost (SQF-4). The engine
+	// reads such a file with its WAL and refuses to write it while the WAL is
+	// there (decision of 2026-12-13), as a second writer would wait.
+	wal := strings.concatenate({store.sqlite_mirror, "-wal"}, context.temp_allocator)
+	if log_file_exists(store.mirror_vfs, wal) {
+		return errf(.Locked, "database is locked: %s is in WAL mode in another connection, and the engine does not write under its write-ahead log", store.sqlite_mirror)
+	}
 	// A journal a failed write left beside the file goes back into it first: the
 	// next commit's pages would otherwise land on a torn file that no journal
 	// covers any more (D8). The layout is then read again from the file.
