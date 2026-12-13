@@ -239,6 +239,9 @@ main :: proc() {
 Server :: struct {
 	host:        ^db.Host,
 	statements:  sync.Mutex,
+	// watch guards statement_running and statement_started_ns between the
+	// statements and the watchdog.
+	watch:       sync.Mutex,
 	// threads counts the connection threads alive; auth_timeout is how long a
 	// client may take to say who it is before its socket is closed.
 	threads:      int,
@@ -272,32 +275,21 @@ Server :: struct {
 statement_begin :: proc(server: ^Server) {
 	sync.mutex_lock(&server.statements)
 	// A cancellation belongs to the statement that was running when it was asked
-	// for; the next one starts clean.
+	// for; the next one starts clean. The watchdog decides under the same small
+	// lock, so it never cancels a statement that began after it looked.
+	sync.mutex_lock(&server.watch)
 	db.store_clear_cancel(server.host.store)
-	sync.atomic_store(&server.statement_started_ns, time.tick_now()._nsec)
-	sync.atomic_store(&server.statement_running, true)
+	server.statement_started_ns = time.tick_now()._nsec
+	server.statement_running = true
+	sync.mutex_unlock(&server.watch)
 }
 
 @(private)
 statement_end :: proc(server: ^Server) {
-	sync.atomic_store(&server.statement_running, false)
+	sync.mutex_lock(&server.watch)
+	server.statement_running = false
+	sync.mutex_unlock(&server.watch)
 	sync.mutex_unlock(&server.statements)
-}
-
-// statement_pause keeps the statement lock and tells the watchdog nothing is
-// running: a Postgres transaction is open and waiting for its client.
-@(private)
-statement_pause :: proc(server: ^Server) {
-	sync.atomic_store(&server.statement_running, false)
-}
-
-// statement_resume starts the next statement of a transaction whose connection
-// already holds the statement lock.
-@(private)
-statement_resume :: proc(server: ^Server) {
-	db.store_clear_cancel(server.host.store)
-	sync.atomic_store(&server.statement_started_ns, time.tick_now()._nsec)
-	sync.atomic_store(&server.statement_running, true)
 }
 
 // statement_watchdog cancels a statement that has spent its time. Cancellation
@@ -312,12 +304,15 @@ statement_watchdog :: proc(data: rawptr) {
 	server := (^Server)(data)
 	for {
 		time.sleep(2 * time.Millisecond)
-		if !sync.atomic_load(&server.statement_running) do continue
-		elapsed_us := (time.tick_now()._nsec - sync.atomic_load(&server.statement_started_ns)) / 1000
-		if elapsed_us < server.timeout_us do continue
-		if sync.atomic_load(&server.statement_running) {
-			db.store_cancel(server.host.store)
+		// What it reads and what it cancels are one statement's: it read the
+		// start of one and the flag of the next, and cancelled the next one,
+		// a statement that had just begun (AUDIT-14 C-7).
+		sync.mutex_lock(&server.watch)
+		if server.statement_running {
+			elapsed_us := (time.tick_now()._nsec - server.statement_started_ns) / 1000
+			if elapsed_us >= server.timeout_us do db.store_cancel(server.host.store)
 		}
+		sync.mutex_unlock(&server.watch)
 	}
 }
 
