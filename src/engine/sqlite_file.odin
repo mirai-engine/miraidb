@@ -753,9 +753,18 @@ sqlite_walk :: proc(
 	// A page is in one tree once. A tree whose pointers meet again (a cycle,
 	// or one page every interior cell names) is damage: walked as a tree it
 	// made millions of rows out of a few pages (AUDIT-14 R-4).
-	seen := make(map[u32]struct{}, 16, file.alloc)
-	defer delete(seen)
-	return sqlite_walk_pages(file, page_no, table, visit, user, depth, pages, &seen)
+	walk := Sqlite_Walk{seen = make(map[u32]struct{}, 16, file.alloc)}
+	defer delete(walk.seen)
+	return sqlite_walk_pages(file, page_no, table, visit, user, depth, pages, &walk)
+}
+
+// Sqlite_Walk is what one walk of a tree keeps from page to page: the pages
+// it met, and the last rowid of a table's tree, which only grows.
+@(private)
+Sqlite_Walk :: struct {
+	seen:      map[u32]struct{},
+	last:      i64,
+	any_rowid: bool,
 }
 
 @(private)
@@ -767,11 +776,11 @@ sqlite_walk_pages :: proc(
 	user: rawptr,
 	depth: int,
 	pages: ^[dynamic]u32,
-	seen: ^map[u32]struct{},
+	walk: ^Sqlite_Walk,
 ) -> bool {
 	if depth > 64 do return false
-	if page_no in seen^ do return false
-	seen[page_no] = {}
+	if page_no in walk.seen do return false
+	walk.seen[page_no] = {}
 	if pages != nil do append(pages, page_no)
 	page := sqlite_page(file, page_no)
 	if len(page) < 8 do return false
@@ -797,7 +806,7 @@ sqlite_walk_pages :: proc(
 			pointer := int(sqlite_be16(page, at))
 			if pointer + 4 > len(page) do return false
 			child := sqlite_be32(page, pointer)
-			if !sqlite_walk_pages(file, child, table, visit, user, depth + 1, pages, seen) do return false
+			if !sqlite_walk_pages(file, child, table, visit, user, depth + 1, pages, walk) do return false
 			if page_type == 2 {
 				cell := page[pointer + 4:]
 				payload_len, size := sqlite_varint(cell, 0)
@@ -814,7 +823,7 @@ sqlite_walk_pages :: proc(
 		// write made the loss permanent (SQF-9).
 		right := sqlite_be32(page, base + 8)
 		if right == 0 do return false
-		return sqlite_walk_pages(file, right, table, visit, user, depth + 1, pages, seen)
+		return sqlite_walk_pages(file, right, table, visit, user, depth + 1, pages, walk)
 	}
 	leaf_table := page_type == 13
 	if page_type != 13 && page_type != 10 do return false
@@ -833,6 +842,11 @@ sqlite_walk_pages :: proc(
 			if rowid_size == 0 do return false
 			rowid = i64(raw)
 			cursor += rowid_size
+			// A table's rowids grow along its tree. One that does not (a
+			// duplicate, or a child that points into another tree) is damage,
+			// which the import reported as a UNIQUE constraint (SQF-11).
+			if walk.any_rowid && rowid <= walk.last do return false
+			walk.last, walk.any_rowid = rowid, true
 		}
 		// Index cells (WITHOUT ROWID tables) have no rowid: the key columns are
 		// the payload itself, so nothing else is skipped here.

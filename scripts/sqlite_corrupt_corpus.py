@@ -79,9 +79,6 @@ KNOWN = {
     "schema_type_null": "lax",
     "schema_unknown_type_row": "lax",
     "schema_view_bad": "lax",
-    # Damage reported as a constraint (SQF-11).
-    "duplicate_rowid": "constraint",
-    "interior_child_other_table": "constraint",
 }
 
 
