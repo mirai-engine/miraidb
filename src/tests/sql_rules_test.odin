@@ -150,3 +150,29 @@ test_arithmetic_at_its_edges :: proc(t: ^testing.T) {
 	refused := run_error(t, store, "SELECT acos(2)")
 	testing.expect_value(t, refused.kind, db.Error_Kind.Invalid_Argument)
 }
+
+// OR REPLACE replaces the row a unique index created earlier in the same
+// transaction says collides: that index is not in the table until the commit,
+// and the collision was refused instead (found by mirror_fuzz).
+@(test)
+test_or_replace_sees_a_unique_index_staged_in_the_transaction :: proc(t: ^testing.T) {
+	store := fresh_db(t, "staged_unique_replace")
+	if store == nil do return
+	defer cleanup_db(store, "staged_unique_replace")
+	run_done(t, store, "CREATE TABLE t (s TEXT PRIMARY KEY, a INTEGER)")
+	run_done(t, store, "INSERT INTO t VALUES ('x', 1)")
+	tx := db.tx_begin_write(store)
+	in_tx :: proc(t: ^testing.T, tx: ^db.Tx, sql: string, loc := #caller_location) {
+		result, err := db.sql_execute_in_tx(tx, sql)
+		testing.expectf(t, err.kind == .None, "%s: %v %s", sql, err.kind, err.message, loc = loc)
+		db.error_free(&err)
+		db.sql_result_destroy(&result)
+	}
+	in_tx(t, tx, "CREATE UNIQUE INDEX t_a ON t (a)")
+	in_tx(t, tx, "INSERT OR REPLACE INTO t VALUES ('y', 1)")
+	in_tx(t, tx, "INSERT OR REPLACE INTO t VALUES ('z', 2), ('w', 2)")
+	commit_err := db.tx_commit(tx)
+	testing.expectf(t, commit_err.kind == .None, "commit: %s", commit_err.message)
+	db.error_free(&commit_err)
+	testing.expect_value(t, scalar(t, store, "SELECT group_concat(s, ',') FROM (SELECT s FROM t ORDER BY s)").s, "w,y")
+}

@@ -108,6 +108,11 @@ unique_conflicts :: proc(tx: ^Tx, name: string, table: ^Table, values: []Value, 
 			}
 		}
 	}
+	// A unique index this transaction created is not in the table yet: its
+	// collisions were refused instead of replaced (found by mirror_fuzz).
+	if len(tx.state.index_ops) > 0 {
+		for id in tx_staged_unique_holders(tx, name, table, values, target) do add(&ids, id)
+	}
 	return ids
 }
 

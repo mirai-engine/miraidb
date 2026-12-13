@@ -2478,6 +2478,42 @@ tx_staged_unique_check :: proc(tx: ^Tx, name: string, table: ^Table, values: []V
 	return ERROR_NONE
 }
 
+// tx_staged_unique_holders are the rows that hold the key `values` has under a
+// unique index this transaction created, which the table does not carry yet:
+// what an OR REPLACE replaces. With an UPSERT's target, only the index that is
+// that key counts.
+@(private)
+tx_staged_unique_holders :: proc(tx: ^Tx, name: string, table: ^Table, values: []Value, target: []string = nil) -> [dynamic]Row_Id {
+	ids := make([dynamic]Row_Id, 0, 1, context.temp_allocator)
+	for op, k in tx.state.index_ops {
+		if op.drop || !op.index.unique || !strings.equal_fold(op.table, name) do continue
+		if len(target) > 0 && !conflict_target_is_key(table, op.index.columns, target) do continue
+		dropped := false
+		for later in tx.state.index_ops[k + 1:] {
+			dropped ||= later.drop && strings.equal_fold(later.table, name) && strings.equal_fold(later.index.name, op.index.name)
+		}
+		if dropped do continue
+		exprs, exprs_err := index_exprs_make(op.index)
+		if exprs_err.kind != .None {
+			error_free(&exprs_err)
+			continue
+		}
+		defer index_exprs_destroy(exprs)
+		mine, included, has_null := tx_staged_index_key(table, op.index, exprs, values)
+		if !included || has_null do continue
+		rows := make([dynamic]Row, context.temp_allocator)
+		if collect_err := tx_collect(tx, name, &rows); collect_err.kind != .None {
+			error_drop(collect_err)
+			continue
+		}
+		for row in rows {
+			theirs, row_included, row_null := tx_staged_index_key(table, op.index, exprs, row.values)
+			if row_included && !row_null && theirs == mine do append(&ids, row.id)
+		}
+	}
+	return ids
+}
+
 // tx_staged_index_key is a row's key under an index that is not in its table
 // yet, folded as the table would fold it: `included` is false for a row a
 // partial index leaves out, and `has_null` says a part is NULL.
