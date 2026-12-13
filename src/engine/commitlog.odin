@@ -937,8 +937,22 @@ log_stream_at :: proc(
 			break
 		}
 		if first {
-			expected_seq = seq
 			first = false
+			// Read from the header, the first record is the one after the base
+			// the header names. Its sequence is outside the checksum, and it was
+			// taken as it came (AUDIT-16 DUR-13). A whole record that checks but
+			// carries another sequence is damage, not a torn tail. A walk that
+			// starts inside the log (from a side index) takes the sequence it
+			// finds, and so does the compacted record of an empty database, which
+			// carries sequence 0 over base 0.
+			if start != LOG_HEADER_LEN || (base_seq == 0 && seq == 0) {
+				expected_seq = seq
+			} else if seq != expected_seq && checksum_id == u32(Checksum.CRC32C) {
+				end.short = true
+				end.damaged = true
+				end.damage_at = valid_len
+				break
+			}
 		}
 		// A compaction that stopped half way leaves the log before its snapshot,
 		// and the commits after it are appended there: the first of them follows

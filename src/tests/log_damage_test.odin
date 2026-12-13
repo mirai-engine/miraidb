@@ -168,3 +168,29 @@ test_a_record_past_4_gib_is_refused :: proc(t: ^testing.T) {
 	fits := transmute([]u8)runtime.Raw_Slice{data = &byte_, len = int(max(u32))}
 	testing.expect_value(t, db.log_record_fits(fits).kind, db.Error_Kind.None)
 }
+
+// The first record of a log carries the sequence after the base its header
+// names. That sequence is outside the record's checksum, and it was taken as it
+// came: a damaged one made the replay read the next record as a torn tail and
+// cut every commit after the first (AUDIT-16 DUR-13). Now it is damage, which
+// refuses to open and keeps the bytes.
+@(test)
+test_a_first_record_with_another_sequence_refuses_to_open :: proc(t: ^testing.T) {
+	memory := db.vfs_memory_new()
+	defer db.vfs_memory_destroy(memory)
+	store, err := db.store_open("first", {persistent = true, create = true, durable = true, vfs = memory})
+	if !testing.expect(t, err.kind == .None) do return
+	recovery_exec(store, "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
+	for i in 1 ..= 5 do recovery_exec(store, fmt.tprintf("INSERT INTO t VALUES (%d, 'row %d')", i, i))
+	db.store_close(store)
+	data := recovery_file(memory, "first/log")
+	size := len(data)
+	// The sequence of the first record, 1, becomes 1 + 64.
+	data[db.LOG_HEADER_LEN + 8] ~= 0x40
+
+	store, err = db.store_open("first", {persistent = true, vfs = memory})
+	testing.expectf(t, err.kind == .Corrupt_Log, "a first record out of sequence is refused, got %v %s", err.kind, err.message)
+	db.error_free(&err)
+	if store != nil do db.store_close(store)
+	testing.expect_value(t, len(recovery_file(memory, "first/log")), size)
+}

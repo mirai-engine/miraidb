@@ -49,6 +49,10 @@ Every record is:
 
 A record is accepted only when the payload fits in the file, its checksum
 matches (when the log carries one) and its sequence is exactly one more than the previous accepted record.
+The first record of a file follows the header's `base_seq`: the sequence is
+outside the checksum, so a whole record that checks but carries another sequence
+is damage, refused like the damage below (the compacted record of an empty
+database, sequence 0 over base 0, is the one exception).
 Replay stops at the first record that fails any of those checks. When nothing
 the replay could trust follows it, that record is a torn tail: the valid length
 is the end of the last accepted record, and the file is truncated there so the
