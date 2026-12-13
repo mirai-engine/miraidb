@@ -823,9 +823,6 @@ policy_send :: proc(connection: ^Connection, bytes: []u8) -> bool {
 @(private)
 serve_frames :: proc(connection: ^Connection, proved: bool, early: []u8) {
 	host := connection.port.host
-	owner := connection.owner
-	// On a closed server a WebSocket that did not bring a token on its upgrade
-	// sends AUTH first; anything else is answered with an error until it does.
 	proved := proved
 	// A read may carry several frames, or the first half of one: the loop keeps
 	// the bytes it has not used and reads again until a whole frame is here. The
@@ -835,48 +832,70 @@ serve_frames :: proc(connection: ^Connection, proved: bool, early: []u8) {
 	defer delete(buffer)
 	append(&buffer, ..early)
 	chunk: [64 * 1024]u8
+	// message gathers a message the client sent in fragments; message_opcode is
+	// its first frame's, zero while none is open.
+	message := make([dynamic]u8)
+	defer delete(message)
+	message_opcode := u8(0)
 	for {
-		payload, consumed, opcode, frame_err := db.ws_read_frame_within(
-			buffer[:],
-			host.max_frame_bytes,
-		)
+		frame, frame_err := db.ws_read_client_frame(buffer[:], host.max_frame_bytes)
 		if frame_err.kind == .Incomplete {
+			db.error_free(&frame_err)
 			n, recv_err := recv_bounded(connection, chunk[:])
 			if recv_err != nil || n <= 0 do return
 			append(&buffer, ..chunk[:n])
 			continue
 		}
-		if !db.error_ok(frame_err) do return
-		// Keep what followed this frame for the next turn of the loop.
-		remove_range(&buffer, 0, consumed)
-		if opcode == 8 {
-			delete(payload)
+		if !db.error_ok(frame_err) {
+			// A frame against the protocol (1002), or past the size limit (1009),
+			// ends the connection with a close frame that says which.
+			code := frame_err.kind == .Quota_Exceeded ? u16(1009) : u16(1002)
+			db.error_free(&frame_err)
+			ws_close(connection, code)
 			return
 		}
-		if opcode == 1 || opcode == 2 {
-			response: []u8
-			is_auth := len(payload) >= 4 && u32(payload[0]) | u32(payload[1]) << 8 | u32(payload[2]) << 16 | u32(payload[3]) << 24 == db.WIRE_AUTH
-			if connection.port.closed && !proved && !is_auth {
-				response = db.wire_encode_error(db.errf(.Permission_Denied, "this server needs a token: send AUTH first"))
-			} else {
-				statement_begin(connection.port)
-				response = db.wire_request_owned(host, payload, owner)
-				statement_end(connection.port)
-				if is_auth && len(response) >= 4 && response[0] == u8(db.WIRE_RESULT) {
-					proved = true
-					connection_proved(connection)
-				}
-			}
-			framed := db.ws_frame(response)
-			sent := policy_send(connection, framed)
-			delete(framed)
-			delete(response)
-			if !sent {
-				delete(payload)
+		// Keep what followed this frame for the next turn of the loop.
+		remove_range(&buffer, 0, frame.consumed)
+		payload := frame.payload
+		defer delete(payload)
+		switch frame.opcode {
+		case 8:
+			// A close is answered with a close, as the protocol asks.
+			ws_close(connection, 1000)
+			return
+		case 9:
+			pong := db.ws_frame_with(payload, 10)
+			_ = send(connection, pong)
+			delete(pong)
+			continue
+		case 10:
+			continue
+		case 0:
+			if message_opcode == 0 {
+				ws_close(connection, 1002)
 				return
 			}
+			if len(message) + len(payload) > host.max_frame_bytes && host.max_frame_bytes > 0 {
+				ws_close(connection, 1009)
+				return
+			}
+			append(&message, ..payload)
+			if !frame.fin do continue
+			message_opcode = 0
+			if !serve_message(connection, &proved, message[:]) do return
+			clear(&message)
+		case 1, 2:
+			if message_opcode != 0 {
+				ws_close(connection, 1002)
+				return
+			}
+			if !frame.fin {
+				message_opcode = frame.opcode
+				append(&message, ..payload)
+				continue
+			}
+			if !serve_message(connection, &proved, payload) do return
 		}
-		delete(payload)
 		// The message is answered: what it used on the thread's temp allocator
 		// goes, or a long WebSocket kept every message's (AUDIT-16 NET-4).
 		free_all(context.temp_allocator)
@@ -888,6 +907,42 @@ serve_frames :: proc(connection: ^Connection, proved: bool, early: []u8) {
 			append(&buffer, ..chunk[:n])
 		}
 	}
+}
+
+// serve_message answers one wire message a WebSocket sent, and says whether the
+// connection goes on. On a closed server a WebSocket that did not bring a token
+// on its upgrade sends AUTH first; anything else is answered with an error until
+// it does.
+@(private)
+serve_message :: proc(connection: ^Connection, proved: ^bool, payload: []u8) -> bool {
+	host := connection.port.host
+	response: []u8
+	is_auth := len(payload) >= 4 && u32(payload[0]) | u32(payload[1]) << 8 | u32(payload[2]) << 16 | u32(payload[3]) << 24 == db.WIRE_AUTH
+	if connection.port.closed && !proved^ && !is_auth {
+		response = db.wire_encode_error(db.errf(.Permission_Denied, "this server needs a token: send AUTH first"))
+	} else {
+		statement_begin(connection.port)
+		response = db.wire_request_owned(host, payload, connection.owner)
+		statement_end(connection.port)
+		if is_auth && len(response) >= 4 && response[0] == u8(db.WIRE_RESULT) {
+			proved^ = true
+			connection_proved(connection)
+		}
+	}
+	framed := db.ws_frame(response)
+	sent := policy_send(connection, framed)
+	delete(framed)
+	delete(response)
+	return sent
+}
+
+// ws_close sends a close frame with its status code; the caller then closes.
+@(private)
+ws_close :: proc(connection: ^Connection, code: u16) {
+	status := [2]u8{u8(code >> 8), u8(code)}
+	frame := db.ws_frame_with(status[:], 8)
+	defer delete(frame)
+	_ = send(connection, frame)
 }
 
 // linger_close ends a connection whose request was refused before it was read

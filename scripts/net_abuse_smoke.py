@@ -345,6 +345,42 @@ def main() -> int:
     finally:
         stop(server)
 
+    # --- WebSocket frames follow RFC 6455 (NET-19). ------------------------
+    server, port, _ = start("frames")
+    try:
+        def after(data: bytes) -> bytes:
+            connection, pending = ws_open(port)
+            connection.sendall(data)
+            connection.settimeout(3)
+            out = pending
+            try:
+                while True:
+                    chunk = connection.recv(65536)
+                    if not chunk:
+                        break
+                    out += chunk
+                    if out.startswith(b"\x88") or len(out) > 60:
+                        break
+            except OSError:
+                pass
+            connection.close()
+            return out
+
+        query = query_message("SELECT 42")
+        protocol_error = b"\x88\x02\x03\xea"
+        check("an unmasked client frame closes with 1002", after(frame(query, masked=False)).startswith(protocol_error))
+        check("a reserved bit closes with 1002", after(frame(query, rsv=0x40)).startswith(protocol_error))
+        check("a reserved opcode closes with 1002", after(frame(query, opcode=3)).startswith(protocol_error))
+        check("a control frame over 125 bytes closes with 1002",
+              after(frame(b"p" * 300, opcode=9) + frame(query)).startswith(protocol_error))
+        check("a ping is answered with its pong", after(frame(b"hi", opcode=9) + frame(query)).startswith(b"\x8a\x02hi"))
+        answer = after(frame(query[:6], fin=False) + frame(query[6:], opcode=0))
+        check("a message sent in two fragments is answered whole", answer.startswith(b"\x82") and is_result(answer[2:]), answer[:30])
+        check("a close is answered with a close", after(frame(b"\x03\xe8", opcode=8)).startswith(b"\x88\x02\x03\xe8"))
+        check("the server is up after the frame checks", healthy(server, port))
+    finally:
+        stop(server)
+
     # --- Any credential closes the server, a JWT key too (NET-15). ---------
     server, port, database = start("jwtkey")
     answer = raw(port, b"GET /schema HTTP/1.1\r\nAuthorization: Bearer eyJx.eyJ5.zz\r\n\r\n")

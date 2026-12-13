@@ -79,3 +79,34 @@ test_upgrade_and_bearer_come_from_the_header_lines :: proc(t: ^testing.T) {
 	testing.expect(t, has_real)
 	testing.expect_value(t, token, "tok")
 }
+
+// A server applies RFC 6455's rules to a client's frames: masked, no reserved
+// bit or opcode, control frames whole and short (AUDIT-16 NET-19).
+@(test)
+test_client_websocket_frames_follow_the_rfc :: proc(t: ^testing.T) {
+	build :: proc(first: u8, masked: bool, payload: []u8) -> []u8 {
+		out := make([dynamic]u8, context.temp_allocator)
+		append(&out, first, (masked ? 0x80 : 0) | u8(len(payload)))
+		if masked do append(&out, 0, 0, 0, 0)
+		append(&out, ..payload)
+		return out[:]
+	}
+	verdict :: proc(t: ^testing.T, data: []u8, kind: db.Error_Kind, location := #caller_location) -> db.Ws_Frame {
+		frame, err := db.ws_read_client_frame(data, 1 << 20)
+		defer db.error_free(&err)
+		testing.expectf(t, err.kind == kind, "first byte %x: got %v", data[0], err.kind, loc = location)
+		return frame
+	}
+	short := []u8{'h', 'i'}
+	good := verdict(t, build(0x82, true, short), .None)
+	testing.expect(t, good.fin && good.opcode == 2 && string(good.payload) == "hi")
+	delete(good.payload)
+	part := verdict(t, build(0x02, true, short), .None)
+	testing.expect(t, !part.fin)
+	delete(part.payload)
+	verdict(t, build(0x82, false, short), .Invalid_Argument)
+	verdict(t, build(0xc2, true, short), .Invalid_Argument)
+	verdict(t, build(0x83, true, short), .Invalid_Argument)
+	verdict(t, build(0x09, true, short), .Invalid_Argument)
+	verdict(t, []u8{0x89, 0x80 | 126, 0, 126}, .Invalid_Argument)
+}

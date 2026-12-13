@@ -125,8 +125,14 @@ ws_handshake :: proc(request: []u8) -> ([]u8, bool) {
 
 // ws_frame wraps a payload in one unmasked binary frame.
 ws_frame :: proc(payload: []u8) -> []u8 {
+	return ws_frame_with(payload, 2)
+}
+
+// ws_frame_with wraps a payload in one unmasked frame of the given opcode: a
+// pong, or a close, as well as the binary frames every answer goes in.
+ws_frame_with :: proc(payload: []u8, opcode: u8) -> []u8 {
 	out := make([dynamic]u8, 0, len(payload) + 10)
-	append(&out, 0x82) // FIN + binary
+	append(&out, 0x80 | (opcode & 0x0f)) // FIN + opcode
 	length := len(payload)
 	switch {
 	case length <= 125:
@@ -200,4 +206,35 @@ ws_read_frame_within :: proc(
 		for i in 0 ..< length do payload[i] ~= mask[i % 4]
 	}
 	return payload, offset + length, opcode, ERROR_NONE
+}
+
+// Ws_Frame is one frame a client sent, checked against RFC 6455.
+Ws_Frame :: struct {
+	payload:  []u8,
+	consumed: int,
+	opcode:   u8,
+	fin:      bool,
+}
+
+// ws_read_client_frame reads one frame from a client and applies the rules a
+// server must (RFC 6455 section 5): a client masks every frame, sets no reserved
+// bit, uses no reserved opcode, and sends control frames whole and of at most
+// 125 bytes. Each of these used to be accepted (AUDIT-16 NET-19). A violation is
+// Invalid_Argument, after which the connection is closed with 1002.
+ws_read_client_frame :: proc(data: []u8, max_bytes: int) -> (frame: Ws_Frame, err: Error) {
+	if len(data) < 2 do return {}, errf(.Incomplete, "short WebSocket frame")
+	frame.fin = data[0] & 0x80 != 0
+	frame.opcode = data[0] & 0x0f
+	if data[0] & 0x70 != 0 do return {}, errf(.Invalid_Argument, "a WebSocket frame set a reserved bit")
+	if data[1] & 0x80 == 0 do return {}, errf(.Invalid_Argument, "a client WebSocket frame must be masked")
+	switch frame.opcode {
+	case 0, 1, 2:
+	case 8, 9, 10:
+		if !frame.fin do return {}, errf(.Invalid_Argument, "a WebSocket control frame was fragmented")
+		if data[1] & 0x7f > 125 do return {}, errf(.Invalid_Argument, "a WebSocket control frame is more than 125 bytes")
+	case:
+		return {}, errf(.Invalid_Argument, "WebSocket opcode %d is reserved", frame.opcode)
+	}
+	frame.payload, frame.consumed, _, err = ws_read_frame_within(data, max_bytes)
+	return
 }
