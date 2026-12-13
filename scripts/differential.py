@@ -171,6 +171,14 @@ QUERIES = [
     # Common table expression and a window frame.
     "WITH big AS (SELECT * FROM emp WHERE salary > 60) SELECT name FROM big ORDER BY name",
     "SELECT id, sum(salary) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM emp WHERE salary IS NOT NULL ORDER BY id",
+    # A frame bound as large as an integer gets: the sum of the row and the
+    # offset wrapped, so GROUPS ended the process and ROWS came out empty or whole
+    # (AUDIT-16 SQL-1, SQL-8). SQLite itself loops on GROUPS 1 FOLLOWING to the
+    # maximum, which is left out.
+    "SELECT id, sum(salary) OVER (ORDER BY id GROUPS BETWEEN CURRENT ROW AND 9223372036854775807 FOLLOWING) FROM emp ORDER BY id",
+    "SELECT id, sum(salary) OVER (ORDER BY id GROUPS BETWEEN 9223372036854775807 FOLLOWING AND 9223372036854775807 FOLLOWING) FROM emp ORDER BY id",
+    "SELECT id, sum(salary) OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND 9223372036854775807 FOLLOWING) FROM emp ORDER BY id",
+    "SELECT id, sum(salary) OVER (ORDER BY id ROWS BETWEEN 9223372036854775807 PRECEDING AND 9223372036854775807 FOLLOWING) FROM emp ORDER BY id",
     # CASE, both forms and as a grouping expression.
     "SELECT id, CASE WHEN salary IS NULL THEN 'none' WHEN salary > 90 THEN 'high' ELSE 'low' END AS band FROM emp ORDER BY id",
     "SELECT id, CASE dept WHEN 1 THEN 'eng' WHEN 2 THEN 'sales' ELSE 'other' END FROM emp ORDER BY id",

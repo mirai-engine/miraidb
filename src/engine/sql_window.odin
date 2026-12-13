@@ -437,6 +437,17 @@ window_peer_end :: proc(order_keys: []string, j: int) -> int {
 // this one. RANGE without an offset means the peers of the row; with an offset it
 // runs from the ORDER BY value that far below to the value that far above, which
 // is why it needs one numeric ordering term.
+// frame_step is a frame bound `offset` rows or groups after `position`: an
+// offset may be as large as an integer gets, and the sum wrapped negative, so a
+// GROUPS frame indexed a group before the first and ended the process, and a
+// ROWS frame came out empty or whole (AUDIT-16 SQL-1, SQL-8). It saturates: a
+// bound that far ahead is past the last row either way.
+@(private = "file")
+frame_step :: proc(position, offset: int) -> int {
+	if offset > max(int) - position do return max(int)
+	return position + offset
+}
+
 @(private)
 window_frame_bounds :: proc(
 	frame: Window_Frame,
@@ -488,7 +499,7 @@ window_frame_bounds :: proc(
 				offset, offset_err := rows_offset(bound, params)
 				if offset_err.kind != .None do return 0, offset_err
 				if bound.kind == .Preceding do return j - offset, ERROR_NONE
-				return j + offset, ERROR_NONE
+				return frame_step(j, offset), ERROR_NONE
 			}
 			return 0, ERROR_NONE
 		}
@@ -529,7 +540,7 @@ window_frame_bounds :: proc(
 		case .Following:
 			offset, offset_err := rows_offset(frame.start, params)
 			if offset_err.kind != .None do return 0, 0, offset_err
-			target := current + offset
+			target := frame_step(current, offset)
 			lo = target < len(group_first) ? group_first[target] : count
 		case .Unbounded_Following:
 			return 0, 0, errf(.Invalid_Argument, "UNBOUNDED FOLLOWING cannot start a frame")
@@ -547,7 +558,7 @@ window_frame_bounds :: proc(
 		case .Following:
 			offset, offset_err := rows_offset(frame.end, params)
 			if offset_err.kind != .None do return 0, 0, offset_err
-			hi = group_end(group_first[:], min(current + offset, len(group_first) - 1), count)
+			hi = group_end(group_first[:], min(frame_step(current, offset), len(group_first) - 1), count)
 		case .Unbounded_Preceding:
 			return 0, 0, errf(.Invalid_Argument, "UNBOUNDED PRECEDING cannot end a frame")
 		}
