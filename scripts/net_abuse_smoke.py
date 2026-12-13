@@ -35,7 +35,7 @@ from broker_smoke import (
     ws_read_frames,
     ws_send,
 )
-from auth_smoke import pg_query, pg_startup, pg_until_ready
+from auth_smoke import closed_within, pg_query, pg_startup, pg_until_ready
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SERVER = binary_path("miraidb-server")
@@ -189,6 +189,69 @@ def main() -> int:
               grown < 24, f"+{grown:.0f} MiB")
         sock.close()
         check("the server is up after the long connections", healthy(server, port))
+    finally:
+        stop(server)
+
+    # --- PostgreSQL caps: COPY, prepared statements (NET-9, NET-11). --------
+    server, port, _ = start("pgcaps")
+    try:
+        sock = pg_startup(port)
+        pg_until_ready(sock)
+        pg_query(sock, "CREATE TABLE loaded (a TEXT)")
+        send_pg_message(sock, b"Q", b"COPY loaded FROM STDIN\x00")
+        check("COPY FROM STDIN starts", read_pg_message(sock)[:1] == b"G")
+        chunk = pg_message(b"d", b"x" * (1 << 20))
+        try:
+            for _ in range(70):
+                sock.sendall(chunk)
+            sock.sendall(pg_message(b"c", b""))
+        except OSError:
+            pass
+        sock.settimeout(20)
+        answers = []
+        while True:
+            message = read_pg_message(sock)
+            answers.append(message)
+            if message[:1] == b"Z":
+                break
+        refused = any(m[:1] == b"E" and b"54000" in m for m in answers)
+        check("a COPY of 70 MiB is refused past the cap", refused, [m[:40] for m in answers])
+        rows, error = pg_query(sock, "SELECT count(*) FROM loaded")
+        check("the connection goes on after the refused COPY, which wrote nothing", rows == ["0"] and not error, (rows, error))
+        sock.close()
+
+        sock = pg_startup(port)
+        pg_until_ready(sock)
+        statement = b"SELECT '" + b"y" * (1 << 20) + b"'"
+        before = memory_mib(server.pid)
+        for i in range(150):
+            sock.sendall(pg_message(b"P", b"s%d\x00" % i + statement + b"\x00\x00\x00"))
+        sock.sendall(pg_message(b"S", b""))
+        sock.settimeout(20)
+        refused = False
+        while True:
+            message = read_pg_message(sock)
+            if message[:1] == b"E" and b"54000" in message:
+                refused = True
+            if message[:1] == b"Z":
+                break
+        grown = memory_mib(server.pid) - before
+        check("150 named statements of 1 MiB are refused past the cap", refused)
+        check("the refused statements leave the memory bounded", grown < 120, f"+{grown:.0f} MiB")
+        sock.close()
+        check("the server is up after the PostgreSQL caps", healthy(server, port))
+    finally:
+        stop(server)
+
+    # --- Before authentication a PostgreSQL message is small (NET-10). ------
+    server, port, _ = start("pgauth", "--password=not-a-real-secret")
+    try:
+        sock = pg_startup(port)
+        read_pg_message(sock)
+        sock.sendall(b"p" + struct.pack("!i", 16 * 1024 * 1024 - 1) + b"z" * 1000)
+        check("an unauthenticated 16 MiB message is cut off at once", closed_within(sock, 3))
+        sock.close()
+        check("the server is up after the unauthenticated message", healthy(server, port))
     finally:
         stop(server)
 

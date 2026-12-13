@@ -729,6 +729,10 @@ serve_postgres :: proc(connection: ^Connection) {
 		for len(pending) >= 5 {
 			length := int(u32(pending[1]) << 24 | u32(pending[2]) << 16 | u32(pending[3]) << 8 | u32(pending[4]))
 			if length > PG_MAX_MESSAGE do return
+			// Before it has proved itself a client sends SASL messages of a few
+			// hundred bytes; it could make the server hold 16 MiB each, 1 GiB over
+			// 64 connections (AUDIT-16 NET-10).
+			if auth != .Ready && length > PG_MAX_AUTH_MESSAGE do return
 			total := length >= 4 ? 1 + length : len(pending)
 			if len(pending) < total do break
 			if auth != .Ready {
@@ -781,6 +785,10 @@ server_writer_wait :: proc(ctx: rawptr, count: int, started: time.Tick) -> bool 
 // could make 4 GiB of buffers (AUDIT-14 Z-7); COPY sends its rows in messages
 // of their own.
 PG_MAX_MESSAGE :: 16 * 1024 * 1024
+
+// PG_MAX_AUTH_MESSAGE bounds a message before authentication, as PostgreSQL
+// bounds its startup packet to 10000 bytes.
+PG_MAX_AUTH_MESSAGE :: 10_000
 
 // policy_send queues `bytes` in the client's outbox and writes them. When the
 // outbox budget is exceeded the message is discarded and the connection is

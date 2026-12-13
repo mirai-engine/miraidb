@@ -443,6 +443,36 @@ Pg_Session :: struct {
 	copy:       ^Pg_Copy,
 }
 
+// PG_MAX_COPY_BYTES caps the rows one COPY FROM STDIN may send: they are held
+// until CopyDone. PG_MAX_PREPARED caps the statements, and the portals, a
+// connection may keep, and PG_MAX_PREPARED_BYTES what they hold together: a
+// client could Parse named statements without end (AUDIT-16 NET-11).
+PG_MAX_COPY_BYTES :: 64 << 20
+PG_MAX_PREPARED :: 1024
+PG_MAX_PREPARED_BYTES :: 64 << 20
+
+// pg_session_held is what a connection's statements and portals hold.
+@(private)
+pg_session_held :: proc(session: ^Pg_Session) -> int {
+	total := 0
+	for key, statement in session.statements do total += len(key) + len(statement.sql) + len(statement.param_types) * 4
+	for key, portal in session.portals {
+		total += len(key) + len(portal.sql) + len(portal.answer) + len(portal.formats) * 2
+		for value in portal.params do total += int(value_wire_size(value))
+	}
+	return total
+}
+
+// pg_portal_free frees what a portal owns, not its key.
+@(private)
+pg_portal_free :: proc(portal: Pg_Portal) {
+	for value in portal.params do value_deep_free(value, context.allocator)
+	delete(portal.params)
+	delete(portal.formats)
+	delete(portal.answer)
+	delete(portal.sql)
+}
+
 // Pg_Copy is a COPY ... FROM STDIN in progress: the statement that started it and
 // the bytes the client has sent so far.
 Pg_Copy :: struct {
@@ -469,6 +499,19 @@ pg_copy_message :: proc(host: ^Host, session: ^Pg_Session, data: []u8) -> []u8 {
 	body := data[5:1 + length]
 	switch kind {
 	case 'd':
+		// The rows are held until CopyDone, so what one COPY may send is capped:
+		// without it a client grew the server by every byte it streamed (AUDIT-16
+		// NET-9). Past the cap the COPY fails as a CopyFail does, and the rest of
+		// its CopyData is ignored, as PostgreSQL ignores it after an error.
+		if len(session.copy.buffer) + len(body) > PG_MAX_COPY_BYTES {
+			pg_copy_destroy(session.copy)
+			session.copy = nil
+			if session.tx != nil do session.failed = true
+			out := make([dynamic]u8, 0, 128)
+			pg_append(&out, pg_error_response(fmt.tprintf("COPY data is more than the %d MiB one COPY may send: split it into several", PG_MAX_COPY_BYTES >> 20), "54000"))
+			pg_append(&out, pg_ready_for_query(pg_session_status(session)))
+			return out[:]
+		}
 		append(&session.copy.buffer, ..body)
 		return nil
 	case 'f':
@@ -1094,6 +1137,9 @@ pg_handle_session_message_in :: proc(
 ) -> (response: []u8, close: bool) {
 	if len(data) < 5 do return pg_error_response("short message"), true
 	if session.copy != nil do return pg_copy_message(host, session, data), false
+	// CopyData, CopyDone and CopyFail after a COPY failed are ignored, as
+	// PostgreSQL ignores them: a client streams on until it sees the error.
+	if data[0] == 'd' || data[0] == 'c' || data[0] == 'f' do return nil, false
 	if data[0] == 'Q' {
 		length := int(pg_get_i32(data, 1))
 		if length < 4 || 1 + length > len(data) {
@@ -1136,6 +1182,10 @@ pg_handle_session_message_in :: proc(
 		param_count := int(pg_get_i16(types_rest, 0))
 		if len(types_rest) < 2 || param_count < 0 || 2 + param_count * 4 > len(types_rest) {
 			return pg_out_fail(&out, pg_error_response("bad Parse: parameter types")), true
+		}
+		if len(session.statements) >= PG_MAX_PREPARED || pg_session_held(session) + len(name) + len(sql) + param_count * 4 > PG_MAX_PREPARED_BYTES {
+			pg_append(&out, pg_error_response(fmt.tprintf("a connection keeps at most %d prepared statements and portals, holding %d MiB: close some", PG_MAX_PREPARED, PG_MAX_PREPARED_BYTES >> 20), "54000"))
+			return out[:], false
 		}
 		param_types := make([]u32, param_count)
 		for i in 0 ..< param_count {
@@ -1210,6 +1260,13 @@ pg_handle_session_message_in :: proc(
 			stored_key, _ := delete_key(&session.portals, portal_name)
 			delete(stored_key)
 		}
+		held := len(portal_name) + len(statement.sql) + len(formats) * 2
+		for value in params do held += int(value_wire_size(value))
+		if len(session.portals) >= PG_MAX_PREPARED || pg_session_held(session) + held > PG_MAX_PREPARED_BYTES {
+			delete(formats)
+			pg_append(&out, bind_fail(&params, fmt.tprintf("a connection keeps at most %d prepared statements and portals, holding %d MiB: close some", PG_MAX_PREPARED, PG_MAX_PREPARED_BYTES >> 20)))
+			return out[:], false
+		}
 		bound := make([]Value, len(params))
 		copy(bound, params[:])
 		delete(params)
@@ -1281,6 +1338,16 @@ pg_handle_session_message_in :: proc(
 		}
 	case 'S':
 		session.skip = false
+		// Sync ends the implicit transaction, and its portals with it, as in
+		// PostgreSQL: named portals outside a BEGIN were kept for good (AUDIT-16
+		// NET-11). Inside a BEGIN they last until it ends, under the cap.
+		if session.tx == nil {
+			for name, portal in session.portals {
+				pg_portal_free(portal)
+				delete(name)
+			}
+			clear(&session.portals)
+		}
 		pg_append(&out, pg_ready_for_query(pg_session_status(session)))
 	case 'H':
 		// Flush: the response is already buffered here.

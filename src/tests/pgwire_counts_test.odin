@@ -1,5 +1,6 @@
 package tests
 
+import "core:fmt"
 import "core:testing"
 
 import db "../engine"
@@ -89,4 +90,59 @@ test_pg_messages_with_bad_counts_are_refused :: proc(t: ^testing.T) {
 	be16(whole, 0)
 	for end in 0 ..< len(whole) do _ = send(t, host, session, 'B', whole[:end])
 	testing.expect_value(t, send(t, host, session, 'B', whole[:]), u8('2'))
+}
+
+// A connection keeps at most PG_MAX_PREPARED named statements: the next Parse
+// is refused and the connection goes on. A portal ends with the Sync of its
+// implicit transaction, as in PostgreSQL, instead of being kept for good
+// (AUDIT-16 NET-11).
+@(test)
+test_pg_prepared_statements_and_portals_are_capped :: proc(t: ^testing.T) {
+	store, host := fresh_host(t, "pgcaps")
+	if store == nil do return
+	defer destroy_host(store, host, "pgcaps")
+	session := db.pg_session_init()
+	defer db.pg_session_destroy(session)
+	answer :: proc(host: ^db.Host, session: ^db.Pg_Session, kind: u8, body: []u8) -> u8 {
+		message := pg_build_frontend(kind, body)
+		defer delete(message)
+		response, _ := db.pg_handle_session_message(host, session, message)
+		defer delete(response)
+		if len(response) == 0 do return 0
+		return response[0]
+	}
+	parse :: proc(host: ^db.Host, session: ^db.Pg_Session, name: string) -> u8 {
+		body := make([dynamic]u8)
+		defer delete(body)
+		cstring_append(&body, name)
+		cstring_append(&body, "SELECT 1")
+		be16(&body, 0)
+		return answer(host, session, 'P', body[:])
+	}
+	for i in 0 ..< db.PG_MAX_PREPARED {
+		name := fmt.tprintf("s%d", i)
+		if parse(host, session, name) != '1' {
+			testing.expectf(t, false, "Parse %d was refused", i)
+			return
+		}
+	}
+	testing.expect_value(t, parse(host, session, "one_too_many"), u8('E'))
+	testing.expect_value(t, answer(host, session, 'S', nil), u8('Z'))
+	// Replacing one that exists is not a new one.
+	testing.expect_value(t, parse(host, session, "s0"), u8('1'))
+
+	bind := make([dynamic]u8)
+	defer delete(bind)
+	cstring_append(&bind, "p")
+	cstring_append(&bind, "s0")
+	be16(&bind, 0)
+	be16(&bind, 0)
+	be16(&bind, 0)
+	testing.expect_value(t, answer(host, session, 'B', bind[:]), u8('2'))
+	testing.expect_value(t, answer(host, session, 'S', nil), u8('Z'))
+	execute := make([dynamic]u8)
+	defer delete(execute)
+	cstring_append(&execute, "p")
+	append(&execute, 0, 0, 0, 0)
+	testing.expect_value(t, answer(host, session, 'E', execute[:]), u8('E'))
 }
