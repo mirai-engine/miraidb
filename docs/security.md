@@ -41,8 +41,10 @@ against that identity when the database has any: `CREATE POLICY` and `GRANT`
 decide who may read or write what.
 
 **Credentials close the server.** It is closed when it has a PostgreSQL password
-(`--password` or `MIRAIDB_PG_PASSWORD`), when its database has issued a token
-that has not expired, or with `--closed`. A closed server answers a client that
+(`--password` or `MIRAIDB_PG_PASSWORD`), when its database has a token key (it
+issued a token or signed a JWT, even if every token has since expired), or with
+`--closed`. Checking a credential never creates the key, so a refused bearer
+does not change an open server. A closed server answers a client that
 does not prove who it is with nothing but `GET /health`:
 
 | Front | Proof | Without it |
@@ -64,7 +66,15 @@ A JWT is HS256, signed with the database's key, and names its identity in
 `sub`. It must carry an `exp` and is refused before its `nbf`, with a minute of
 leeway for clocks that disagree; a server started with `--jwt-audience=AUD` or
 `--jwt-issuer=ISS` also requires its `aud` (a string or an array) and its `iss`
-to name them. A token without an `exp` used to be valid forever.
+to name them. A token without an `exp` used to be valid forever. The header and
+the claims are parsed as JSON: the header must say `"alg":"HS256"` and carry no
+`crit`, only top-level claims count, and an `exp` or `nbf` that is not a number,
+or lies past any reachable date, makes the token invalid.
+
+A WebSocket keeps the credential it proved itself with. Past its expiry no delta
+is sent and the next message is refused and the connection closed (1008); a
+revoked token is noticed the same way, checked again at most once a second. A
+failed SCRAM proof is answered after a one-second pause.
 
 A PostgreSQL session proves the password, not an identity, so it runs as no
 identity: the grants and policies it meets are those of `'*'`.
@@ -134,10 +144,19 @@ it, so a row policy filters every delta as it filters the snapshot (Z-1).
 - **One writer.** The server holds the directory lock; a second server on the
   same directory is refused with the owner's pid. Readers may open beside it with
   `--read-only`.
-- **The client registry.** `max_clients`, the outbox budget and the per-frame
-  cap limit what one client can make the server hold, but not every input path
-  is bounded yet: the hardening of network input is tracked in the project's
-  plan. A client that has not authenticated is cut off after
+- **The client registry and network input.** `max_clients`, the request,
+  header and frame caps limit what one client can make the server hold, and the
+  buffers grow only up to those caps. A body sent with `Content-Encoding: zlib`
+  must inflate within the request cap (413 otherwise); a request with two
+  `Content-Length` headers or a `Transfer-Encoding` is refused. Before it
+  authenticates, a PostgreSQL message is at most 10 000 bytes; after, one COPY
+  holds at most 64 MiB and a connection at most 1024 prepared statements and
+  1024 portals (64 MiB together), and a portal ends with its Sync outside a
+  transaction. What a message used on a connection's thread is freed once it is
+  answered, so a long connection does not grow. A subscriber whose socket stops
+  taking writes is cut off after one send timeout (5 s) instead of holding every
+  commit; a subscription, a LISTEN and an UNSUBSCRIBE belong to the connection
+  that made them, and go with it. A client that has not authenticated is cut off after
   `--auth-timeout-ms` (60 s by default), counted from its connection, not from
   its last read; a WebSocket on a closed server stays under that deadline until
   its AUTH. A client over `max_clients` is refused before a thread starts.
@@ -153,7 +172,12 @@ that socket's lock, never by two threads at once.
 
 A frame may arrive in pieces and a read may carry several frames; the loop waits
 for the rest of a frame and drains what it has, rather than closing the
-connection.
+connection. Client frames follow RFC 6455: unmasked frames, reserved bits or
+opcodes, and fragmented or oversized control frames close the connection with
+1002; a message may come in fragments; a ping is answered with its pong and a
+close with a close. The upgrade and the bearer token are read from the header
+lines only. NOTIFY reaches PostgreSQL connections only: it has no WebSocket
+message.
 
 ## Misuse of a handle
 

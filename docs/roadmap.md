@@ -96,4 +96,4 @@ Every row of this table is met today. `scripts/bench.py` gates bytes per row and
 the commit with a read open; its timings are reported, not enforced, unless
 `--strict-time` is given. The read and commit numbers come from `bench-read`, and the subscription row by
 `test_join_subscription_probes_the_join_key`. The engineering gates are listed in
-`docs/status.md` and run by `scripts/ci.py` (45 gates).
+`docs/status.md` and run by `scripts/ci.py` (46 gates).
