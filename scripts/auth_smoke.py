@@ -294,6 +294,49 @@ def main() -> int:
         out, err = stop(server)
     check("--closed does not warn", "warning" not in err, err)
 
+    # --- A client idle in a transaction (AUDIT-14 C-4). --------------------
+    # Its BEGIN holds the store's writer, not the server: /health, an HTTP read
+    # and another PostgreSQL read answer at once, another writer fails with
+    # "database is locked" after its wait, and the COMMIT lands afterwards.
+    # The idle client used to keep the statement lock until its COMMIT, and
+    # every other request waited for it.
+    shutil.rmtree(os.path.join(work, "idle"), ignore_errors=True)
+    port = free_port()
+    server = start("_auth_tmp/idle", port)
+    try:
+        check("the idle-transaction server starts", wait_healthy(port, server))
+        status, _ = http_query(port, "CREATE TABLE t (id INTEGER PRIMARY KEY)")
+        status, _ = http_query(port, "INSERT INTO t VALUES (1)")
+        idle = pg_startup(port)
+        pg_until_ready(idle)
+        _, error = pg_query(idle, "BEGIN")
+        _, error2 = pg_query(idle, "INSERT INTO t VALUES (2)")
+        check("PG: a transaction opens and writes", not error and not error2, error + error2)
+        started = time.time()
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+        connection.request("GET", "/health")
+        healthy = connection.getresponse().status == 200
+        connection.close()
+        check("/health answers beside an idle transaction", healthy and time.time() - started < 2)
+        status, result = http_query(port, "SELECT count(*) FROM t")
+        check("HTTP reads the committed rows beside it", status == 200 and "1" in str(result), result)
+        other = pg_startup(port)
+        pg_until_ready(other)
+        rows, error = pg_query(other, "SELECT count(*) FROM t")
+        check("PG: another connection reads beside it", rows == ["1"] and not error, (rows, error))
+        started = time.time()
+        _, error = pg_query(other, "INSERT INTO t VALUES (3)")
+        waited = time.time() - started
+        check("PG: another writer gives up with database is locked", "database is locked" in error and waited < 10, (error, waited))
+        _, error = pg_query(idle, "COMMIT")
+        check("PG: the idle transaction commits", not error, error)
+        rows, error = pg_query(other, "SELECT count(*) FROM t")
+        check("PG: the commit is there", rows == ["2"], (rows, error))
+        idle.close()
+        other.close()
+    finally:
+        stop(server)
+
     # --- Limits (AUDIT-14 Z-7). ----------------------------------------------
     # A client that connects and says nothing gives its place back when the
     # authentication timeout ends: 64 silent sockets used to keep every other

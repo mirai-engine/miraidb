@@ -175,6 +175,7 @@ main :: proc() {
 	}
 	server.timeout_us = statement_timeout_ms * 1000
 	server.auth_timeout = time.Duration(auth_timeout_ms) * time.Millisecond
+	host.writer_wait = server_writer_wait
 	// Credentials close the server: a client that does not prove who it is gets
 	// refused. Without them every client may do everything, which is worth
 	// saying where the operator reads.
@@ -397,6 +398,10 @@ serve :: proc(connection: ^Connection) {
 	// Until the client has said who it is, a read waits at most the
 	// authentication timeout: a silent socket used to hold its place forever.
 	if connection.port.auth_timeout > 0 do net.set_option(client, .Receive_Timeout, connection.port.auth_timeout)
+	// A delta or a response is sent from inside a statement: a client that
+	// stops reading makes the send fail after a while instead of holding the
+	// statement lock forever (AUDIT-14 C-4), and the outbox drops it.
+	net.set_option(client, .Send_Timeout, 5 * time.Second)
 	if !db.host_client_connect(host, owner) {
 		reject := transmute([]u8)string("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
 		_ = send(connection, reject)
@@ -665,15 +670,18 @@ serve_postgres :: proc(connection: ^Connection) {
 	}
 	session := db.pg_session_init()
 	session.owner = connection.owner
-	// A BEGIN holds the store's write lock until COMMIT or ROLLBACK, so the
-	// connection keeps the statement lock for that whole time: another
-	// connection waits for the transaction instead of taking the statement lock
-	// and then blocking on the store forever while this one cannot get back in
-	// to commit. `holding` says the lock is this connection's between messages.
-	holding := false
+	// The statement lock is held for one message at a time, a transaction's
+	// too. An open BEGIN holds the store's writer, not its lock: the other
+	// connections' reads run, and a write waits for the writer at most
+	// SERVER_WRITER_WAIT_MS and fails, so a client idle in a transaction holds
+	// up the writers for that long and never the server, /health included. It
+	// used to keep the statement lock until its COMMIT (AUDIT-14 C-4).
 	defer {
+		// A connection that goes away inside a transaction loses it under the
+		// statement lock, as a commit would run.
+		statement_begin(connection.port)
 		db.pg_session_destroy(session)
-		if holding do statement_end(connection.port)
+		statement_end(connection.port)
 	}
 	// A read is not a message: a driver sends Parse, Bind, Describe, Execute and
 	// Sync in one packet, and a large Query arrives in several. `pending` holds
@@ -706,23 +714,12 @@ serve_postgres :: proc(connection: ^Connection) {
 				if auth == .Ready do net.set_option(client, .Receive_Timeout, time.Duration(0))
 				continue
 			}
-			if holding {
-				statement_resume(connection.port)
-			} else {
-				statement_begin(connection.port)
-			}
+			statement_begin(connection.port)
 			// The statement runs in the connection's own session (A5): LISTEN and
 			// NOTIFY name it, and it runs as nobody until it proves otherwise,
 			// never as whoever ran the previous statement.
 			response, close := db.pg_handle_session_message(host, session, pending[:total])
-			holding = db.pg_session_in_transaction(session)
-			if holding {
-				// Idle in a transaction: the watchdog must not time the wait for
-				// the client's next message as a running statement.
-				statement_pause(connection.port)
-			} else {
-				statement_end(connection.port)
-			}
+			statement_end(connection.port)
 			remove_range(&pending, 0, total)
 			if len(response) > 0 {
 				_ = send(connection, response)
@@ -731,6 +728,17 @@ serve_postgres :: proc(connection: ^Connection) {
 			if close do return
 		}
 	}
+}
+
+// SERVER_WRITER_WAIT_MS is how long a connection's write waits for another
+// connection's transaction to end before it fails with "database is locked".
+SERVER_WRITER_WAIT_MS :: 5000
+
+@(private)
+server_writer_wait :: proc(ctx: rawptr, count: int, started: time.Tick) -> bool {
+	if time.tick_since(started) >= SERVER_WRITER_WAIT_MS * time.Millisecond do return false
+	time.sleep(time.Millisecond)
+	return true
 }
 
 // PG_MAX_MESSAGE bounds one frontend message, so a length field cannot make the
