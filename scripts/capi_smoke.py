@@ -129,6 +129,11 @@ def main() -> int:
         assert lib.miraidb_bind_null(stmt, 2) == OK
         assert lib.miraidb_step(stmt) == DONE
         lib.miraidb_reset(stmt)
+    # A negative blob length is an error, not the end of the process
+    # (AUDIT-16 FAC-6); a statement is not a connection (FAC-12).
+    lib.miraidb_bind_blob.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_int]
+    assert lib.miraidb_bind_blob(stmt, 2, ctypes.c_char_p(b"abc"), -5) != OK
+    assert lib.miraidb_exec(stmt, b"SELECT 1") == MISUSE
     lib.miraidb_finalize(stmt)
 
     query = lib.miraidb_prepare(db, b"SELECT id, name, note FROM t ORDER BY id")

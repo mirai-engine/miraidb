@@ -132,12 +132,15 @@ capi_text :: proc(stmt: ^Capi_Statement, text: string) -> cstring {
 // last_open_error is the reason the last miraidb_open failed. The connection
 // does not exist when an open fails, so miraidb_errmsg(NULL) reports it; that is
 // the only place in the API where a failed call has no handle to explain itself.
-@(private)
+// It and last_misuse are each thread's own: the reason a call on this thread
+// failed. Shared, one thread freed the string another had just been handed
+// (AUDIT-16 FAC-8).
+@(private, thread_local)
 last_open_error: string
 
 // last_misuse explains a dead handle. When the handle is dead its connection
 // cannot be found, so the reason is kept here and miraidb_errmsg falls back to it.
-@(private)
+@(private, thread_local)
 last_misuse: string
 
 @(private)
@@ -191,7 +194,7 @@ miraidb_open_ex :: proc "c" (path: cstring, flags: c.int) -> rawptr {
 	handle.embed = conn
 	handle.statements = make(map[rawptr]^Capi_Statement)
 	handle.functions = make([dynamic]^Capi_Function)
-	engine.handle_register(rawptr(handle))
+	engine.handle_register(rawptr(handle), .Miraidb_Connection)
 	return rawptr(handle)
 }
 
@@ -199,7 +202,7 @@ miraidb_open_ex :: proc "c" (path: cstring, flags: c.int) -> rawptr {
 capi_conn :: proc(handle: rawptr) -> ^Capi_Connection {
 	// The pointer is checked by value; casting it first and reading a field would
 	// be the access violation this guard exists to stop.
-	if !engine.handle_is_live(handle) do return nil
+	if !engine.handle_is_live(handle, .Miraidb_Connection) do return nil
 	return cast(^Capi_Connection)handle
 }
 
@@ -253,8 +256,12 @@ miraidb_errmsg :: proc "c" (handle: rawptr) -> cstring {
 		if len(last_open_error) == 0 do return ""
 		return cstring(raw_data(last_open_error))
 	}
-	delete(conn.last)
-	conn.last = string(strings.clone_to_cstring(engine.embed_error(conn.embed)))
+	// The message is kept while it does not change: a second call freed what
+	// the first had returned (AUDIT-16 FAC-7).
+	if current := engine.embed_error(conn.embed); current != conn.last {
+		delete(conn.last)
+		conn.last = string(strings.clone_to_cstring(current))
+	}
 	if len(conn.last) > 0 do return cstring(raw_data(conn.last))
 	// A dead handle has no connection to explain itself, so the reason is the one
 	// the misuse path kept.
@@ -300,13 +307,13 @@ miraidb_prepare :: proc "c" (handle: rawptr, sql: cstring) -> rawptr {
 	stmt.conn = conn
 	stmt.embed = statement
 	conn.statements[rawptr(stmt)] = stmt
-	engine.handle_register(rawptr(stmt))
+	engine.handle_register(rawptr(stmt), .Miraidb_Statement)
 	return rawptr(stmt)
 }
 
 @(private)
 capi_stmt :: proc(handle: rawptr) -> ^Capi_Statement {
-	if !engine.handle_is_live(handle) do return nil
+	if !engine.handle_is_live(handle, .Miraidb_Statement) do return nil
 	return cast(^Capi_Statement)handle
 }
 
@@ -379,7 +386,9 @@ miraidb_bind_blob :: proc "c" (handle: rawptr, index: c.int, data: rawptr, lengt
 	context = engine.oom_context()
 	stmt := capi_stmt(handle)
 	if stmt == nil do return MIRAIDB_MISUSE
-	if data == nil && length > 0 do return MIRAIDB_ERROR
+	// A negative length made a slice of negative size, which ends the process
+	// (AUDIT-16 FAC-6).
+	if length < 0 || (data == nil && length > 0) do return MIRAIDB_ERROR
 	bytes := make([]u8, int(length))
 	defer delete(bytes)
 	if length > 0 {
