@@ -677,11 +677,18 @@ index_verify_rows :: proc(tx: ^Tx, table: ^Table, table_name: string, index: Ind
 sql_exec_drop_index :: proc(tx: ^Tx, stmt: Drop_Index_Stmt) -> (Sql_Result, Error) {
 	table_name := stmt.table
 	if len(table_name) == 0 {
-		for name in tx.store.tables {
-			table := tx.store.tables[name]
+		for name, stored in tx.store.tables {
+			// A table this transaction altered or renamed is read as it is now,
+			// under its new name; one it dropped has no index left to drop.
+			table := stored
+			if staged, altered := tx.state.altered[name]; altered {
+				table = staged
+			} else if tx.state.dropped[name] {
+				continue
+			}
 			for existing in table.schema.indexes {
 				if strings.equal_fold(existing.name, stmt.name) {
-					table_name = name
+					table_name = table.schema.name
 					break
 				}
 			}

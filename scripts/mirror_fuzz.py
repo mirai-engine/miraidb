@@ -54,13 +54,16 @@ from sqlite_processes import Side, facade_libversion  # noqa: E402
 # WITHOUT ROWID table is patched too since DE-21's first step (2026-12-09):
 # only a commit that writes that table re-encodes it ("unsupported table",
 # 1337), where every commit to the file did ("unpatchable table", 2459); in all,
-# 2748 re-encodings became 1514.
+# 2748 re-encodings became 1514. RENAME joined the stream (AUDIT-16 R1.5, and
+# inside transactions with DE-71), which changed every statement after the first
+# one: the same engine costs 1588 on the new stream (2026-12-13). Its counts on
+# the stream before DE-71 are the same with and without DE-71's engine change.
 CI_RUN = (1, 20, 400, 40)
 BASELINE: dict[str, int] = {
     "mirror_rewrite:layout": 20,
-    "mirror_rewrite:schema": 119,
-    "mirror_rewrite:unknown schema": 38,
-    "mirror_rewrite:unsupported table": 1337,
+    "mirror_rewrite:schema": 26,
+    "mirror_rewrite:unknown schema": 136,
+    "mirror_rewrite:unsupported table": 1406,
 }
 
 
@@ -148,11 +151,10 @@ class Model:
             for index in [i for i, t in self.indexes.items() if t == table]:
                 del self.indexes[index]
             return f"DROP TABLE {table}"
-        if r < 0.165 and not self.in_tx:
+        if r < 0.165:
             # A rename keeps the table's place in sqlite_master: the file kept
             # it after its indexes and SQLite refused it (AUDIT-16 SQF-3).
-            # Outside a transaction only: inside one the new name is not
-            # staged yet (DE-71).
+            # Inside a transaction too: what follows sees the new name (DE-71).
             renamed = self.name("r")
             self.tables[renamed] = self.tables.pop(table)
             for index, owner in list(self.indexes.items()):

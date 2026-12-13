@@ -675,14 +675,26 @@ def main() -> int:
         "view": ["CREATE TABLE r (a INTEGER)", "CREATE VIEW r_v AS SELECT a FROM r", "INSERT INTO r VALUES (1)"],
         "autoincrement": ["CREATE TABLE r (id INTEGER PRIMARY KEY AUTOINCREMENT, b TEXT)", "CREATE INDEX r_b ON r (b)", "INSERT INTO r (b) VALUES ('x')"],
     }
-    for variant, setup in renames.items():
-        rename_path = os.path.join("bin", f"sqlite_abi_rename_{variant}.sqlite")
+    scripts = {variant: setup + ["ALTER TABLE r RENAME TO r2"] for variant, setup in renames.items()}
+    # Inside a transaction (DE-71): an index dropped before the rename, and
+    # SQLite's own migration (create the new table, copy, drop, rename).
+    scripts["in a transaction"] = [
+        "CREATE TABLE r (a INTEGER, b TEXT)", "CREATE INDEX r_b ON r (b)", "INSERT INTO r VALUES (1, 'x')",
+        "BEGIN", "DROP INDEX r_b", "ALTER TABLE r RENAME TO r2", "UPDATE r2 SET b = 'y'", "CREATE INDEX r2_b ON r2 (b)", "COMMIT",
+    ]
+    scripts["migration"] = [
+        "CREATE TABLE r2 (a INTEGER, b TEXT)", "CREATE INDEX r2_b ON r2 (b)", "INSERT INTO r2 VALUES (1, 'x')",
+        "BEGIN", "CREATE TABLE r_new (a INTEGER PRIMARY KEY, b TEXT NOT NULL)", "INSERT INTO r_new SELECT a, b FROM r2",
+        "DROP TABLE r2", "ALTER TABLE r_new RENAME TO r2", "CREATE INDEX r2_b ON r2 (b)", "COMMIT",
+    ]
+    for variant, script in scripts.items():
+        rename_path = os.path.join("bin", f"sqlite_abi_rename_{variant.replace(' ', '_')}.sqlite")
         for leftover in (rename_path, rename_path + "-journal"):
             if os.path.exists(leftover):
                 os.remove(leftover)
         rename_db = ctypes.c_void_p()
         assert lib.sqlite3_open(rename_path.encode(), ctypes.byref(rename_db)) == OK
-        for statement in setup + ["ALTER TABLE r RENAME TO r2"]:
+        for statement in script:
             assert lib.sqlite3_exec(rename_db, statement.encode(), None, None, None) == OK, (variant, statement, lib.sqlite3_errmsg(rename_db))
         assert lib.sqlite3_close(rename_db) == OK
         import contextlib
@@ -691,16 +703,6 @@ def main() -> int:
             assert check == [("ok",)], (variant, check)
             assert reference_file.execute("SELECT count(*) FROM r2").fetchone()[0] == 1, variant
         os.remove(rename_path)
-    # Inside a transaction that changed the table's indexes, a rename is
-    # refused rather than staged for a commit that would fail halfway.
-    tx_rename = ctypes.c_void_p()
-    assert lib.sqlite3_open(b":memory:", ctypes.byref(tx_rename)) == OK
-    for statement in ("CREATE TABLE t (a INTEGER)", "CREATE INDEX t_a ON t (a)", "BEGIN", "DROP INDEX t_a"):
-        assert lib.sqlite3_exec(tx_rename, statement.encode(), None, None, None) == OK
-    assert lib.sqlite3_exec(tx_rename, b"ALTER TABLE t RENAME TO u", None, None, None) == ERROR
-    assert lib.sqlite3_exec(tx_rename, b"COMMIT", None, None, None) == OK, lib.sqlite3_errmsg(tx_rename)
-    assert lib.sqlite3_exec(tx_rename, b"SELECT a FROM t", None, None, None) == OK
-    assert lib.sqlite3_close(tx_rename) == OK
     print("renamed tables in sqlite_master: ok")
 
     # What SQLite leaves undefined, the facade answers: a handle of one kind

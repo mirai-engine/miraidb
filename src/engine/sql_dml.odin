@@ -77,7 +77,9 @@ unique_conflicts :: proc(tx: ^Tx, name: string, table: ^Table, values: []Value, 
 		append(ids, id)
 	}
 	writes := tx.state.writes[name]
-	committed := tx.store.tables[name]
+	// The committed rows a key may collide with, under the table's name in the
+	// store when this transaction renamed it (DE-71).
+	committed := tx_unique_committed(tx, name)
 	for idx, i in table.indexes {
 		if !idx.unique do continue
 		// An UPSERT's target answers the collisions on its own key only.

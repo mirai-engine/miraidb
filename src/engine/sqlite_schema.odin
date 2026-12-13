@@ -61,6 +61,8 @@ tx_table_names :: proc(tx: ^Tx, alloc: mem.Allocator) -> []string {
 		for name in tx.store.tables do add(&seen, &names, name)
 	}
 	for name in tx.state.created do add(&seen, &names, name)
+	// A table this transaction renamed is listed under its new name.
+	for _, table in tx.state.altered do add(&seen, &names, table.schema.name)
 	kept := make([dynamic]string, 0, len(names), alloc)
 	for name in names {
 		if tx_table_probe(tx, name) != nil do append(&kept, name)

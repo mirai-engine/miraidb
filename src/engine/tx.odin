@@ -908,11 +908,14 @@ tx_table :: proc(tx: ^Tx, name: string) -> (^Table, Error) {
 		return table, ERROR_NONE
 	}
 	if table, ok := tx.state.altered[name]; ok {
-		return table, ERROR_NONE
+		// A table this transaction renamed answers to its new name only.
+		if table.schema.name == name do return table, ERROR_NONE
+		return nil, errf(.Table_Not_Found, "table %s does not exist", name)
 	}
 	if table, ok := tx.state.created[name]; ok {
 		return table, ERROR_NONE
 	}
+	if table := tx_renamed_into(tx, name); table != nil do return table, ERROR_NONE
 	if tx.state.dropped[name] {
 		return nil, errf(.Table_Not_Found, "table %s was dropped in this transaction", name)
 	}
@@ -936,12 +939,35 @@ tx_table_probe :: proc(tx: ^Tx, name: string) -> ^Table {
 	// and cloning the name on every lookup cost more than the lookup.
 	if name not_in tx.read_tables do tx.read_tables[strings.clone(name, tx.alloc)] = true
 	if table, ok := tx.cte_tables[name]; ok do return table
-	if table, ok := tx.state.altered[name]; ok do return table
+	if table, ok := tx.state.altered[name]; ok do return table if table.schema.name == name else nil
 	if table, ok := tx.state.created[name]; ok do return table
+	if table := tx_renamed_into(tx, name); table != nil do return table
 	if tx.state.dropped[name] do return nil
 	if tx.use_frozen do return tx.frozen[name]
 	table, ok := tx.store.tables[name]
 	return table if ok else nil
+}
+
+// tx_renamed_into is the table of the store this transaction renamed to `name`.
+// It stays in `altered` under its name in the store, which the commit renames.
+@(private)
+tx_renamed_into :: proc(tx: ^Tx, name: string) -> ^Table {
+	if len(tx.state.altered) == 0 do return nil
+	for key, table in tx.state.altered {
+		if table.schema.name == name && key != name do return table
+	}
+	return nil
+}
+
+// tx_altered_key is the key `altered` keeps a table under: its name in the
+// store, which differs from `name` once this transaction renamed it.
+@(private)
+tx_altered_key :: proc(tx: ^Tx, name: string) -> string {
+	if len(tx.state.altered) == 0 do return name
+	for key, table in tx.state.altered {
+		if table.schema.name == name do return key
+	}
+	return name
 }
 
 // tx_read_any reports whether the transaction has read one of the program's
@@ -1072,7 +1098,7 @@ tx_alter_table :: proc(tx: ^Tx, name: string, next_schema: Table_Schema) -> Erro
 	if reshape_err := tx_reshape_staged(tx, name, &current.schema, next_schema); reshape_err.kind != .None do return reshape_err
 	replacement.next_row_id = current.next_row_id
 	replacement.next_sequence = current.next_sequence
-	tx.state.altered[strings.clone(name, tx.alloc)] = replacement
+	tx.state.altered[strings.clone(tx_altered_key(tx, name), tx.alloc)] = replacement
 	return ERROR_NONE
 }
 
@@ -1260,12 +1286,14 @@ tx_drop_column :: proc(tx: ^Tx, name, column_name: string) -> Error {
 		clear(&writes.unique_keys)
 		staged_ints_clear(&writes.unique_ints)
 	}
-	tx.state.altered[strings.clone(name, tx.alloc)] = replacement
+	tx.state.altered[strings.clone(tx_altered_key(tx, name), tx.alloc)] = replacement
 	return ERROR_NONE
 }
 
 // tx_rename_table moves a table to a new name. The rows keep their ids; the
-// staged writes follow the table, so a commit applies the rename before them.
+// staged writes and index changes follow the table, and the commit applies the
+// rename before them. Later statements of the transaction see the table under
+// its new name only (AUDIT-16 DE-71).
 tx_rename_table :: proc(tx: ^Tx, from, to: string) -> Error {
 	if refusal := client_authority_check(tx.store, from); refusal.kind != .None do return refusal
 	if refusal := client_authority_check(tx.store, to); refusal.kind != .None do return refusal
@@ -1276,43 +1304,54 @@ tx_rename_table :: proc(tx: ^Tx, from, to: string) -> Error {
 		if kept_err := tx_kept_index_refusal(tx, from); kept_err.kind != .None do return kept_err
 	}
 	if guard_err := tx_paged_alter_guard(tx, from); guard_err.kind != .None do return guard_err
-	if _, created := tx.state.created[from]; created {
-		return errf(.Sql_Unsupported, "alter a table outside the transaction that created it")
-	}
-	// The commit renames the table before it applies the index changes staged
-	// on it, which still name the old table: the commit failed halfway
-	// (AUDIT-16 SQF-3, found by mirror_fuzz). Until a rename is staged under
-	// its new name, it is refused here instead.
-	for op in tx.state.index_ops {
-		if strings.equal_fold(op.table, from) {
-			return errf(.Sql_Unsupported, "rename %s after committing the index changes this transaction made to it", from)
-		}
-	}
 	current, current_err := tx_table(tx, from)
 	if current_err.kind != .None do return current_err
-	_, clash := tx_table(tx, to)
-	if clash.kind == .None do return errf(.Table_Exists, "table %s already exists", to)
-	error_free(&clash)
-	next_schema := current.schema
-	next_schema.name = strings.clone(to, tx.alloc)
-	schema := next_schema
-	replacement, create_err := table_create(&schema)
-	if create_err.kind != .None do return create_err
-	append(&tx.replaced, replacement)
-	row_rows := rows_iter(&current.rows)
-	for row in rows_next(&row_rows) {
-		id := row.id
-		if insert_err := table_insert(replacement, id, row.values); insert_err.kind != .None {
-			return insert_err
-		}
+	if tx_table_probe(tx, to) != nil do return errf(.Table_Exists, "table %s already exists", to)
+	// A table of the store this transaction renamed away keeps its name until
+	// the commit, which applies the renames in name order: another table cannot
+	// take that name in the same transaction (one renamed back to it can).
+	key := tx_altered_key(tx, from)
+	if held, renamed := tx.state.altered[to]; renamed && held.schema.name != to && key != to {
+		return errf(.Sql_Unsupported, "rename %s to %s: the name is still in use until this transaction commits", from, to)
 	}
-	replacement.next_row_id = current.next_row_id
-	replacement.next_sequence = current.next_sequence
+	if created, is_created := tx.state.created[from]; is_created {
+		// As for any ALTER of a table this transaction created: the savepoint
+		// would keep naming the table the rename replaces.
+		if len(tx.savepoints) > 0 {
+			return errf(.Sql_Unsupported, "rename a table created in this transaction under a savepoint")
+		}
+		next_schema := created.schema
+		next_schema.name = strings.clone(to, tx.alloc)
+		if alter_err := tx_alter_created(tx, from, created, next_schema); alter_err.kind != .None do return alter_err
+	} else {
+		next_schema := current.schema
+		next_schema.name = strings.clone(to, tx.alloc)
+		schema := next_schema
+		replacement, create_err := table_create(&schema)
+		if create_err.kind != .None do return create_err
+		append(&tx.replaced, replacement)
+		row_rows := rows_iter(&current.rows)
+		for row in rows_next(&row_rows) {
+			// A deleted row stays as a tombstone for older readers.
+			if row.deleted_seq != 0 do continue
+			if insert_err := table_insert(replacement, row.id, row.values); insert_err.kind != .None {
+				return insert_err
+			}
+		}
+		replacement.next_row_id = current.next_row_id
+		replacement.next_sequence = current.next_sequence
+		tx.state.altered[strings.clone(key, tx.alloc)] = replacement
+	}
 	if writes, ok := tx.state.writes[from]; ok {
 		tx.state.writes[strings.clone(to, tx.alloc)] = writes
 		map_erase(&tx.state.writes, from)
 	}
-	tx.state.altered[strings.clone(from, tx.alloc)] = replacement
+	// An index change staged on the table names it as it was: the commit applies
+	// the rename first, and a DROP INDEX left naming the old table failed the
+	// commit halfway (AUDIT-16 SQF-3).
+	for &op in tx.state.index_ops {
+		if strings.equal_fold(op.table, from) do op.table = strings.clone(to, tx.alloc)
+	}
 	return ERROR_NONE
 }
 
@@ -1669,7 +1708,10 @@ tx_drop_table :: proc(tx: ^Tx, name: string) -> Error {
 		tx_discard_schema_changes(tx, name)
 		return ERROR_NONE
 	}
-	if _, exists := tx.store.tables[name]; !exists {
+	// A table this transaction renamed is dropped under its name in the store.
+	store_name := tx_altered_key(tx, name)
+	if tx_table_probe(tx, name) == nil do return errf(.Table_Not_Found, "table %s does not exist", name)
+	if _, exists := tx.store.tables[store_name]; !exists {
 		return errf(.Table_Not_Found, "table %s does not exist", name)
 	}
 	// What the transaction wrote to the table goes with it: the commit applies
@@ -1677,7 +1719,8 @@ tx_drop_table :: proc(tx: ^Tx, name: string) -> Error {
 	// not exist"), losing the whole transaction.
 	tx_discard_writes(tx, name)
 	tx_discard_schema_changes(tx, name)
-	tx.state.dropped[strings.clone(name, tx.alloc)] = true
+	if store_name != name do delete_key(&tx.state.altered, store_name)
+	tx.state.dropped[strings.clone(store_name, tx.alloc)] = true
 	return ERROR_NONE
 }
 
@@ -2692,8 +2735,12 @@ Unique_Context :: struct {
 // with: nil when there is none or this transaction dropped it.
 @(private)
 tx_unique_committed :: proc(tx: ^Tx, name: string) -> ^Table {
-	committed, ok := tx.store.tables[name]
-	if !ok || tx.state.dropped[name] do return nil
+	// A table this transaction renamed holds its committed rows under its name
+	// in the store: read by the new name, no key collided and a duplicate went
+	// into the file (DE-71, found by mirror_fuzz).
+	store_name := tx_altered_key(tx, name)
+	committed, ok := tx.store.tables[store_name]
+	if !ok || tx.state.dropped[store_name] do return nil
 	return committed
 }
 
