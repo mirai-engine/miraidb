@@ -933,6 +933,10 @@ log_stream_segments :: proc(
 		for path in paths do delete(path)
 		delete(paths)
 	}
+	// The path of the last segment walked so far: it is the caller's once the
+	// walk succeeds, and goes with an error (a damaged segment used to leak it).
+	last: string
+	defer if err.kind != .None do delete(last)
 	start_index := 0
 	for i in 0 ..< count {
 		start_index = i
@@ -967,10 +971,10 @@ log_stream_segments :: proc(
 		}
 		if walk.last_seq != 0 do previous_last = walk.last_seq
 		valid_len = segment_valid
-		if last_path != "" do delete(last_path)
-		last_path = strings.clone(paths[i])
+		delete(last)
+		last = strings.clone(paths[i])
 	}
-	return valid_len, last_path, ERROR_NONE
+	return valid_len, last, ERROR_NONE
 }
 
 @(private)
