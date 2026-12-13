@@ -1,0 +1,1371 @@
+create table t(a int, b text, c real);
+----
+insert into t values(1,'x',1.5),(2,null,null),(null,'y',2.5),(2,'x',null),(3,'Z',0.0),(null,null,null);
+----
+select count(*), count(a), count(b), count(c), sum(a), avg(a), total(a), min(a), max(a) from t;
+----
+select sum(c), avg(c), min(b), max(b), group_concat(b), group_concat(b, '|') from t;
+----
+select a, count(*) from t group by a order by a;
+----
+select b, count(*) from t group by b order by b;
+----
+select distinct a from t order by a;
+----
+select distinct a, b from t order by a, b;
+----
+select count(distinct a), count(distinct b) from t;
+----
+select a as k, count(*) from t group by k order by k desc;
+----
+select a, count(*) from t group by 1 order by 2 desc, 1;
+----
+select a, sum(c) s from t group by a having s is null order by a;
+----
+select a, count(*) from t group by a having count(*) > 1;
+----
+select a from t where a in (select a from t where b = 'x') order by a;
+----
+select a from t where a not in (select a from t) ;
+----
+select a from t where a not in (select a from t where a is not null) ;
+----
+select a from t where not exists (select 1 from t t2 where t2.a > t.a) order by a;
+----
+select a, (select count(*) from t t2 where t2.a < t.a) from t order by a nulls last;
+----
+select a from t order by a desc nulls first;
+----
+select a from t order by a nulls last;
+----
+select b from t order by b collate nocase;
+----
+select max(b collate nocase), min(b collate nocase) from t;
+----
+select sum(a) from t where 0;
+----
+select count(*), max(a) from t where 0;
+----
+select a, max(c), b from t group by a order by a;
+----
+select avg(a) filter (where a > 1) from t;
+----
+select a, row_number() over (partition by a order by c) from t order by a, c;
+----
+select a+b, a||b, a*c, b+0 from t order by rowid;
+----
+select typeof(a+b), typeof(a/2), typeof(c*2), typeof(a||'') from t order by rowid;
+----
+select a/2, a%2, -a, a<<1, ~a from t order by rowid;
+----
+select coalesce(a, b, c), ifnull(b, 'none'), nullif(a, 2) from t order by rowid;
+----
+select min(a, c), max(a, c), min(b, a) from t order by rowid;
+----
+select * from t where b = 'X';
+----
+select * from t where b like 'x';
+----
+select * from t where b glob 'x';
+----
+select * from t where c = 0;
+----
+select * from t where c = '0';
+----
+select * from t where a = '2';
+----
+select * from t where b > 1;
+----
+select * from t where a between 1 and 2 order by a;
+----
+select length(b), upper(b), lower(b), hex(b), quote(b), typeof(b) from t order by rowid;
+----
+create table a(id int, v text);
+----
+create table b(id int, w text);
+----
+insert into a values(1,'a1'),(2,'a2'),(3,'a3'),(null,'an');
+----
+insert into b values(1,'b1'),(1,'b1b'),(3,'b3'),(null,'bn'),(4,'b4');
+----
+select a.v, b.w from a left join b on a.id = b.id order by a.v, b.w;
+----
+select a.v, b.w from a left join b on a.id = b.id where b.w is null order by a.v;
+----
+select a.v, b.w from a left join b on a.id = b.id and b.w = 'b1' order by a.v;
+----
+select a.v, b.w from a left join b on a.id = b.id where b.w = 'b1' order by a.v;
+----
+select a.v, b.w from a join b on a.id = b.id order by 1,2;
+----
+select a.v, b.w from a cross join b where a.id is null order by 2;
+----
+select a.v, b.w from a, b where a.id = b.id order by 1,2;
+----
+select count(*) from a left join b on 1;
+----
+select count(*) from a left join b on 0;
+----
+select a.v, b.w from a right join b on a.id = b.id order by 2;
+----
+select a.v, b.w from a full join b on a.id = b.id order by 1, 2;
+----
+select a.id, b.id from a join b using(id) order by 1;
+----
+select id from a join b using(id) order by 1;
+----
+select * from a natural join b order by 1;
+----
+select v, (select w from b where b.id = a.id order by w limit 1) from a order by v;
+----
+select v from a where id = any_value;
+----
+select a.v, count(b.id) from a left join b on a.id=b.id group by a.v order by a.v;
+----
+select a.v, sum(b.id) from a left join b on a.id=b.id group by a.v order by a.v;
+----
+select a.v, b.w, c.v from a left join b on a.id=b.id left join a c on c.id = b.id + 1 order by 1,2,3;
+----
+select * from a where id in (select id from b) order by v;
+----
+select * from a where id not in (select id from b where id is not null) order by v;
+----
+select * from a where exists (select 1 from b where b.id = a.id) order by v;
+----
+select v from a union select w from b order by 1;
+----
+select id from a union all select id from b order by 1;
+----
+select id from a intersect select id from b order by 1;
+----
+select id from a except select id from b order by 1;
+----
+select id from a union select id from b order by 1 limit 2 offset 1;
+----
+select v from a order by id desc limit 2;
+----
+create table t(x);
+----
+insert into t values(1),('1'),(1.0),(x'31'),(null),('abc'),(2.5),('2.5'),('  3');
+----
+select typeof(x), x from t order by rowid;
+----
+select x from t order by x;
+----
+select x, x = 1, x = '1', x < 2, x > 'a' from t order by rowid;
+----
+select count(distinct x) from t;
+----
+select distinct x from t order by x;
+----
+select x from t group by x order by x;
+----
+select sum(x), total(x), avg(x) from t;
+----
+select max(x), min(x) from t;
+----
+create table t(i integer, r real, n numeric, s text, b blob, u);
+----
+insert into t values('12','12','12','12','12','12');
+----
+insert into t values('1.5','1.5','1.5','1.5','1.5','1.5');
+----
+insert into t values('1e2','1e2','1e2','1e2','1e2','1e2');
+----
+insert into t values(' 7 ',' 7 ',' 7 ',' 7 ',' 7 ',' 7 ');
+----
+insert into t values(3.0,3.0,3.0,3.0,3.0,3.0);
+----
+insert into t values('0x10','0x10','0x10','0x10','0x10','0x10');
+----
+insert into t values('abc','abc','abc','abc','abc','abc');
+----
+insert into t values(x'01',x'01',x'01',x'01',x'01',x'01');
+----
+insert into t values('9223372036854775808','9223372036854775808','9223372036854775808','9223372036854775808','9223372036854775808','9223372036854775808');
+----
+insert into t values('1.0','1.0','1.0','1.0','1.0','1.0');
+----
+select typeof(i), i, typeof(r), r, typeof(n), n, typeof(s), s, typeof(b), b, typeof(u), u from t order by rowid;
+----
+select i = '12', s = 12, u = 12, n = '12' from t where rowid = 1;
+----
+select count(*) from t where i = s;
+----
+select count(*) from t where s = 12;
+----
+select count(*) from t where u = 12;
+----
+create table t(a varchar(10), b int, c double, d boolean, e decimal(10,2), f datetime, g floating point, h charint);
+----
+insert into t values('5','5','5','5','5.50','2020','5','5');
+----
+select typeof(a),typeof(b),typeof(c),typeof(d),typeof(e),typeof(f),typeof(g),typeof(h) from t;
+----
+create table t(a int primary key, b text);
+----
+insert into t values(1,'a'),(2,'b');
+----
+insert into t values(1,'c') on conflict(a) do update set b = excluded.b || b;
+----
+insert into t values(3,'d') on conflict(a) do nothing;
+----
+insert into t values(2,'e') on conflict do nothing;
+----
+select * from t order by a;
+----
+insert or replace into t values(1,'r');
+----
+insert or ignore into t values(2,'i');
+----
+select * from t order by a;
+----
+replace into t values(4,'q');
+----
+select * from t order by a;
+----
+insert into t values(5,'f') returning a, b, upper(b);
+----
+update t set b = b || '!' where a > 2 returning *;
+----
+delete from t where a = 4 returning a, b;
+----
+insert into t values(1,'z') on conflict(a) do update set b = 'upd' returning a, b;
+----
+select changes(), total_changes();
+----
+select * from t order by a;
+----
+create table t(id integer primary key, v);
+----
+insert into t(v) values('a'),('b');
+----
+insert into t values(null,'c');
+----
+insert into t values(10,'d');
+----
+insert into t(v) values('e');
+----
+select id, v from t order by id;
+----
+select rowid, oid, _rowid_, id from t order by id;
+----
+select last_insert_rowid();
+----
+delete from t where id = 11;
+----
+insert into t(v) values('f');
+----
+select max(id) from t;
+----
+create table t(id integer primary key autoincrement, v);
+----
+insert into t(v) values('a'),('b');
+----
+delete from t where id = 2;
+----
+insert into t(v) values('c');
+----
+select id, v from t order by id;
+----
+select name, seq from sqlite_sequence;
+----
+create table t(a, b, c as (a + b), d as (a * 2) stored);
+----
+insert into t(a,b) values(1,2),(3,null);
+----
+select a,b,c,d from t order by a;
+----
+update t set a = 10 where a = 1;
+----
+select a,b,c,d from t order by a;
+----
+select c from t where c > 5;
+----
+create table t(a int check(a > 0), b text check(length(b) < 3));
+----
+insert into t values(1, 'ab');
+----
+insert into t values(0, 'ab');
+----
+insert into t values(null, 'ab');
+----
+insert into t values(1, null);
+----
+insert into t values(2, 'abc');
+----
+select * from t order by rowid;
+----
+create table t(a integer, b text, c any) strict;
+----
+insert into t values(1, 'x', 1.5);
+----
+insert into t values('2', 'y', 'z');
+----
+insert into t values('abc', 'y', 1);
+----
+insert into t values(1.5, 'y', 1);
+----
+insert into t values(1, 2, 1);
+----
+select a, typeof(a), b, typeof(b), c, typeof(c) from t order by rowid;
+----
+pragma foreign_keys=on;
+----
+create table p(id integer primary key, n text);
+----
+create table c(id integer primary key, pid int references p(id) on delete cascade on update cascade, x);
+----
+create table d(id integer primary key, pid int references p(id) on delete set null);
+----
+create table e(id integer primary key, pid int references p(id) on delete restrict);
+----
+insert into p values(1,'a'),(2,'b'),(3,'c');
+----
+insert into c values(1,1,'c1'),(2,2,'c2'),(3,null,'c3');
+----
+insert into d values(1,1),(2,2);
+----
+insert into e values(1,3);
+----
+insert into c values(9,99,'bad');
+----
+delete from p where id = 1;
+----
+select * from c order by id;
+----
+select * from d order by id;
+----
+update p set id = 20 where id = 2;
+----
+select * from c order by id;
+----
+select * from d order by id;
+----
+delete from p where id = 3;
+----
+select count(*) from p;
+----
+pragma foreign_keys=on;
+----
+create table p(a, b, primary key(a,b));
+----
+create table c(x, y, foreign key(x,y) references p(a,b) on delete set default);
+----
+insert into p values(1,2);
+----
+insert into c values(1,2);
+----
+insert into c values(1,null);
+----
+insert into c values(null,9);
+----
+insert into c values(1,9);
+----
+select * from c order by rowid;
+----
+create table t(a, b);
+----
+create table log(op, a_old, a_new, b_old, b_new);
+----
+create trigger ti after insert on t begin insert into log values('i', null, new.a, null, new.b); end;
+----
+create trigger tu after update of a on t begin insert into log values('u', old.a, new.a, old.b, new.b); end;
+----
+create trigger td before delete on t begin insert into log values('d', old.a, null, old.b, null); end;
+----
+create trigger tw after update on t when new.b > 5 begin insert into log values('w', old.a, new.a, old.b, new.b); end;
+----
+insert into t values(1, 1), (2, 2);
+----
+update t set a = a + 10;
+----
+update t set b = 9 where a = 11;
+----
+delete from t where a = 12;
+----
+select * from log order by rowid;
+----
+create table t(a, b);
+----
+create trigger tb before insert on t begin select raise(ignore) where new.a < 0; end;
+----
+create trigger tc before insert on t begin select raise(abort, 'too big') where new.a > 100; end;
+----
+insert into t values(-1, 'neg');
+----
+insert into t values(1, 'ok');
+----
+insert into t values(1000, 'big');
+----
+select * from t order by rowid;
+----
+create table t(a, b);
+----
+create view v as select a, b from t;
+----
+create trigger vi instead of insert on v begin insert into t values(new.a * 2, new.b); end;
+----
+insert into v values(5, 'x');
+----
+select * from t;
+----
+select * from v;
+----
+with c(x) as (select 1 union all select 2) select x from c order by x;
+----
+with recursive f(n, v) as (select 1, 1 union all select n+1, v*(n+1) from f where n < 20) select n, v from f order by n desc limit 3;
+----
+with recursive f(n, v) as (select 1, 1 union all select n+1, v*(n+1) from f where n < 25) select n, v, typeof(v) from f order by n desc limit 3;
+----
+with recursive c(x) as (select 1 union select x % 3 + 1 from c) select x from c order by x;
+----
+with a as (select 1 x), b as (select x + 1 y from a) select * from a, b;
+----
+with a(x) as materialized (select 1) select x from a;
+----
+with a(x) as not materialized (select 1) select x from a;
+----
+select * from (with a as (select 5 v) select v from a);
+----
+with recursive t(n) as (values(1) union all select n+1 from t where n<5) select group_concat(n) from t;
+----
+with recursive t(n) as (select 1 union all select n+1 from t where n<5 order by 1 desc) select n from t;
+----
+select sum(x) from (select 9223372036854775807 x union all select 1);
+----
+select total(x) from (select 9223372036854775807 x union all select 1);
+----
+select 9223372036854775807 + 1;
+----
+select 9223372036854775807 * 1.0 + 1;
+----
+select typeof(9223372036854775807 + 1);
+----
+select -9223372036854775807 - 1;
+----
+select typeof(-9223372036854775807 - 2);
+----
+select abs(-9223372036854775807);
+----
+select 4611686018427387904 * 2;
+----
+select typeof(4611686018427387904 * 2);
+----
+select 5 / 2, 5.0 / 2, -5 / 2, -5 % 3, 5 % -3, 5.5 % 2;
+----
+select 1 / 0, 1 % 0, 1.0 / 0;
+----
+select round(2.5), round(-2.5), round(0.5), round(1.005, 2), round(1234.5678, -2);
+----
+select 10 / 3 * 3, 10.0 / 3 * 3;
+----
+select cast(2.9 as int), cast(-2.9 as int), cast('2.9' as int);
+----
+select json_extract('{"a":[1,2,{"b":null}]}', '$.a[2].b'), json_type('{"a":[1,2,{"b":null}]}', '$.a[2].b');
+----
+select json_extract('{"a":1.0}', '$.a'), typeof(json_extract('{"a":1.0}', '$.a'));
+----
+select json_extract('{"a":"1"}', '$.a'), typeof(json_extract('{"a":"1"}', '$.a'));
+----
+select json_extract('{"a":true}', '$.a'), json_extract('{"a":[1,2]}', '$.a');
+----
+select '{"a":[1,2]}' -> '$.a', '{"a":[1,2]}' ->> '$.a', '{"a":"s"}' -> 'a', '{"a":"s"}' ->> 'a';
+----
+select '[1,2,3]' -> 1, '[1,2,3]' ->> -1;
+----
+select json_array(1, 'a', null, 1.5, json('[1]')), json_object('k', 2, 'n', null);
+----
+select json_insert('{"a":1}', '$.a', 2, '$.b', 3), json_replace('{"a":1}', '$.a', 2, '$.b', 3), json_set('{"a":1}', '$.a', 2, '$.b', 3);
+----
+select json_remove('[0,1,2,3]', '$[1]', '$[1]');
+----
+select json_patch('{"a":1,"b":{"c":2}}', '{"b":{"c":null,"d":3},"e":4}');
+----
+select json_array_length('[1,[2,3]]'), json_array_length('[1,[2,3]]', '$[1]'), json_array_length('{}');
+----
+select json_valid('{"a":}'), json_valid('[1,2]'), json_valid(''), json_valid(null);
+----
+select json_type('1'), json_type('1.0'), json_type('"s"'), json_type('null'), json_type('true'), json_type('[]'), json_type('{}');
+----
+select json(' { "a" : 1 } '), json('[1, 2 ,3]');
+----
+select json_quote('a"b'), json_quote(1), json_quote(null);
+----
+select key, value, type, atom, path from json_each('{"a":1,"b":[2],"c":null}') order by key;
+----
+select key, value, type, path, fullkey from json_tree('[1,{"x":2}]') order by id;
+----
+select json_group_array(x) from (select 1 x union all select null union all select 'a');
+----
+select json_group_object(k, v) from (select 'a' k, 1 v union all select 'b', null);
+----
+select json_extract('[1,2,3]', '$[#-1]');
+----
+select json_extract('{"a b":1}', '$."a b"');
+----
+select json('1.50'), json('-0'), json('1E2'), json('0.0');
+----
+select json_extract('{"a":1}', '$.a', '$.b');
+----
+select json_insert('[1,2]', '$[#]', 9);
+----
+select json_extract('[1,2]', '$[5]'), json_extract('{}', '$.x.y');
+----
+select json_object('a', json_object('b', 1)), json_object('a', '{"b":1}');
+----
+select json_array(x'01');
+----
+create table t(a text collate nocase, b text);
+----
+insert into t values('A','A'),('a','a'),('B','b');
+----
+select count(*) from t where a = 'a';
+----
+select count(*) from t where b = 'a';
+----
+select count(*) from t where a = b;
+----
+select count(*) from t where b = a;
+----
+select distinct a from t order by a;
+----
+select a, count(*) from t group by a order by 1;
+----
+select b from t order by b collate nocase, b;
+----
+select count(*) from t where b collate nocase = 'A';
+----
+select a from t where a in ('a');
+----
+select b from t where b in (select a from t);
+----
+select max(a), min(a) from t;
+----
+select 'a' < 'B', 'a' collate nocase < 'B';
+----
+select 'abc ' = 'abc' collate rtrim;
+----
+select a from t union select b from t order by 1;
+----
+select a || '' from t where a || '' = 'a';
+----
+create table emp(id, dept, sal);
+----
+insert into emp values(1,'a',10),(2,'a',20),(3,'b',30),(4,'b',30),(5,'c',null);
+----
+select id, rank() over (order by sal), dense_rank() over (order by sal), percent_rank() over (order by sal), cume_dist() over (order by sal) from emp order by id;
+----
+select id, sum(sal) over (partition by dept), sum(sal) over (order by id), avg(sal) over (order by id rows 1 preceding) from emp order by id;
+----
+select id, first_value(sal) over w, last_value(sal) over w, nth_value(sal, 2) over w from emp window w as (order by id rows between unbounded preceding and unbounded following) order by id;
+----
+select id, lag(sal) over (order by id), lead(sal, 2, -1) over (order by id) from emp order by id;
+----
+select id, ntile(2) over (order by id) from emp order by id;
+----
+select id, sum(sal) over (order by sal range between 10 preceding and current row) from emp order by id;
+----
+select id, count(*) over (order by sal groups between 1 preceding and 1 following) from emp order by id;
+----
+select dept, sum(sal), row_number() over (order by sum(sal) desc) from emp group by dept order by dept;
+----
+select id, sum(sal) over (order by id rows between 1 preceding and 1 following exclude current row) from emp order by id;
+----
+select id, group_concat(id) over (order by id) from emp order by id;
+----
+select id, max(sal) over () from emp order by id;
+----
+select upper('straße'), lower('ÀÉ'), length('héllo'), substr('héllo', 2, 2), instr('héllo', 'l'), hex('é');
+----
+select trim('  x  '), ltrim('xxa', 'x'), rtrim('axx', 'x'), trim('abcba', 'ab');
+----
+select replace('abcabc', 'b', ''), replace('abc', 'abc', ''), substr('abcdef', -3), substr('abcdef', -3, 2), substr('abc', 0, 2), substr('abc', -5, 3);
+----
+select printf('%5d|%-5d|%05d|%+d', 42, 42, 42, 42), printf('%.2f|%10.3f|%e|%g', 3.14159, 2.5, 12345.678, 0.0001);
+----
+select printf('%s|%q|%Q|%%', 'a''b', 'a''b', 'a''b');
+----
+select printf('%x|%X|%o|%c', 255, 255, 8, 'A');
+----
+select printf('%d', '12abc'), printf('%d', 1.9), printf('%s', 1.0), printf('%f', 'x');
+----
+select format('%.3s', 'abcdef'), format('%5s|%-5s|', 'ab', 'ab');
+----
+select char(72, 105), unicode('é'), quote(1.0), quote('x'), quote(x'0a'), quote(null);
+----
+select glob('a*', 'abc'), like('A%', 'abc'), 'a_c' like 'abc', 'ABC' like 'abc', 'abc' glob 'A*';
+----
+select 'a\c' like 'a\\c' escape '\', 'a%c' like 'a\%c' escape '\';
+----
+select soundex('Tymczak'), length(null), length(1234), length(1.5);
+----
+select instr('abcabc', 'ca'), instr(null, 'a'), instr('abc', null);
+----
+select hex(12), hex(1.5), hex(null), hex(x'00ff');
+----
+select typeof(randomblob(4)), length(randomblob(4)), zeroblob(3);
+----
+select 'x' || 1 || 1.5 || null;
+----
+select substr(x'010203', 2, 1), length(x'010203'), x'0102' < x'02', x'00' < '';
+----
+select date('2024-02-29', '+1 year'), date('2024-01-31', '+1 month'), date('2023-03-31', '-1 month');
+----
+select datetime('2020-01-01 12:00:00', '+90 minutes'), time('12:30', '+45 minutes'), julianday('2000-01-01');
+----
+select strftime('%Y %m %d %H %M %S %j %w %W', '2021-12-31 23:59:58'), strftime('%s', '1970-01-02');
+----
+select date('now') = date(), datetime(0, 'unixepoch'), datetime(1700000000, 'unixepoch', 'localtime') is not null;
+----
+select date('2020-01-15', 'start of year'), date('2020-05-15', 'weekday 0'), date('2020-05-15', 'start of day');
+----
+select julianday('2020-01-02') - julianday('2020-01-01'), unixepoch('2020-01-01');
+----
+select date(2459000.5), datetime('2020-01-01T10:00:00Z'), datetime('2020-01-01 10:00:00+02:00');
+----
+select date('2020-13-01'), date('abc'), date(null), time('25:00');
+----
+select date('2020-01-01', '+1.5 days'), datetime('2020-01-01', '+1.5 days');
+----
+select strftime('%f', '2020-01-01 10:00:01.234'), time('10:00:01.999');
+----
+select datetime('2020-01-01', 'auto'), datetime(1577836800, 'auto');
+----
+create table t(a, b);
+----
+insert into t values(1, 2);
+----
+update t set a = b, b = a;
+----
+select * from t;
+----
+update t set (a, b) = (b, a);
+----
+select * from t;
+----
+create table t(x);
+----
+insert into t values(1),(2),(3),(4),(5);
+----
+select x from t order by x limit 2 offset 2;
+----
+select x from t order by x limit -1 offset 3;
+----
+select x from t order by x limit 2, 1;
+----
+select x from t order by x desc limit (select 2);
+----
+delete from t where x in (select x from t order by x limit 2);
+----
+select x from t order by x;
+----
+select count(*) from (select x from t limit 0);
+----
+create table t(a, b);
+----
+insert into t values(1, 'a'), (2, 'b');
+----
+alter table t add column c default 5;
+----
+select * from t order by a;
+----
+alter table t rename column b to bb;
+----
+select bb from t order by a;
+----
+alter table t rename to t2;
+----
+select count(*) from t2;
+----
+alter table t2 drop column c;
+----
+select * from t2 order by a;
+----
+create index i on t2(bb);
+----
+select * from t2 where bb = 'b';
+----
+create unique index u on t2(a);
+----
+insert into t2 values(1, 'z');
+----
+select * from t2 order by a;
+----
+create table t(a, b, unique(a, b));
+----
+insert into t values(1, null), (1, null);
+----
+insert into t values(1, 2);
+----
+insert into t values(1, 2);
+----
+select count(*) from t;
+----
+create table t(a int not null default 7, b default (1+1), c default current_date);
+----
+insert into t default values;
+----
+insert into t(b) values(null);
+----
+insert into t(a) values(null);
+----
+select a, b, c is not null from t order by rowid;
+----
+select 1 where null;
+----
+select 1 where 'abc';
+----
+select 1 where '1abc';
+----
+select 1 where 0.5;
+----
+select null and 0, null or 1, null and 1, not null, null is null, null is not 1, 1 is 1.0, 'a' is 'a';
+----
+select 1 = 1.0, '1' = 1, 1 < 'a', x'00' > 'z', null < 1;
+----
+select max(1, null), min(null, 2), max('a', 1), coalesce(null, null);
+----
+select case when null then 1 when 0 then 2 else 3 end, case null when null then 'eq' else 'ne' end;
+----
+select 3 between 1 and 5, 'b' between 'a' and 'c', null between 1 and 2, 1 not between 2 and 3;
+----
+select 1 in (1, null), 2 in (1, null), 2 not in (1, null), null in (1);
+----
+select iif(null, 1, 2), iif(0.0, 1, 2), iif('0', 1, 2);
+----
+select typeof(1 = 1), typeof(1 < null), 1 is true, 0 is false, 2 is true, null is not false;
+----
+create table t(a, s text);
+----
+insert into t values(1,'0'),(2,'1'),(3,'abc'),(4,'0.0'),(5,' 1'),(6,''),(7,'2x'),(8,null),(9,'0x1');
+----
+select a from t where s order by a;
+----
+select a, case when s then 'T' else 'F' end, iif(s, 'T', 'F'), s is true, s is false, not s, s and 1, s or 0 from t order by a;
+----
+select a from t where not s order by a;
+----
+select count(*) filter (where s) from t;
+----
+select a, a is true, a is not true, -a is false, 0.5 is true, 0.0 is false from t where a < 3 order by a;
+----
+create table t(a);
+----
+insert into t values(1),(2),(3);
+----
+select a from t where a is true order by a;
+----
+select 3 is true, 3 is not true, 0.1 is true, '1' is true, x'01' is true, null is true, null is not true;
+----
+select date(), time() is not null, datetime() is not null, julianday() > 2400000, unixepoch() > 0, strftime('%Y') is not null;
+----
+select date('now') = date(), length(date('now'));
+----
+select current_date = date('now'), current_time = time('now'), current_timestamp = datetime('now');
+----
+create table t(a int, b int);
+----
+insert into t values(1,10),(1,20),(2,30),(null,40),(null,50);
+----
+select a, sum(b) from t group by a order by a;
+----
+select a, sum(b) as s from t group by a order by s desc;
+----
+select a+1 as k, count(*) from t group by k order by k;
+----
+select a, count(*) c from t group by a having c >= 2 order by a;
+----
+select a, b from t order by 2 desc limit 2;
+----
+select a, b as a from t order by a;
+----
+select b as x from t where x > 20 order by x;
+----
+select count(*) from t group by a having a is null;
+----
+select a, group_concat(b, '-') from t group by a order by a;
+----
+select a, group_concat(b order by b desc) from t group by a order by a;
+----
+select a, max(b), b from t group by a order by a;
+----
+select a, min(b), b from t group by a order by a;
+----
+select sum(b) over (), count(*) from t;
+----
+select distinct a from t order by a desc;
+----
+select a, count(distinct b) from t group by a order by a;
+----
+select avg(b), sum(b)/count(b), total(b) / count(*) from t;
+----
+select a, b from t order by a is null, a, b desc;
+----
+select * from t order by case when a is null then 0 else 1 end, b limit 3;
+----
+select a from t group by a order by count(*) desc, a;
+----
+select (select max(b) from t t2 where t2.a = t.a) m, a from t group by a order by a;
+----
+create table x(id int, v int);
+----
+create table y(id int, w int);
+----
+insert into x values(1,1),(2,2),(3,3);
+----
+insert into y values(1,10),(1,11),(2,null);
+----
+select x.id, y.w from x left join y on x.id = y.id and y.w > 10 order by 1,2;
+----
+select x.id, y.w from x left join y on x.id = y.id where y.w > 10 or y.w is null order by 1,2;
+----
+select x.id, coalesce(sum(y.w), 0) from x left join y using(id) group by x.id order by 1;
+----
+select x.id, count(y.id), count(*) from x left join y on x.id = y.id group by x.id order by 1;
+----
+select x.id from x where x.id not in (select y.id from y) order by 1;
+----
+select x.id from x where x.id not in (select y.w from y) order by 1;
+----
+select x.id from x where not exists (select 1 from y where y.id = x.id) order by 1;
+----
+select x.id, (select count(*) from y where y.id = x.id) from x order by 1;
+----
+select x.id, (select w from y where y.id = x.id) from x order by 1;
+----
+select * from x left join y on x.id = y.id left join x x2 on x2.id = y.w order by x.id, y.w;
+----
+select x.id, y.id from x left join y on y.id = x.id and x.id = 1 order by 1, 2;
+----
+select count(*) from x join y on x.id = y.id where y.w is null;
+----
+select x.id from x left join y on x.id = y.id group by x.id having count(y.id) = 0;
+----
+select * from x where id = (select id from y order by id desc limit 1);
+----
+select * from x where id in (1, null, 3) order by id;
+----
+select * from x where id > all (select id from y);
+----
+select x.id, y.w from x, y where x.id = y.id and y.w is not null order by 2;
+----
+select x.id from x where x.id in (select id from y where w is null) or x.id = 3 order by 1;
+----
+select * from (select id, v from x) s join y on s.id = y.id order by s.id, y.w;
+----
+select x.id, t.c from x join (select id, count(*) c from y group by id) t on t.id = x.id order by 1;
+----
+create table t(id integer primary key, a, b);
+----
+insert into t values(1,'x',1),(2,'y',2);
+----
+insert into t values(1,'z',3) on conflict(id) do update set a = excluded.a, b = b + excluded.b;
+----
+select * from t order by id;
+----
+insert into t(id, a) values(2, 'w') on conflict(id) do update set a = a || excluded.a returning *;
+----
+insert into t values(3, 'q', 9), (3, 'r', 10) on conflict(id) do update set b = excluded.b;
+----
+select * from t order by id;
+----
+create unique index ua on t(a);
+----
+insert into t values(10, 'x', 0) on conflict(a) do update set b = -1;
+----
+insert into t values(1, 'zz', 0) on conflict(a) do update set b = -2;
+----
+select * from t order by id;
+----
+insert into t values(1, 'x', 0) on conflict do nothing;
+----
+select count(*) from t;
+----
+insert into t values(11, 'x', 0) on conflict(id) do nothing;
+----
+create table t(a int, b int);
+----
+insert into t values(1,1),(2,2),(3,3);
+----
+update t set b = b * 10 where a >= 2 returning a, b, a + b;
+----
+delete from t where a = 1 returning *, 'gone';
+----
+insert into t select a + 10, b from t returning a;
+----
+select * from t order by a;
+----
+update t set a = (select max(a) from t) + a where a = 2 returning a;
+----
+update t set b = null returning typeof(b);
+----
+create table p(id integer primary key, v);
+----
+create table q(pid, v);
+----
+insert into p values(1, 'a'), (2, 'b');
+----
+insert into q values(1, 'qa'), (3, 'qc');
+----
+update p set v = q.v from q where q.pid = p.id;
+----
+select * from p order by id;
+----
+delete from q where pid not in (select id from p);
+----
+select * from q;
+----
+update p set v = v || '!' where id in (select pid from q) returning id, v;
+----
+create table t(a, b);
+----
+create table aud(x);
+----
+create trigger t1 before insert on t begin insert into aud values('before ' || new.a); end;
+----
+create trigger t2 after insert on t begin insert into aud values('after ' || new.a || ' ' || (select count(*) from t)); end;
+----
+create trigger t3 before update on t begin insert into aud values('bu ' || old.a || '>' || new.a); end;
+----
+create trigger t4 after delete on t begin insert into aud values('ad ' || old.b); end;
+----
+insert into t values(1, 'one');
+----
+insert into t select 2, 'two' union all select 3, 'three';
+----
+update t set a = a * 100 where a > 1;
+----
+delete from t where a = 1;
+----
+select x from aud order by rowid;
+----
+create table t(a, b);
+----
+create trigger tb before insert on t begin update t set b = b + 1; end;
+----
+insert into t values(1, 0);
+----
+insert into t values(2, 0);
+----
+select * from t order by a;
+----
+create table t(a primary key, b);
+----
+create table h(a, b);
+----
+create trigger tu after update on t for each row when old.b <> new.b begin insert into h values(old.a, old.b); end;
+----
+insert into t values(1, 'x'), (2, 'y');
+----
+update t set b = 'x';
+----
+update t set b = null where a = 1;
+----
+select * from h order by rowid;
+----
+create table t(a, b as (a * 2), c as (b + 1) virtual, d text as (upper(e)) stored, e);
+----
+insert into t(a, e) values(3, 'hi'), (null, null);
+----
+select a, b, c, d, e from t order by rowid;
+----
+select typeof(b), typeof(d) from t order by rowid;
+----
+update t set e = 'yo' where a = 3;
+----
+select d from t where a = 3;
+----
+create index ib on t(b);
+----
+select a from t where b = 6;
+----
+insert into t(a, b) values(1, 2);
+----
+create table s(id integer primary key, n text not null, x real, y int) strict;
+----
+insert into s values(1, 'a', 1, 2);
+----
+insert into s values(2, 'b', '1.5', '3');
+----
+insert into s values(3, 'c', 'x', 1);
+----
+insert into s values(4, null, 1, 1);
+----
+insert into s values(5, 'e', 2.5, 1.5);
+----
+insert into s values(6, 'f', 2.5, '1.0');
+----
+select id, n, x, typeof(x), y, typeof(y) from s order by id;
+----
+update s set y = 'z' where id = 1;
+----
+select count(*) from s;
+----
+create table t(a check(a <> 0), b, check(b > a));
+----
+insert into t values(1, 2);
+----
+insert into t values(0, 5);
+----
+insert into t values(2, 1);
+----
+insert into t values(null, null);
+----
+insert into t values(3, null);
+----
+update t set b = 0 where a = 1;
+----
+select * from t order by rowid;
+----
+create table u(a unique, b not null on conflict ignore);
+----
+insert into u values(1, null);
+----
+insert into u values(1, 1);
+----
+insert into u values(2, 2);
+----
+select * from u;
+----
+pragma foreign_keys = on;
+----
+create table p(id integer primary key);
+----
+create table c(id, pid references p);
+----
+insert into p values(1);
+----
+insert into c values(1, 1);
+----
+insert into c values(2, 2);
+----
+insert into c values(3, null);
+----
+delete from p where id = 1;
+----
+update c set pid = 5 where id = 1;
+----
+select * from c order by id;
+----
+pragma foreign_key_check;
+----
+drop table p;
+----
+pragma foreign_keys = on;
+----
+create table p(id integer primary key);
+----
+create table c(id, pid references p deferrable initially deferred);
+----
+begin;
+----
+insert into c values(1, 7);
+----
+insert into p values(7);
+----
+commit;
+----
+select * from c;
+----
+pragma foreign_keys = on;
+----
+create table n(id integer primary key, parent references n(id) on delete cascade);
+----
+insert into n values(1, null), (2, 1), (3, 2), (4, 3);
+----
+delete from n where id = 2;
+----
+select id from n order by id;
+----
+select json_extract('{"a":[1,2,3]}', '$.a[#-1]'), json_extract('{"a":{"b":[{"c":5}]}}', '$.a.b[0].c');
+----
+select json_set('{"a":[1,2]}', '$.a[#]', 3), json_set('[]', '$[0]', 'x'), json_set('{}', '$.a[0]', 1);
+----
+select json_insert('{"a":1}', '$.b', json('{"c":2}')), json_insert('{"a":1}', '$.b', '{"c":2}');
+----
+select json_object('a', 1, 'a', 2), json_array(json_array(1), '[2]');
+----
+select json_extract('[1,2,3]', '$[1]', '$[2]'), json_extract('{"a":"x"}', '$');
+----
+select value from json_each('[3,1,2]') order by value;
+----
+select sum(value) from json_each('[1,2,3.5]');
+----
+select key, value from json_each('{"b":2,"a":1}');
+----
+select j.key, j.value from json_each('{"x":{"y":1}}', '$.x') j;
+----
+select count(*) from json_tree('{"a":[1,2,{"b":3}]}');
+----
+select json_extract(x, '$.n') from (select '{"n":12345678901234567890}' x);
+----
+select json_extract('{"n":1e2}', '$.n'), json_extract('{"n":-0.5}', '$.n'), json('{"n":1E+2}');
+----
+select json('[1,2,]'), json_valid('[1,2,]');
+----
+select json_extract('{"a":null}', '$.a') is null, json_type('{"a":null}', '$.a'), json_type('{"a":null}', '$.b');
+----
+select json_group_array(json_object('k', x)) from (select 1 x union all select 2);
+----
+select json_array_length('[]'), json_array_length('[[]]', '$[0]'), json_array_length('5');
+----
+select json_remove('{"a":1,"b":2}', '$.a'), json_remove('[1,2,3]', '$[#-1]'), json_remove('{"a":1}', '$');
+----
+select json_replace('[1,2]', '$[5]', 9), json_set('[1,2]', '$[5]', 9);
+----
+select '{"a":1}' ->> '$.a' + 1, typeof('{"a":"1"}' ->> '$.a'), typeof('{"a":1}' -> '$.a');
+----
+select json_quote(json('[1]')), json_quote('[1]'), json(json_quote('x'));
+----
+select json_extract('{"a":"é"}', '$.a'), json('"é"'), json_extract('"a\nb"', '$');
+----
+select json_valid('{"a":1}', 6), json_error_position('{"a":}');
+----
+select json_pretty('[1,2]');
+----
+create table t(a);
+----
+insert into t values(1),(2),(3),(4),(5),(6);
+----
+select a, sum(a) over (order by a rows between 2 preceding and current row) from t order by a;
+----
+select a, avg(a) over (order by a range between 1 preceding and 1 following) from t order by a;
+----
+select a, count(*) over (order by a/2 groups between current row and 1 following) from t order by a;
+----
+select a, last_value(a) over (order by a) from t order by a;
+----
+select a, first_value(a) over (order by a desc rows between 1 following and 2 following) from t order by a;
+----
+select a, lag(a, 2, 0) over (order by a), lead(a, 1) over (order by a desc) from t order by a;
+----
+select a % 2 p, a, rank() over (partition by a % 2 order by a desc) from t order by p, a;
+----
+select a, sum(a) over w, max(a) over w from t window w as (partition by a > 3) order by a;
+----
+select a, row_number() over (order by a) rn from t where a > 2 order by rn desc limit 2;
+----
+select max(rn) from (select row_number() over () rn from t);
+----
+select a, percent_rank() over (order by a), cume_dist() over (order by a) from t order by a;
+----
+select a, ntile(4) over (order by a) from t order by a;
+----
+select a, nth_value(a, 3) over (order by a) from t order by a;
+----
+select a, sum(a) over (order by a rows unbounded preceding) - a from t order by a;
+----
+select a, count(a) over (partition by null) from t order by a;
+----
+select sum(a) over (), a from t order by a limit 1;
+----
+select a, sum(sum(a)) over () from t group by a % 3 order by a;
+----
+create table t(v text);
+----
+insert into t values('b'),('A'),('a'),('B'),(null),('ä'),('_'),('1');
+----
+select v from t order by v;
+----
+select v from t order by v collate nocase, v;
+----
+select v from t order by v desc;
+----
+select v from t where v > 'a' order by v;
+----
+select v from t where v like 'a' order by v;
+----
+select v from t where v like '_' order by v;
+----
+select v from t where v glob '[a-z]' order by v;
+----
+select v from t where v glob '[^a-z]' order by v;
+----
+select count(*), count(v), count(distinct v), count(distinct v collate nocase) from t;
+----
+select min(v), max(v) from t;
+----
+select group_concat(v, '') from (select v from t order by v);
+----
+select v, length(v), unicode(v) from t order by rowid;
+----
+select upper(v), lower(v) from t order by rowid;
+----
+select cast('123abc' as integer), cast('abc' as integer), cast('' as integer), cast('-' as integer), cast('+5' as integer), cast('1e3' as integer), cast('0x1F' as integer);
+----
+select cast(1.9999999999999999 as integer), cast(-0.5 as integer), cast(9223372036854775807.0 as integer), cast(-9223372036854775808.0 as integer);
+----
+select cast('1.5e1' as real), cast('.5' as real), cast('5.' as real), cast('-.5e-1' as real), cast('abc' as real);
+----
+select cast(12 as text), cast(12.0 as text), cast(1e100 as text), cast(-0.0 as text), cast(x'414243' as text);
+----
+select cast('12' as numeric), cast('12.0' as numeric), cast('12.5' as numeric), cast('1e2' as numeric), cast('x' as numeric), cast(' 3 ' as numeric);
+----
+select typeof(cast('12.0' as numeric)), typeof(cast('1e2' as numeric)), typeof(cast(12.0 as numeric));
+----
+select cast(null as text), cast(1 as blob), typeof(cast(1 as blob)), hex(cast(1.5 as blob));
+----
+select 1.0, 1e0, 100.0, 1.5e10, 1e15, 1e16, 1.0e-5, 123.456, 0.1, -0.0;
+----
+select 10.0 / 4, 7 / 2.0, 1 / 3.0, 2.0 * 3, 1e308 * 10, -1e308 * 10;
+----
+select 3 % 2.5, -7 % 3, 7 % -3, 7.9 % 3, -7.9 % 3;
+----
+select 1 << 62, 1 << 63, 1 << 64, -1 >> 1, -8 >> 1, 5 & 3, 5 | 3, ~5;
+----
+select abs(-5), abs(-5.5), abs('-3'), abs(null), abs('x');
+----
+select round(3.14159, 2), round(-3.5), round(2.675, 2), round(1e20, 2), round(5, 1), typeof(round(5));
+----
+select max(1, 2.5, '3'), min('a', 'B', 1), max(null, 1), typeof(max(1, 2.0));
+----
+select 1 + '2', '3' * '4', '1.5' + 1, 'a' + 1, '5' / 2, '5.0' / 2, 5 / '2';
+----
+select 1 < '1', 1 = '1', '1' < 1, 1.0 = '1.0', 1 < x'00';
+----
+create table t(n int, r real, s text, u);
+----
+insert into t values(1, 1.0, '1', 1);
+----
+select n = r, n = s, r = s, u = s, n = '1', s = 1, u = '1', s = u;
+----
+select count(*) from t where n = '01';
+----
+select count(*) from t where s = 1.0;
+----
+select count(*) from t where r = '1';
+----
+select count(*) from t where u = '1';
+----
+select n in ('1'), s in (1), u in ('1'), s in (select 1), n in (select '1');
+----
+select n between '0' and '2', s between 0 and 2;
+----
+select case n when '1' then 'y' else 'n' end, case s when 1 then 'y' else 'n' end;
+----
+create table t(a, b);
+----
+insert into t values(1, 'a'), (1, 'a'), (2, null), (2, null), (null, null);
+----
+select distinct a, b from t order by a, b;
+----
+select a, b from t union select a, b from t order by 1, 2;
+----
+select a, b from t intersect select a, b from t order by 1, 2;
+----
+select a, b from t except select 1, 'a' order by 1, 2;
+----
+select count(*) from (select distinct b from t);
+----
+select b, count(*) from t group by b order by b;
+----
+select a from t union all select null order by 1;
+----
+select 1 union select 1.0;
+----
+select 1 union select '1';
+----
+select 'a' union select 'A' order by 1;
+----
+select null union select null;
+----
+select * from (select 1 a union all select 2) where a > 1;
+----
+select a from t group by a having a > 1 or a is null order by a;
+----
+with recursive r(i) as (select 1 union all select i + 1 from r where i < 1000) select count(*), sum(i) from r;
+----
+with recursive r(i, s) as (select 1, '' union all select i + 1, s || 'x' from r where i < 50) select length(s) from r order by i desc limit 1;
+----
+with recursive fib(a, b) as (select 0, 1 union all select b, a + b from fib where b < 1000) select group_concat(a) from fib;
+----
+with t(x) as (values(1), (2), (3)) select sum(x) from t;
+----
+with t as (select 1 a), u as (select a + 1 b from t), v as (select b * 2 c from u) select * from t, u, v;
+----
+with recursive tree(id, p, depth) as (select 1, null, 0 union all select id + 1, id, depth + 1 from tree where id < 4) select id, p, depth from tree order by id;
+----
+with recursive cnt(x) as (select 1 union all select x + 1 from cnt limit 5) select x from cnt;
+----
+with recursive cnt(x) as (select 1 union all select x + 1 from cnt) select x from cnt limit 3 offset 2;
+----
+with x as (select 1 v) select (select v from x) + (select count(*) from x);
+----
+with recursive r(n) as (select 1 union select n + 1 from r where n < 3) select * from r order by n;
+----
+values(1, 'a'), (2, 'b');
+----
+select * from (values(1), (2)) order by 1 desc;
+----
+select column1, column2 from (values(1, 2));
+----
+create table t(id integer primary key, v);
+----
+insert into t values(9223372036854775807, 'max');
+----
+insert into t(v) values('next');
+----
+select id, v from t order by id;
+----
+create table t(id integer primary key, v);
+----
+insert into t values(-9223372036854775808, 'min');
+----
+insert into t(v) values('n');
+----
+select id, v from t order by id;
+----
+select * from t where id = -9223372036854775808;
+----
+select * from t where id < -9223372036854775807;
+----
+select * from t where id > 9.3e18;
+----
+select * from t where id >= -9.3e18 order by id;
+----
+select * from t where id = 1.0;
+----
+select * from t where id = '1';
+----
+create table t(a int);
+----
+create index ia on t(a);
+----
+insert into t values(1),(2),(3),(null),(10);
+----
+select a from t where a > 2.5 order by a;
+----
+select a from t where a = '2';
+----
+select a from t where a >= '3' order by a;
+----
+select a from t where a < 9223372036854775807 order by a;
+----
+select a from t where a > -1e300 and a < 1e300 order by a;
+----
+select a from t where a is null;
+----
+select a from t where a in (1, '3', 10.0) order by a;
+----
+select a from t where a between 2 and '10' order by a;
+----
+select count(*) from t where a != 2;
+----
+select a from t order by a desc limit 2;
+----
+select min(a), max(a) from t;
+----
+create table t(s text);
+----
+create index i on t(s);
+----
+insert into t values('1'), ('2'), ('10'), ('a');
+----
+select s from t where s = 1;
+----
+select s from t where s > 1 order by s;
+----
+select s from t where s in (1, 2) order by s;
+----
+select s from t where s between 1 and 5 order by s;

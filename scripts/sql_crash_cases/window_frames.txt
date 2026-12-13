@@ -1,0 +1,93 @@
+create table w(x int, y int);
+insert into w values(1,1),(2,2),(3,3),(4,4);
+select x, sum(y) over (order by x groups between current row and 9223372036854775807 following) from w;
+----
+create table w(x int, y int);
+insert into w values(1,1),(2,2),(3,3),(4,4);
+select x, sum(y) over (order by x groups between 9223372036854775807 preceding and current row) from w;
+----
+create table w(x int, y int);
+insert into w values(1,1),(2,2),(3,3),(4,4);
+select x, sum(y) over (order by x groups between 9223372036854775806 following and 9223372036854775807 following) from w;
+----
+create table w(x int, y int);
+insert into w values(1,1),(2,2),(3,3),(4,4);
+select x, sum(y) over (order by x rows between 9223372036854775807 following and 9223372036854775807 following) from w;
+----
+create table w(x int, y int);
+insert into w values(1,1),(2,2),(3,3),(4,4);
+select x, sum(y) over (order by x rows between 9223372036854775806 following and unbounded following) from w;
+----
+create table w(x int, y int);
+insert into w values(1,1),(2,2),(3,3),(4,4);
+select x, sum(y) over (order by x rows between current row and 9223372036854775807 following) from w;
+----
+create table w(x int, y int);
+insert into w values(1,1),(2,2),(3,3),(4,4);
+select x, sum(y) over (order by x rows between 9223372036854775807 preceding and 9223372036854775807 preceding) from w;
+----
+create table w(x int, y int);
+insert into w values(1,1),(2,2),(3,3),(4,4);
+select x, sum(y) over (order by x range between 9223372036854775807 preceding and 9223372036854775807 following) from w;
+----
+create table w(x int, y int);
+insert into w values(1,1),(2,2),(3,3),(4,4);
+select x, sum(y) over (order by x groups between 9223372036854775807 following and 9223372036854775807 following) from w;
+----
+create table t(a);
+create trigger tr after insert on t when new.a < 5 begin insert into t values(new.a+1); end;
+insert into t values(1);
+select a from t order by a;
+----
+create table t(a);
+create trigger tr after insert on t begin insert into t values(new.a+1); end;
+insert into t values(1);
+select count(*) from t;
+----
+pragma recursive_triggers=1;
+create table t(a);
+create trigger tr after insert on t when new.a < 20 begin insert into t values(new.a+1); end;
+insert into t values(1);
+select count(*) from t;
+----
+pragma recursive_triggers=1;
+create table t(a);
+create trigger tr after insert on t when new.a < 2000 begin insert into t values(new.a+1); end;
+insert into t values(1);
+select count(*) from t;
+----
+create table t(a);
+create table u(a);
+create trigger t1 after insert on t when new.a < 20 begin insert into u values(new.a+1); end;
+create trigger t2 after insert on u when new.a < 20 begin insert into t values(new.a+1); end;
+insert into t values(1);
+select count(*) from t;
+select count(*) from u;
+----
+create table b(x);
+insert into b values(1);
+create view v1 as select x from b;
+create view v2 as select x from v1;
+create view v3 as select x from v2;
+create view v4 as select x from v3;
+create view v5 as select x from v4;
+create view v6 as select x from v5;
+create view v7 as select x from v6;
+create view v8 as select x from v7;
+create view v9 as select x from v8;
+create view v10 as select x from v9;
+create view v11 as select x from v10;
+select x from v11;
+----
+create table b(x);
+create view "my view" as select x from b;
+pragma table_info("my view");
+----
+create table b(x);
+create view "select" as select x from b;
+pragma table_info("select");
+----
+create table "my t"(x, "a b" int);
+pragma table_info("my t");
+insert into "my t" values(1,2);
+select * from "my t";

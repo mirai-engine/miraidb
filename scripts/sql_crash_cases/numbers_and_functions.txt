@@ -1,0 +1,655 @@
+select -9223372036854775808;
+----
+select -(-9223372036854775808);
+----
+select - -9223372036854775808;
+----
+select abs(-9223372036854775808);
+----
+select -9223372036854775808 / -1;
+----
+select -9223372036854775808 % -1;
+----
+select 9223372036854775807 + 1;
+----
+select -9223372036854775808 - 1;
+----
+select 9223372036854775807 * 2;
+----
+select -9223372036854775808 * -1;
+----
+select 1 << 64;
+----
+select 1 << 63;
+----
+select 1 << -1;
+----
+select 1 >> 64;
+----
+select 1 >> -64;
+----
+select -1 >> 100;
+----
+select 1 << 9223372036854775807;
+----
+select 1 << -9223372036854775808;
+----
+select 1 >> -9223372036854775808;
+----
+select ~(-9223372036854775808);
+----
+select 9223372036854775808;
+----
+select -9223372036854775809;
+----
+select 0x7fffffffffffffff + 0x1;
+----
+select 0xffffffffffffffff;
+----
+select 0x10000000000000000;
+----
+select cast('9223372036854775808' as integer);
+----
+select cast('-9223372036854775809' as integer);
+----
+select cast(1e300 as integer);
+----
+select cast(-1e300 as integer);
+----
+select cast(9.3e18 as integer);
+----
+select cast('1e400' as real);
+----
+select cast(x'ff' as integer);
+----
+select cast('  12abc' as integer);
+----
+select round(1e308, 5);
+----
+select round(1.5, 1000);
+----
+select round(1.5, -5);
+----
+select round(1.5, 9223372036854775807);
+----
+select round(-9223372036854775808);
+----
+select printf('%*d', 2147483647, 1);
+----
+select printf('%.*f', 2147483647, 1.0);
+----
+select printf('%999999999d', 1);
+----
+select printf('%.999999999f', 1.0);
+----
+select printf('%-*d', -2147483648, 1);
+----
+select printf('%d', -9223372036854775808);
+----
+select printf('%x', -1);
+----
+select printf('%c', 0);
+----
+select printf('%s %s %s');
+----
+select printf('%z');
+----
+select printf('%q', 'it''s');
+----
+select printf('%Q', null);
+----
+select printf('%w', 'a"b');
+----
+select printf('%5.3s', 'abcdef');
+----
+select printf('%e', 1e308);
+----
+select printf('%g', -0.0);
+----
+select printf('%!.20g', 0.1);
+----
+select printf('%,d', 1234567);
+----
+select printf('%.1000000000s', 'a');
+----
+select printf('%40000d', 1);
+----
+select format('%d', 9223372036854775807);
+----
+select substr('abc', -9223372036854775808);
+----
+select substr('abc', 9223372036854775807);
+----
+select substr('abc', 2, 9223372036854775807);
+----
+select substr('abc', -9223372036854775808, 9223372036854775807);
+----
+select substr('abc', 9223372036854775807, 9223372036854775807);
+----
+select substr('abc', 0, -9223372036854775808);
+----
+select substr('abc', -2, -9223372036854775808);
+----
+select substr(x'0102', -9223372036854775808, 9223372036854775807);
+----
+select substring('abc', 1, -1);
+----
+select instr('abc', '');
+----
+select instr('', '');
+----
+select instr(x'0102', x'');
+----
+select replace('abc', '', 'x');
+----
+select replace('aaaa', 'a', 'bbbbbbbbbb');
+----
+select replace(null, 'a', 'b');
+----
+select zeroblob(9223372036854775807);
+----
+select zeroblob(-1);
+----
+select length(zeroblob(2000000000));
+----
+select zeroblob(-9223372036854775808);
+----
+select randomblob(9223372036854775807);
+----
+select randomblob(-5);
+----
+select length(randomblob(0));
+----
+select char();
+----
+select char(-1);
+----
+select char(1114112);
+----
+select char(9223372036854775807);
+----
+select char(55296);
+----
+select char(0);
+----
+select hex(-9223372036854775808);
+----
+select unhex('zz');
+----
+select unhex('abc');
+----
+select unhex('');
+----
+select unhex('41 42', ' ');
+----
+select hex(zeroblob(0));
+----
+select quote(-9223372036854775808);
+----
+select quote(1e999);
+----
+select quote(x'');
+----
+select 1 limit 9223372036854775807;
+----
+select 1 limit -9223372036854775808;
+----
+select 1 limit 1 offset 9223372036854775807;
+----
+select 1 limit 9223372036854775807 offset 9223372036854775807;
+----
+select 1 limit -1 offset -9223372036854775808;
+----
+select 1 limit 18446744073709551616;
+----
+with recursive c(x) as (select 1 union all select x+1 from c) select x from c limit 3;
+----
+with recursive c(x) as (select 1 union all select x+1 from c limit 9223372036854775807 offset 9223372036854775806) select count(*) from c limit 1;
+----
+with recursive c(x) as (select 9223372036854775806 union all select x+1 from c where x < 9223372036854775807) select x from c;
+----
+with recursive c(x) as (select 9223372036854775806 union all select x+1 from c limit 4) select x from c;
+----
+select json('[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]');
+----
+select json_extract('[1,2]', '$[9223372036854775807]');
+----
+select json_extract('[1,2]', '$[#-9223372036854775808]');
+----
+select json_extract('[1,2]', '$[#-1]');
+----
+select json_extract('[1,2]', '$[-1]');
+----
+select json_extract('[1,2]', '$[99999999999999999999999]');
+----
+select json_insert('[1,2]', '$[#]', 3);
+----
+select json_set('{}', '$.a.b.c', 1);
+----
+select json_remove('[1,2]', '$[9223372036854775807]');
+----
+select json('1e400');
+----
+select json('-9223372036854775809');
+----
+select json('"\ud800"');
+----
+select json('"\u0000"');
+----
+select json_array_length('[1,2]', '$[1000000000000000000000]');
+----
+select json_extract('{"a":1}', '$.');
+----
+select json_extract('{"a":1}', '$..a');
+----
+select json_extract('{"a":1}', '$[');
+----
+select json_extract('{"a":1}', '$."a');
+----
+select json_object('a');
+----
+select json_group_array(1) from (select 1);
+----
+select json_each.value from json_each('[1,[2,3]]');
+----
+select key, value from json_tree('{"a":[1,{"b":2}]}');
+----
+select json_quote(1e400);
+----
+select json('{"a":1,"a":2}');
+----
+select jsonb('[1]');
+----
+select json(jsonb('{"x":[1,2,{"y":null}]}'));
+----
+select json(x'ff');
+----
+select json(x'0c');
+----
+select json_valid(x'cc00000000000000ffffffff');
+----
+select date('9999-12-31', '+1 day');
+----
+select date('0000-01-01', '-1 day');
+----
+select date('2020-01-01', '+9223372036854775807 days');
+----
+select date('2020-01-01', '-9223372036854775808 seconds');
+----
+select date('2020-01-01', '+1e300 days');
+----
+select datetime(9223372036854775807, 'unixepoch');
+----
+select datetime(-9223372036854775808, 'unixepoch');
+----
+select datetime(1e300, 'unixepoch');
+----
+select julianday(1e300);
+----
+select julianday(-1e300);
+----
+select strftime('%J', 1e18);
+----
+select strftime('%s', '9999-12-31 23:59:59');
+----
+select strftime('%Y-%m-%d %H:%M:%f %j %w %W %u %U %V %G %g %e %k %l %p %P %%', 'now') is not null;
+----
+select strftime('%', '2020-01-01');
+----
+select strftime('%Q', '2020-01-01');
+----
+select date('2020-02-30');
+----
+select date('2020-01-01', 'start of month', '+1 month', '-1 day');
+----
+select date('2020-01-01', 'weekday 7');
+----
+select date('2020-01-01', 'weekday -1');
+----
+select date('2020-01-01', '+99999999999 years');
+----
+select time('99:99:99');
+----
+select unixepoch('2020-01-01', 'subsec');
+----
+select timediff('2020-01-01', '1000-01-01');
+----
+select 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab' like '%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%c';
+----
+select 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab' glob '*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*c';
+----
+select 'abc' like 'a%' escape '';
+----
+select 'abc' like 'a%' escape 'xy';
+----
+select 'a%' like 'a\%' escape '\';
+----
+select 'abc' glob '[';
+----
+select 'abc' glob '[]';
+----
+select 'abc' glob '[^';
+----
+select 'abc' glob '[a-';
+----
+select 'b' glob '[z-a]';
+----
+select 'abc' regexp 'a.*';
+----
+select regexp('a', 'a');
+----
+select 'x' like null;
+----
+select like('a', 'a', 'a');
+----
+select ((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((1))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))));
+----
+select -------------------------------------------------------------------------------------------------1;
+----
+select not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not not 1;
+----
+select 1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+1;
+----
+select coalesce(1);
+----
+select coalesce();
+----
+select nullif(1);
+----
+select iif(1, 2);
+----
+select iif(1);
+----
+select max();
+----
+select min(1);
+----
+select sum(1, 2);
+----
+select count(*, 1);
+----
+select group_concat(1, 2, 3);
+----
+select substr();
+----
+select substr('a');
+----
+select ifnull(1);
+----
+select typeof();
+----
+select unicode('');
+----
+select unicode(x'ff');
+----
+select upper(x'ff');
+----
+select lower(char(304));
+----
+select trim('abc', '');
+----
+select ltrim(x'0102', x'01');
+----
+select length(x'');
+----
+select octet_length('é');
+----
+select sqlite_version() is not null;
+----
+select total(9223372036854775807) + total(9223372036854775807);
+----
+select sum(x) from (select 9223372036854775807 x union all select 1);
+----
+select avg(x) from (select 9223372036854775807 x union all select 9223372036854775807);
+----
+select sum(x) from (select 9223372036854775807 x union all select 1 union all select -1);
+----
+select ntile(0) over () from (select 1);
+----
+select ntile(-9223372036854775808) over () from (select 1);
+----
+select ntile(9223372036854775807) over () from (select 1 union all select 2);
+----
+select nth_value(1, 0) over () from (select 1);
+----
+select nth_value(1, 9223372036854775807) over () from (select 1);
+----
+select nth_value(1, -1) over () from (select 1);
+----
+select lag(1, -9223372036854775808) over () from (select 1);
+----
+select lead(1, 9223372036854775807) over () from (select 1 union all select 2);
+----
+select lag(1, 9223372036854775807) over () from (select 1 union all select 2);
+----
+select x, sum(x) over (order by x rows between -1 preceding and current row) from (select 1 x);
+----
+select x, sum(x) over (order by x rows between 1.5 preceding and current row) from (select 1 x);
+----
+select x, sum(x) over (order by x range between 1e308 preceding and 1e308 following) from (select 1 x union all select 2);
+----
+select x, sum(x) over (order by x range between 9223372036854775807 preceding and current row) from (select -9223372036854775808 x union all select 9223372036854775807);
+----
+select x, sum(x) over (order by x range between current row and 9223372036854775807 following) from (select -9223372036854775808 x union all select 9223372036854775807);
+----
+select x, sum(x) over (order by x desc range between 9223372036854775807 preceding and 9223372036854775807 following) from (select -9223372036854775808 x union all select 9223372036854775807);
+----
+select x, sum(x) over (order by x groups between 1 following and 9223372036854775807 following) from (select 1 x union all select 2);
+----
+select x, sum(x) over (order by x groups between 9223372036854775807 preceding and 9223372036854775807 preceding) from (select 1 x union all select 2);
+----
+select x, count(*) over (order by x groups between 2 preceding and 9223372036854775806 following) from (select 1 x union all select 2);
+----
+select x, count(*) over (order by x rows between 9223372036854775807 preceding and 9223372036854775807 following) from (select 1 x union all select 2);
+----
+select x, count(*) over (order by x rows 9223372036854775807 preceding) from (select 1 x union all select 2);
+----
+select 1 order by 0;
+----
+select 1 order by 2;
+----
+select 1 order by -9223372036854775808;
+----
+select 1 order by 9223372036854775807;
+----
+select 1 group by 9223372036854775807;
+----
+select 1 group by 0;
+----
+select x from (select 1 x) group by -1;
+----
+select ?;
+----
+select ?9223372036854775807;
+----
+select ?0;
+----
+select ?99999999999999999999;
+----
+select :a, @b, $c;
+----
+select cast(9223372036854775807 as real) = 9223372036854775807;
+----
+select 9223372036854775807 = 9223372036854775807.0;
+----
+select 9223372036854775807 < 9.3e18;
+----
+select 1e400;
+----
+select -1e400;
+----
+select 0.0/0.0;
+----
+select 1/0.0;
+----
+select 5 % 0.0;
+----
+select 5.5 % 2;
+----
+select -9223372036854775808 % 2.5;
+----
+select 1e300 % 3;
+----
+select '9223372036854775807' + 1;
+----
+select '-9223372036854775808' - 1;
+----
+select '0x10' + 0;
+----
+select '1e5' + 0;
+----
+select ' 12 ' + 0;
+----
+select 'inf' + 0;
+----
+select 'nan' + 0;
+----
+select cast('Infinity' as real);
+----
+select x'00' || 'a';
+----
+select length('a' || x'00' || 'b');
+----
+select 'a' || null;
+----
+select concat();
+----
+select concat_ws();
+----
+select concat_ws(null, 'a');
+----
+select concat_ws(',', 'a', null, 'b');
+----
+select string_agg(x, ',') from (select 'a' x);
+----
+select median(1);
+----
+select percentile(1, 50);
+----
+select sign(-9223372036854775808);
+----
+select log(0);
+----
+select log(-1);
+----
+select ln(0);
+----
+select sqrt(-1);
+----
+select pow(10, 400);
+----
+select power(-8, 1.0/3);
+----
+select mod(5, 0);
+----
+select mod(-9223372036854775808, -1);
+----
+select exp(1000);
+----
+select ceil(-9223372036854775808);
+----
+select floor(9.3e18);
+----
+select trunc(1.5);
+----
+select degrees(1e308);
+----
+select atan2(0, 0);
+----
+select pi();
+----
+select random() is not null;
+----
+select likelihood(1, 2);
+----
+select likely(1);
+----
+select unlikely(1);
+----
+select soundex('Robert');
+----
+select load_extension('x');
+----
+select sqlite_offset(1);
+----
+select changes();
+----
+select total_changes();
+----
+select last_insert_rowid();
+----
+select typeof(9223372036854775807 + 0.0);
+----
+select 18446744073709551615;
+----
+select -0;
+----
+select -0.0;
+----
+select cast(-0.0 as text);
+----
+select 1.0e-400;
+----
+select 4.9e-324;
+----
+select 1.7976931348623157e308 * 10;
+----
+select '' = 0;
+----
+select x'' = '';
+----
+select null = null;
+----
+select 1 in ();
+----
+select 1 in (null);
+----
+select null in ();
+----
+select 1 not in (null, 2);
+----
+select 1 between 2 and null;
+----
+select case when 1 then 2 end;
+----
+select case 1 when null then 1 else 2 end;
+----
+select cast(null as integer);
+----
+select cast('abc' as blob);
+----
+select cast(1 as numeric);
+----
+select cast('1.0' as numeric);
+----
+select cast('1e3' as numeric);
+----
+select cast('9223372036854775808' as numeric);
+----
+select cast('  -12.50 ' as numeric);
+----
+select cast('0x1A' as numeric);
+----
+select typeof(cast('1.0' as numeric));
+----
+select cast(9223372036854775807 as text);
+----
+select cast(1.0 as text);
+----
+select cast(1e20 as text);
+----
+select cast(0.1 as text);
+----
+select cast(123456789012345678 as real);
+----
+select 1e15;
+----
+select 1e16;
+----
+select 123456789.123456789;
+----
+select 0.1 + 0.2;
+----
+select 100000000000000000000.0;
+----
+select 2.5e-5;

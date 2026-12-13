@@ -142,6 +142,11 @@ def build_gates(args: argparse.Namespace) -> list[Gate]:
     gates.append(
         Gate("SQLite surface", [sys.executable, "scripts/sqlite_gaps.py", "--check", "--bin", cli])
     )
+    # SQL written to crash the engine (AUDIT-16): numeric edges, window frames at
+    # the ends of i64, functions out of range. Every statement must be answered.
+    gates.append(
+        Gate("SQL crash corpus", [sys.executable, "scripts/sql_crash_corpus.py", "--binary", cli])
+    )
     # The CLI under AddressSanitizer with the Windows heap hooked: a use-after-free
     # of heap memory is invisible to it otherwise, and one shipped that way.
     gates.append(Gate("heap sanitizer", [sys.executable, "scripts/asan_smoke.py", "--odin", args.odin]))
