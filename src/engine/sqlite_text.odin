@@ -77,6 +77,26 @@ sql_text_set :: proc(tx: ^Tx, name, text: string) -> Error {
 	return ERROR_NONE
 }
 
+// sql_text_rename_entry gives an object's text a new name in its own row. The
+// row's place is the object's place in sqlite_master: dropped and stored again,
+// a renamed table came after its own indexes and triggers, and SQLite refused
+// the file ("malformed database schema", AUDIT-16 SQF-3).
+sql_text_rename_entry :: proc(tx: ^Tx, from, to, text: string) -> Error {
+	catalog_scope()
+	saved_last, saved_total := tx_session(tx).last_changes, tx_session(tx).total_changes
+	defer tx_session(tx).last_changes, tx_session(tx).total_changes = saved_last, saved_total
+	if tx_table_probe(tx, SQL_TEXT_TABLE) == nil do return sql_text_set(tx, to, text)
+	result, err := sql_execute_in_tx_params(
+		tx,
+		"UPDATE _sqlite_sql SET name = ?, sql = ? WHERE name = ?",
+		[]Value{value_string(to), value_string(text), value_string(from)},
+	)
+	if err.kind != .None do return err
+	defer sql_result_destroy(&result)
+	if result.affected == 0 do return sql_text_set(tx, to, text)
+	return ERROR_NONE
+}
+
 // sql_text_forget drops one object's text.
 sql_text_forget :: proc(tx: ^Tx, name: string) -> Error {
 	catalog_scope()
@@ -374,8 +394,7 @@ sql_text_on_alter :: proc(tx: ^Tx, stmt: Alter_Table_Stmt, indexes: []string) ->
 		}
 	case len(stmt.rename_to) > 0:
 		if has_text {
-			if err := sql_text_forget(tx, stmt.table); err.kind != .None do return err
-			if err := sql_text_set(tx, stmt.rename_to, sql_text_rename_object(table_text, stmt.table, stmt.rename_to, context.temp_allocator)); err.kind != .None do return err
+			if err := sql_text_rename_entry(tx, stmt.table, stmt.rename_to, sql_text_rename_object(table_text, stmt.table, stmt.rename_to, context.temp_allocator)); err.kind != .None do return err
 		}
 		for name, text in texts {
 			if name == stmt.table do continue

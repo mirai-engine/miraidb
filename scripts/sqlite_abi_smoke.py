@@ -664,6 +664,45 @@ def main() -> int:
         print("differs from SQLite:", line)
     assert not differences, f"{len(differences)} difference(s) from SQLite"
 
+    # A renamed table keeps its place in sqlite_master, before its indexes and
+    # triggers: SQLite refused the file the facade left ("malformed database
+    # schema", AUDIT-16 SQF-3). Each variant is opened by SQLite itself.
+    renames = {
+        "index": ["CREATE TABLE r (a INTEGER, b TEXT)", "CREATE INDEX r_b ON r (b)", "INSERT INTO r VALUES (1, 'x')"],
+        "unique": ["CREATE TABLE r (a INTEGER, b TEXT UNIQUE)", "INSERT INTO r VALUES (1, 'x')"],
+        "trigger": ["CREATE TABLE r (a INTEGER)", "CREATE TABLE log (n INTEGER)",
+                    "CREATE TRIGGER r_t AFTER INSERT ON r BEGIN INSERT INTO log VALUES (NEW.a); END", "INSERT INTO r VALUES (1)"],
+        "view": ["CREATE TABLE r (a INTEGER)", "CREATE VIEW r_v AS SELECT a FROM r", "INSERT INTO r VALUES (1)"],
+        "autoincrement": ["CREATE TABLE r (id INTEGER PRIMARY KEY AUTOINCREMENT, b TEXT)", "CREATE INDEX r_b ON r (b)", "INSERT INTO r (b) VALUES ('x')"],
+    }
+    for variant, setup in renames.items():
+        rename_path = os.path.join("bin", f"sqlite_abi_rename_{variant}.sqlite")
+        for leftover in (rename_path, rename_path + "-journal"):
+            if os.path.exists(leftover):
+                os.remove(leftover)
+        rename_db = ctypes.c_void_p()
+        assert lib.sqlite3_open(rename_path.encode(), ctypes.byref(rename_db)) == OK
+        for statement in setup + ["ALTER TABLE r RENAME TO r2"]:
+            assert lib.sqlite3_exec(rename_db, statement.encode(), None, None, None) == OK, (variant, statement, lib.sqlite3_errmsg(rename_db))
+        assert lib.sqlite3_close(rename_db) == OK
+        import contextlib
+        with contextlib.closing(sqlite3.connect(rename_path)) as reference_file:
+            check = reference_file.execute("PRAGMA integrity_check").fetchall()
+            assert check == [("ok",)], (variant, check)
+            assert reference_file.execute("SELECT count(*) FROM r2").fetchone()[0] == 1, variant
+        os.remove(rename_path)
+    # Inside a transaction that changed the table's indexes, a rename is
+    # refused rather than staged for a commit that would fail halfway.
+    tx_rename = ctypes.c_void_p()
+    assert lib.sqlite3_open(b":memory:", ctypes.byref(tx_rename)) == OK
+    for statement in ("CREATE TABLE t (a INTEGER)", "CREATE INDEX t_a ON t (a)", "BEGIN", "DROP INDEX t_a"):
+        assert lib.sqlite3_exec(tx_rename, statement.encode(), None, None, None) == OK
+    assert lib.sqlite3_exec(tx_rename, b"ALTER TABLE t RENAME TO u", None, None, None) == ERROR
+    assert lib.sqlite3_exec(tx_rename, b"COMMIT", None, None, None) == OK, lib.sqlite3_errmsg(tx_rename)
+    assert lib.sqlite3_exec(tx_rename, b"SELECT a FROM t", None, None, None) == OK
+    assert lib.sqlite3_close(tx_rename) == OK
+    print("renamed tables in sqlite_master: ok")
+
     # What SQLite leaves undefined, the facade answers: a handle of one kind
     # passed for another is misuse, not a read of the wrong struct, and a
     # second blob close frees nothing twice (AUDIT-16 FAC-4, FAC-12).

@@ -1279,6 +1279,15 @@ tx_rename_table :: proc(tx: ^Tx, from, to: string) -> Error {
 	if _, created := tx.state.created[from]; created {
 		return errf(.Sql_Unsupported, "alter a table outside the transaction that created it")
 	}
+	// The commit renames the table before it applies the index changes staged
+	// on it, which still name the old table: the commit failed halfway
+	// (AUDIT-16 SQF-3, found by mirror_fuzz). Until a rename is staged under
+	// its new name, it is refused here instead.
+	for op in tx.state.index_ops {
+		if strings.equal_fold(op.table, from) {
+			return errf(.Sql_Unsupported, "rename %s after committing the index changes this transaction made to it", from)
+		}
+	}
 	current, current_err := tx_table(tx, from)
 	if current_err.kind != .None do return current_err
 	_, clash := tx_table(tx, to)

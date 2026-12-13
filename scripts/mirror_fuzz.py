@@ -148,6 +148,17 @@ class Model:
             for index in [i for i, t in self.indexes.items() if t == table]:
                 del self.indexes[index]
             return f"DROP TABLE {table}"
+        if r < 0.165 and not self.in_tx:
+            # A rename keeps the table's place in sqlite_master: the file kept
+            # it after its indexes and SQLite refused it (AUDIT-16 SQF-3).
+            # Outside a transaction only: inside one the new name is not
+            # staged yet (DE-71).
+            renamed = self.name("r")
+            self.tables[renamed] = self.tables.pop(table)
+            for index, owner in list(self.indexes.items()):
+                if owner == table:
+                    self.indexes[index] = renamed
+            return f"ALTER TABLE {table} RENAME TO {renamed}"
         if r < 0.17:
             column = self.name("x")
             self.tables[table].append(column)
