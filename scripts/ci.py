@@ -199,6 +199,11 @@ def build_gates(args: argparse.Namespace) -> list[Gate]:
             gates.append(
                 Gate("damaged SQLite files", [args.windows_python, "scripts/sqlite_corrupt_corpus.py"])
             )
+            # auto_vacuum files (FULL and INCREMENTAL) and a file that starts
+            # in WAL mode, written in turns by the facade and SQLite (R2.3).
+            gates.append(
+                Gate("auto_vacuum SQLite files", [args.windows_python, "scripts/sqlite_autovacuum.py"])
+            )
             # SQLite's own command-line shell, built against SQLite and against
             # the facade: the same cases give the same output.
             gates.append(
