@@ -3425,6 +3425,21 @@ parse_primary_node :: proc(p: ^Parser) -> ^Expr {
 	switch token.kind {
 	case .Number:
 		p_advance(p)
+		if len(token.text) > 2 && (token.text[1] == 'x' || token.text[1] == 'X') {
+			// Sixteen digits at most, read as the 64 bits of a two's complement
+			// integer: 0xffffffffffffffff is -1, as in SQLite.
+			digits := token.text[2:]
+			if len(digits) > 16 {
+				p_fail(p, .Sql_Syntax, "hex literal too big: %s", token.text)
+				return nil
+			}
+			bits: u64
+			for c in digits {
+				d, _ := hex_digit_value(c)
+				bits = bits << 4 | u64(d)
+			}
+			return expr_literal(p, value_int(transmute(i64)bits))
+		}
 		value, ok := value_parse_number(token.text)
 		if !ok {
 			p_fail(p, .Sql_Syntax, "invalid number %q", token.text)

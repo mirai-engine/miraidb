@@ -38,6 +38,11 @@ BLOCKS: list[list[str]] = [
         "SELECT typeof(i), i, typeof(r), r, typeof(s), s, typeof(b), hex(b), typeof(n), n FROM t ORDER BY rowid",
         "SELECT count(*), sum(i), total(r), group_concat(s) FROM t",
     ],
+    # Hexadecimal literals (S-5).
+    [
+        "SELECT 0xff, 0x10 + 1, char(0x41), -0x1, 0xffffffffffffffff, 0X7FFFFFFFFFFFFFFF",
+        "SELECT 0x1ffffffffffffffff",
+    ],
 ]
 
 RUNNER = r'''

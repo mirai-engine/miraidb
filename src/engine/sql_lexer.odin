@@ -79,6 +79,11 @@ is_digit :: proc(c: u8) -> bool {
 }
 
 @(private)
+is_hex_digit :: proc(c: u8) -> bool {
+	return is_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+@(private)
 is_ident_start :: proc(c: u8) -> bool {
 	return c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c >= 0x80
 }
@@ -160,6 +165,13 @@ lexer_scan :: proc(l: ^Lexer) -> Token {
 	case:
 	}
 
+	// `0x1F` is SQLite's hexadecimal integer literal.
+	if c == '0' && (lexer_peek_at(l, 1) == 'x' || lexer_peek_at(l, 1) == 'X') && is_hex_digit(lexer_peek_at(l, 2)) {
+		lexer_advance(l)
+		lexer_advance(l)
+		for l.pos < len(l.src) && is_hex_digit(lexer_peek(l)) do lexer_advance(l)
+		return Token{kind = .Number, text = l.src[start:l.pos], line = line, column = column}
+	}
 	if is_digit(c) || (c == '.' && is_digit(lexer_peek_at(l, 1))) {
 		lexer_advance(l)
 		for l.pos < len(l.src) {
