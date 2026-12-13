@@ -2334,6 +2334,13 @@ store_commit_prepared :: proc(store: ^Store, prepared: []^Prepared_Tx) -> (int, 
 	// transaction holds while it reads the live tables (AUDIT-14 C-3).
 	sync.mutex_lock(&store.writer)
 	sync.lock(&store.mutex)
+	// A damaged store refuses the group as it refuses a transaction's commit
+	// (DUR-10).
+	if refusal := store_refusal(store); refusal.kind != .None {
+		sync.unlock(&store.mutex)
+		sync.mutex_unlock(&store.writer)
+		return 0, refusal
+	}
 	seq := store.commit_seq
 	log_before := store.log.size
 	segment_before := store.log.segment
@@ -2386,11 +2393,24 @@ store_commit_prepared :: proc(store: ^Store, prepared: []^Prepared_Tx) -> (int, 
 		}
 	}
 	store.log.deferred = false
+	// The group is applied under the store's lock and no reader has seen it:
+	// the lock is let go only after the sync. A sync that fails leaves rows in
+	// memory the log may not hold, so the group's records are taken back and
+	// the store refuses writes until it is reopened, as when a transaction's
+	// apply fails; it used to answer the error and keep serving those rows
+	// (DUR-9).
+	flush_err := log_flush(&store.log)
+	if flush_err.kind != .None {
+		store_damage(store, flush_err)
+		rewind(store, log_before, segment_before, flush_err)
+		sync.unlock(&store.mutex)
+		sync.mutex_unlock(&store.writer)
+		return 0, flush_err
+	}
 	store.commit_seq = seq
 	store.last_commit_us = now_microseconds()
 	store_note_commit_time(store, seq, store.last_commit_us)
-	flush_err := log_flush(&store.log)
-	if flush_err.kind == .None {
+	{
 		// A page-flush failure is not a commit failure: the log holds the change
 		// and the pages are a cache, so it is recorded and the commit stands.
 		if page_err := store_flush_pages(store, seq); page_err.kind != .None {
@@ -2401,7 +2421,6 @@ store_commit_prepared :: proc(store: ^Store, prepared: []^Prepared_Tx) -> (int, 
 	sync.recursive_mutex_lock(&store.publishing)
 	sync.mutex_unlock(&store.writer)
 	defer sync.recursive_mutex_unlock(&store.publishing)
-	if flush_err.kind != .None do return written, flush_err
 	for group in prepared {
 		if group != nil do store_publish(store, &group.changes)
 	}

@@ -129,3 +129,61 @@ test_a_group_of_two_inserts_into_one_table_commits :: proc(t: ^testing.T) {
 	testing.expect_value(t, paths_store_count(store, "SELECT count(DISTINCT rowid) FROM t"), i64(3))
 	testing.expect_value(t, paths_store_count(store, "SELECT count(DISTINCT id) FROM s"), i64(2))
 }
+
+// A damaged store refuses a group as it refuses a transaction's commit
+// (DUR-10).
+@(test)
+test_a_damaged_store_refuses_a_group :: proc(t: ^testing.T) {
+	store, err := db.store_open("", {persistent = false})
+	if !testing.expectf(t, db.error_ok(err), "open: %s", err.message) do return
+	defer db.store_close(store)
+	run_done(t, store, "CREATE TABLE t (v INT)")
+	prepared := paths_prepare(t, store, "INSERT INTO t VALUES (1)")
+	defer db.prepared_destroy(prepared)
+	if prepared == nil do return
+	cause := db.errf(.Io, "a test broke it")
+	db.store_damage(store, cause)
+	db.error_free(&cause)
+	_, commit_err := db.store_commit_prepared(store, []^db.Prepared_Tx{prepared})
+	defer db.error_free(&commit_err)
+	testing.expect(t, !db.error_ok(commit_err), "the damaged store refused the group")
+	db.error_free(&store.damaged)
+	testing.expect_value(t, paths_store_count(store, "SELECT count(*) FROM t"), i64(0))
+}
+
+// A group whose sync fails is not served: its rows were applied before the
+// sync and stayed readable after the group answered the error, though the log
+// may not hold them (DUR-9). The store refuses what follows, and reopened it
+// holds what committed before the group.
+@(test)
+test_a_group_whose_sync_fails_is_taken_back :: proc(t: ^testing.T) {
+	memory := db.vfs_memory_new()
+	defer db.vfs_memory_destroy(memory)
+	fault := db.vfs_fault_new(memory)
+	defer db.vfs_fault_destroy(fault)
+	path := "_group_sync_fault"
+	store, err := db.store_open(path, {persistent = true, create = true, durable = true, vfs = fault})
+	if !testing.expectf(t, db.error_ok(err), "open: %s", err.message) do return
+	run_done(t, store, "CREATE TABLE t (v INT)")
+	run_done(t, store, "INSERT INTO t VALUES (1)")
+	first := paths_prepare(t, store, "INSERT INTO t VALUES (2)")
+	second := paths_prepare(t, store, "INSERT INTO t VALUES (3)")
+	db.vfs_fault_arm(fault, .Sync, 1)
+	_, commit_err := db.store_commit_prepared(store, []^db.Prepared_Tx{first, second})
+	fired := db.vfs_fault_fired(fault)
+	db.vfs_fault_arm(fault, .None, 0)
+	db.prepared_destroy(first)
+	db.prepared_destroy(second)
+	testing.expect(t, fired, "the group synced")
+	testing.expect(t, !db.error_ok(commit_err), "the group reported its failed sync")
+	db.error_free(&commit_err)
+	refused, refused_err := db.sql_execute(store, "SELECT count(*) FROM t")
+	db.sql_result_destroy(&refused)
+	testing.expect(t, !db.error_ok(refused_err), "the store refuses statements after the failed group")
+	db.error_free(&refused_err)
+	db.store_close(store)
+	reopened, reopen_err := db.store_open(path, {persistent = true, create = false, durable = false, vfs = memory})
+	if !testing.expectf(t, db.error_ok(reopen_err), "reopen: %s", reopen_err.message) do return
+	defer db.store_close(reopened)
+	testing.expect_value(t, paths_store_count(reopened, "SELECT count(*) FROM t"), i64(1))
+}
