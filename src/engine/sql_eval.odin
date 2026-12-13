@@ -230,29 +230,51 @@ eval_expr :: proc(ctx: ^Eval_Ctx, expr: ^Expr) -> (Value, Error) {
 		if low_err.kind != .None do return {}, low_err
 		high, high_err := eval_expr(ctx, e.high)
 		if high_err.kind != .None do return {}, high_err
-		if operand.kind == .Null || low.kind == .Null || high.kind == .Null {
-			return value_null(), ERROR_NONE
-		}
-		// `x BETWEEN a AND b` is `x >= a AND x <= b`, collation included: the
-		// one each comparison's link decided, else worked out by name.
+		// `x BETWEEN a AND b` is `x >= a AND x <= b`: each comparison with its
+		// own affinities and collation, the one its link decided, else worked out
+		// by name, and the two joined as AND joins them, so a NULL on one side
+		// leaves the answer to the other (3 BETWEEN NULL AND 2 is false).
 		store := ctx.tx != nil ? ctx.tx.store : nil
-		low_order, high_order: slice.Ordering
-		low_ok, high_ok: bool
-		if link, linked := compare_collated(ctx, e.low_id); linked {
-			low_order, low_ok = value_compare_decided(operand, low, "", store, &link.collation)
-		} else {
-			low_order, low_ok = value_compare_collated(operand, low, comparison_collation(ctx, e.operand, e.low), store)
+		low_known := operand.kind != .Null && low.kind != .Null
+		high_known := operand.kind != .Null && high.kind != .Null
+		low_pass, high_pass := true, true
+		if low_known {
+			left, right: Value
+			order: slice.Ordering
+			ok: bool
+			if link, linked := compare_bound(ctx, e.low_id); linked {
+				left, right = affinity_apply(link.left_affinity, link.right_affinity, operand, low)
+			} else {
+				left, right = comparison_affinity(ctx, e.operand, e.low, operand, low)
+			}
+			if link, linked := compare_collated(ctx, e.low_id); linked {
+				order, ok = value_compare_decided(left, right, "", store, &link.collation)
+			} else {
+				order, ok = value_compare_collated(left, right, comparison_collation(ctx, e.operand, e.low), store)
+			}
+			if !ok do return {}, errf(.Invalid_Type, "BETWEEN mixes incompatible types")
+			low_pass = order != .Less
 		}
-		if link, linked := compare_collated(ctx, e.high_id); linked {
-			high_order, high_ok = value_compare_decided(operand, high, "", store, &link.collation)
-		} else {
-			high_order, high_ok = value_compare_collated(operand, high, comparison_collation(ctx, e.operand, e.high), store)
+		if high_known {
+			left, right: Value
+			order: slice.Ordering
+			ok: bool
+			if link, linked := compare_bound(ctx, e.high_id); linked {
+				left, right = affinity_apply(link.left_affinity, link.right_affinity, operand, high)
+			} else {
+				left, right = comparison_affinity(ctx, e.operand, e.high, operand, high)
+			}
+			if link, linked := compare_collated(ctx, e.high_id); linked {
+				order, ok = value_compare_decided(left, right, "", store, &link.collation)
+			} else {
+				order, ok = value_compare_collated(left, right, comparison_collation(ctx, e.operand, e.high), store)
+			}
+			if !ok do return {}, errf(.Invalid_Type, "BETWEEN mixes incompatible types")
+			high_pass = order != .Greater
 		}
-		if !low_ok || !high_ok {
-			return {}, errf(.Invalid_Type, "BETWEEN mixes incompatible types")
-		}
-		inside := low_order != .Less && high_order != .Greater
-		return value_bool(e.negated ? !inside : inside), ERROR_NONE
+		if !low_pass || !high_pass do return value_bool(e.negated), ERROR_NONE
+		if !low_known || !high_known do return value_null(), ERROR_NONE
+		return value_bool(!e.negated), ERROR_NONE
 	case Subquery_Expr:
 		if ctx.tx == nil do return {}, errf(.Sql_Unsupported, "subqueries need a transaction")
 		if e.select == nil do return value_null(), ERROR_NONE
@@ -271,7 +293,18 @@ eval_expr :: proc(ctx: ^Eval_Ctx, expr: ^Expr) -> (Value, Error) {
 		}
 		operand, operand_err := eval_expr(ctx, e.operand)
 		if operand_err.kind != .None do return {}, operand_err
-		if operand.kind == .Null do return value_null(), ERROR_NONE
+		// Nothing is in an empty set, NULL included: NULL IN () is false.
+		if operand.kind == .Null && e.subquery == nil && len(e.items) == 0 do return value_bool(e.negated), ERROR_NONE
+		if operand.kind == .Null && e.subquery == nil do return value_null(), ERROR_NONE
+		// The left operand's affinity applies to the values in the list, which
+		// have none of their own (`x IN (a, b)` is `x = +a OR x = +b`), and a
+		// subquery's column adds its own as a comparison would.
+		in_affinity := Column_Affinity.None
+		if link, linked := compare_bound(ctx, e.id); linked {
+			in_affinity = link.left_affinity
+		} else {
+			in_affinity = column_affinity(ctx, e.operand)
+		}
 		// The left operand's collation decides, as in SQLite: the one its link
 		// decided, else worked out by name.
 		in_store := ctx.tx != nil ? ctx.tx.store : nil
@@ -288,6 +321,11 @@ eval_expr :: proc(ctx: ^Eval_Ctx, expr: ^Expr) -> (Value, Error) {
 			sub, sub_err := subquery_run(ctx, e.subquery^)
 			if sub_err.kind != .None do return {}, sub_err
 			defer sql_result_destroy(&sub)
+			if operand.kind == .Null {
+				if len(sub.rows) == 0 do return value_bool(e.negated), ERROR_NONE
+				return value_null(), ERROR_NONE
+			}
+			sub_affinity := subquery_column_affinity(ctx, e.subquery)
 			found := false
 			unknown := false
 			for row in sub.rows {
@@ -296,7 +334,8 @@ eval_expr :: proc(ctx: ^Eval_Ctx, expr: ^Expr) -> (Value, Error) {
 					unknown = true
 					continue
 				}
-				if in_equal_decided(operand, row[0], in_collation, in_store, in_ref) {
+				left, right := affinity_apply(in_affinity, sub_affinity, operand, row[0])
+				if in_equal_decided(left, right, in_collation, in_store, in_ref) {
 					found = true
 					break
 				}
@@ -315,7 +354,8 @@ eval_expr :: proc(ctx: ^Eval_Ctx, expr: ^Expr) -> (Value, Error) {
 				unknown = true
 				continue
 			}
-			if in_equal_decided(operand, value, in_collation, in_store, in_ref) {
+			left, right := affinity_apply(in_affinity, .None, operand, value)
+			if in_equal_decided(left, right, in_collation, in_store, in_ref) {
 				found = true
 				break
 			}
@@ -1544,6 +1584,33 @@ column_affinity :: proc(ctx: ^Eval_Ctx, expr: ^Expr) -> Column_Affinity {
 		index, found := schema_column_index(&source.table.schema, column.name)
 		if !found do continue
 		return declared_affinity(source.table.schema.columns[index].type)
+	}
+	return .None
+}
+
+// subquery_column_affinity is the affinity of a subquery's first column when
+// it names a column of a table in its FROM, which `x IN (SELECT c …)` compares
+// with as `x = c` would; any other column has none.
+@(private)
+subquery_column_affinity :: proc(ctx: ^Eval_Ctx, select: ^Select_Stmt) -> Column_Affinity {
+	if ctx.tx == nil || select == nil || len(select.projections) == 0 || select.projections[0].star do return .None
+	operand := select.projections[0].expr
+	if operand == nil do return .None
+	if collate, ok := operand^.(Collate_Expr); ok do operand = collate.operand
+	column, ok := operand^.(Column_Expr)
+	if !ok do return .None
+	check :: proc(tx: ^Tx, ref: Table_Ref, column: Column_Expr) -> (Column_Affinity, bool) {
+		if ref.subquery != nil || len(ref.name) == 0 do return .None, false
+		if len(column.table) > 0 && !qualifier_names(column.table, ref.name, ref.alias) do return .None, false
+		table := tx_table_probe(tx, ref.name)
+		if table == nil do return .None, false
+		index, found := schema_column_index(&table.schema, column.name)
+		if !found do return .None, false
+		return declared_affinity(table.schema.columns[index].type), true
+	}
+	if affinity, found := check(ctx.tx, select.from, column); found do return affinity
+	for join in select.joins {
+		if affinity, found := check(ctx.tx, join.table, column); found do return affinity
 	}
 	return .None
 }

@@ -73,6 +73,32 @@ BLOCKS: list[list[str]] = [
         "SELECT b FROM ro ORDER BY b = 'aBC' DESC",
         "PRAGMA integrity_check",
     ],
+    # IN and BETWEEN are the comparisons they stand for: NULL IN () is false,
+    # a NULL bound leaves BETWEEN to its other comparison, and the left
+    # operand's affinity (and a subquery column's) applies (S-7, S-9).
+    [
+        "SELECT NULL IN (), NULL NOT IN (), 3 BETWEEN NULL AND 2, 1 NOT BETWEEN NULL AND 0, NULL IN (SELECT 1 WHERE 0), NULL IN (1), 2 BETWEEN 1 AND NULL",
+        "CREATE TABLE a(i INTEGER, t TEXT, u)",
+        "INSERT INTO a VALUES (10, '10', '10')",
+        "SELECT count(*) FROM a WHERE i IN ('10')",
+        "SELECT count(*) FROM a WHERE t IN (10)",
+        "SELECT count(*) FROM a WHERE i BETWEEN '9' AND '11'",
+        "SELECT count(*) FROM a WHERE i IN (SELECT '10')",
+        "SELECT count(*) FROM a WHERE u IN (10)",
+        "SELECT count(*) FROM a WHERE u IN (SELECT i FROM a)",
+        "SELECT count(*) FROM a WHERE t BETWEEN 9 AND 11",
+        "CREATE TABLE s(b TEXT)",
+        "INSERT INTO s VALUES (''), ('1'), ('2.5')",
+        "SELECT count(*) FROM s WHERE b IN (NULL, 1, 2.5, '')",
+        "SELECT count(*) FROM s WHERE b IN (1, 2.5)",
+        "SELECT count(*) FROM s WHERE b BETWEEN 1 AND 1",
+        "CREATE TABLE ix(id INTEGER PRIMARY KEY, d)",
+        "CREATE TABLE iy(id INTEGER PRIMARY KEY, a INTEGER, c REAL)",
+        "INSERT INTO ix VALUES (1, 1), (2, '1'), (3, 1.0), (4, '2.0')",
+        "INSERT INTO iy VALUES (1, 1, 2.0)",
+        "SELECT ix.id FROM ix WHERE d IN (SELECT a FROM iy) ORDER BY 1",
+        "SELECT ix.id FROM ix WHERE d IN (SELECT iy.a FROM iy AS iy) ORDER BY 1",
+    ],
 ]
 
 RUNNER = r'''
