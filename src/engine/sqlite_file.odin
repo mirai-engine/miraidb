@@ -2056,6 +2056,13 @@ sqlite_import_tx :: proc(
 			return tables, rows, size_err
 		}
 	}
+	// auto_vacuum, which the file keeps by its largest root (offset 52) and
+	// its incremental flag (offset 64): the writer lays the file out with its
+	// pointer-map again (sqlite_autovacuum_layout). It was dropped (SQF-5).
+	if header := sqlite_page(file, 1); len(header) >= 68 && sqlite_be32(header, 52) != 0 {
+		mode := sqlite_be32(header, 64) != 0 ? i64(2) : i64(1)
+		if mode_err := header_set(tx, "auto_vacuum", mode); mode_err.kind != .None do return tables, rows, mode_err
+	}
 	// The integers SQLite keeps in the header for the program.
 	page_one := sqlite_page(file, 1)
 	if len(page_one) >= 72 {

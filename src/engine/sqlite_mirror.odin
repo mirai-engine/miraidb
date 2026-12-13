@@ -483,6 +483,10 @@ mirror_build :: proc(store: ^Store, path: string, recover := false, alloc := con
 	// it whole instead of patching pages under a log that would replay over
 	// them.
 	if file.wal_committed > 0 do return nil, errf(.Io, "%s has a write-ahead log", path)
+	// A file with auto_vacuum keeps a pointer-map that every page a commit
+	// moves would have to follow: it is written whole, with the map
+	// (sqlite_autovacuum_layout), until the patcher keeps one.
+	if len(file.data) >= 56 && sqlite_be32(file.data, 52) != 0 do return nil, errf(.Sql_Unsupported, "%s keeps a pointer-map (auto_vacuum)", path)
 	if len(file.data) < int(file.page_size) do return nil, errf(.Io, "%s is not a database", path)
 	// Every page operation reads m.page_size and m.usable: a file keeps the page
 	// size it has. A 1024-byte file used to be rewritten whole at 4096 on its

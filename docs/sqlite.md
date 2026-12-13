@@ -52,7 +52,7 @@ script lists.
 | ATTACH/DETACH | done | attaches engine directories and `.sqlite` files, both writable; a statement that writes one database reads the others as SQLite resolves names (an unqualified name is main's first, then the written database's), and its writes commit or roll back with the connection's transaction. A transaction that writes two databases or more with files commits through a super-journal, as SQLite's does: a crash before its end takes every part back, after it keeps every part; an engine directory takes part with a marker in SQLite's journal format (`log-super`), so SQLite, rolling back a `.sqlite` part, keeps the super-journal the engine still needs |
 | CREATE TABLE … AS SELECT | done | the columns are named after the result's (a repeated name gets `:1`, `:2`), each declared with its expression's affinity (`INT`, `TEXT`, `REAL`, `NUM` or none), and the table keeps the text SQLite writes for it (`CREATE TABLE v(a INT,b TEXT)`, one column per line past 50 characters) |
 | VACUUM / ANALYZE / REINDEX | done | `compact` is the engine's VACUUM (on an in-memory database there is nothing to compact and it answers ok), `VACUUM INTO` writes a copy, `ANALYZE` measures statistics; `REINDEX` checks the name and answers ok, since every index is rebuilt from the log when the database opens |
-| PRAGMA | partial | four classes below: 25 answer, 18 are accepted as no-ops, 11 are refused |
+| PRAGMA | partial | four classes below: 30 answer, 17 are accepted as no-ops, 10 are refused |
 | EXPLAIN / EXPLAIN QUERY PLAN | partial | `EXPLAIN` prints the chosen access path, the estimate and the join order; there is no `EXPLAIN QUERY PLAN` row format |
 | Opening in memory | done | `:memory:`, the empty path, `file::memory:` (with or without `?cache=shared`) and `file:<name>?mode=memory` open a private database in the process: the tables live in memory, no directory is made, and every open is a fresh one (`test_open_in_memory_the_way_sqlite_does`; `scripts/capi_smoke.py` and `scripts/sqlite_abi_smoke.py` open each spelling through the DLL) |
 | Opening a path | done | through the `sqlite3_*` face, as SQLite opens one: a path that does not exist becomes an empty SQLite file when the flags allow creating it (`SQLITE_CANTOPEN` otherwise), an existing SQLite file is read and written as that file, and a directory opens only when it holds an engine database (`SQLITE_CANTOPEN_ISDIR`, "unable to open database file", otherwise). `file:` URIs are read with `SQLITE_OPEN_URI` (percent-decoding, an empty or `localhost` authority, `mode=ro`, `rw`, `rwc`, `memory`), and `SQLITE_OPEN_READONLY` refuses every write. A failed open hands back a connection that carries the error, as SQLite's does (`test_two_connections_share_a_sqlite_file`, `scripts/python_sqlite3.py`) |
@@ -132,7 +132,7 @@ SQLite build answers "no such function" for, as this engine does.
 
 The engine sorts the 63 names in the inventory into four classes:
 
-- **29 answer with data**: `application_id`, `cache_size`, `collation_list`,
+- **30 answer with data**: `application_id`, `cache_size`, `collation_list`,
   `compile_options`, `legacy_file_format`, `module_list`,
   `data_version`, `database_list`, `encoding`, `foreign_key_check`,
   `foreign_key_list`, `foreign_keys`, `freelist_count`, `function_list`,
@@ -140,9 +140,13 @@ The engine sorts the 63 names in the inventory into four classes:
   `locking_mode` (`normal`; a set answers the mode in effect), `max_page_count`, `mmap_size`, `page_count`, `page_size`, `pragma_list`,
   `quick_check`, `schema_version`, `sqlite_version`, `stats` (engine
   extension), `synchronous`, `table_info`, `table_list`, `table_xinfo`,
-  `user_version`.
-- **18 are accepted as no-ops** because the engine has no equivalent knob:
-  `auto_vacuum`, `automatic_index`, `busy_timeout`, `cache_spill`,
+  `user_version`; and `auto_vacuum`, the mode a SQLite file keeps (FULL or
+  INCREMENTAL, set before the first table or between the two, as SQLite
+  allows it without a VACUUM), which the file is written with: its
+  pointer-map, roots first (`scripts/sqlite_autovacuum.py`). Such a file is
+  written whole at each commit.
+- **17 are accepted as no-ops** because the engine has no equivalent knob:
+  `automatic_index`, `busy_timeout`, `cache_spill`,
   `cell_size_check`, `checkpoint_fullfsync`, `count_changes`,
   `default_cache_size`, `fullfsync`, `full_column_names`, `hard_heap_limit`,
   `journal_size_limit`, `optimize`, `secure_delete`, `short_column_names`,

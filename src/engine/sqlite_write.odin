@@ -1421,6 +1421,13 @@ sqlite_file_image :: proc(store: ^Store, alloc := context.allocator) -> (image: 
 	for page, i in w.pages {
 		copy(file[i * w.page_size:], page)
 	}
+	// A file with auto_vacuum gets its pointer-map back (SQF-5).
+	if mode := store_header_value(store, "auto_vacuum"); mode != 0 {
+		laid, lay_err := sqlite_autovacuum_layout(file, w.page_size, mode == 2)
+		delete(file)
+		if lay_err.kind != .None do return nil, tables, rows, lay_err
+		return laid, tables, rows, ERROR_NONE
+	}
 	return file, tables, rows, ERROR_NONE
 }
 

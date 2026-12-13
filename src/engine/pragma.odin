@@ -217,7 +217,7 @@ pragma_columns :: proc(names: ..string) -> []string {
 // freed by sql_result_destroy.
 // PRAGMA_NAMES lists the pragmas the engine answers; pragma_list reports them.
 PRAGMA_NAMES := []string{
-	"application_id", "cache_size", "collation_list", "compile_options",
+	"application_id", "auto_vacuum", "cache_size", "collation_list", "compile_options",
 	"data_store_directory", "database_list", "data_version",
 	"encoding",
 	"foreign_key_list", "foreign_keys", "function_list", "index_info", "index_list",
@@ -241,7 +241,7 @@ PRAGMA_FUNCTIONS := []string{
 // PRAGMA_ACCEPTED are tuning knobs the engine has no equivalent for. They are
 // accepted so a tool that sets them does not fail, and a read answers neutrally.
 PRAGMA_ACCEPTED := []string{
-	"auto_vacuum", "automatic_index", "busy_timeout", "cache_spill", "cell_size_check",
+	"automatic_index", "busy_timeout", "cache_spill", "cell_size_check",
 	"checkpoint_fullfsync", "count_changes", "default_cache_size", "fullfsync",
 	"full_column_names", "hard_heap_limit", "journal_size_limit", "optimize",
 	"secure_delete", "short_column_names", "soft_heap_limit", "threads",
@@ -367,6 +367,7 @@ sql_exec_pragma :: proc(store: ^Store, body: string, locked: bool, tx: ^Tx = nil
 	if name == "user_version" || name == "application_id" {
 		return pragma_header_value(store, tx, name, argument, has_argument, session)
 	}
+	if name == "auto_vacuum" do return pragma_auto_vacuum(store, tx, argument, has_argument, session)
 	if name == "page_size" && has_argument {
 		// The page size is the whole database's, so only the host sets it
 		// (AUDIT-16 NET-6), as it alone sets synchronous and history_retention.
@@ -954,6 +955,43 @@ pragma_header_value :: proc(store: ^Store, tx: ^Tx, name, argument: string, has_
 		if commit_err := tx_commit(writer); commit_err.kind != .None do return {}, commit_err
 	}
 	return Sql_Result{kind = .Ack, message = strings.clone("ok"), commit_seq = store.commit_seq}, ERROR_NONE
+}
+
+// pragma_auto_vacuum answers the mode a SQLite file keeps (0 NONE, 1 FULL,
+// 2 INCREMENTAL), which the writer lays the file out with
+// (sqlite_autovacuum_layout). A write takes effect as SQLite's does: at once
+// on a database with no table yet, or between FULL and INCREMENTAL; turning it
+// on or off under tables waits for a VACUUM, which this engine does not do
+// yet, so it is noted nowhere and the mode stays. It was accepted and
+// answered 0 whatever the file kept (SQF-5).
+@(private)
+pragma_auto_vacuum :: proc(store: ^Store, tx: ^Tx, argument: string, has_argument: bool, session: ^Session = nil) -> (Sql_Result, Error) {
+	if !has_argument do return pragma_header_value(store, tx, "auto_vacuum", "", false, session)
+	mode: i64 = 0
+	switch strings.to_lower(argument, context.temp_allocator) {
+	case "1", "full":
+		mode = 1
+	case "2", "incremental":
+		mode = 2
+	}
+	current := store_header_value(store, "auto_vacuum")
+	if current == mode do return pragma_result([]string{"auto_vacuum"}, nil, store.commit_seq), ERROR_NONE
+	empty := true
+	{
+		sync.shared_lock(&store.mutex)
+		defer sync.shared_unlock(&store.mutex)
+		for name in store.tables {
+			if len(name) > 0 && name[0] != '_' {
+				empty = false
+				break
+			}
+		}
+	}
+	if !empty && (current == 0 || mode == 0) do return pragma_result([]string{"auto_vacuum"}, nil, store.commit_seq), ERROR_NONE
+	set, set_err := pragma_header_value(store, tx, "auto_vacuum", fmt.tprintf("%d", mode), true, session)
+	if set_err.kind != .None do return {}, set_err
+	sql_result_destroy(&set)
+	return pragma_result([]string{"auto_vacuum"}, nil, store.commit_seq), ERROR_NONE
 }
 
 // pragma_page_size_set is SQLite's rule for a new page size: it is noted for the
