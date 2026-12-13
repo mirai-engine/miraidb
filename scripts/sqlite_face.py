@@ -207,6 +207,14 @@ BLOCKS: list[list[str]] = [
         "SELECT b FROM v WHERE b = 'ABC'",
         "WITH c AS (SELECT b FROM ro) SELECT b FROM c WHERE b = 'aBc'",
     ],
+    # min() and max() compare under their argument's collation (S-13).
+    [
+        "CREATE TABLE c(n TEXT COLLATE NOCASE, b TEXT)",
+        "INSERT INTO c VALUES ('ABC', 'ABC'), ('a', 'a'), ('[', '[')",
+        "SELECT min(n), max(n), min(b), max(b), min(b COLLATE NOCASE) FROM c",
+        "SELECT max(n) FROM c GROUP BY b = b",
+        "SELECT min(n) OVER (), max(n) OVER () FROM c LIMIT 1",
+    ],
 ]
 
 RUNNER = r'''

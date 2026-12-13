@@ -1357,7 +1357,7 @@ eval_aggregate_named :: proc(ctx: ^Eval_Ctx, call: Call_Expr, name: string, buil
 			if accumulator.kind == .Null {
 				accumulator = value
 			} else {
-				order, ok := value_compare(value, accumulator)
+				order, ok := value_compare_collated(value, accumulator, aggregate_collation(&sub, call.args[0]), ctx.tx != nil ? ctx.tx.store : nil)
 				if !ok do return {}, errf(.Invalid_Type, "min() mixes incompatible types")
 				if order == .Less do accumulator = value
 			}
@@ -1365,7 +1365,7 @@ eval_aggregate_named :: proc(ctx: ^Eval_Ctx, call: Call_Expr, name: string, buil
 			if accumulator.kind == .Null {
 				accumulator = value
 			} else {
-				order, ok := value_compare(value, accumulator)
+				order, ok := value_compare_collated(value, accumulator, aggregate_collation(&sub, call.args[0]), ctx.tx != nil ? ctx.tx.store : nil)
 				if !ok do return {}, errf(.Invalid_Type, "max() mixes incompatible types")
 				if order == .Greater do accumulator = value
 			}
@@ -1419,6 +1419,15 @@ eval_aggregate_named :: proc(ctx: ^Eval_Ctx, call: Call_Expr, name: string, buil
 		return value_float(total / f64(seen)), ERROR_NONE
 	}
 	return {}, errf(.Internal, "unknown aggregate %s", name)
+}
+
+// aggregate_collation is the collation min() and max() compare their
+// argument's values with: its COLLATE, else its column's declared one.
+@(private)
+aggregate_collation :: proc(ctx: ^Eval_Ctx, arg: ^Expr) -> string {
+	if name, ok := collate_name(arg); ok do return name
+	if name, ok := column_collation(ctx, arg); ok do return name
+	return ""
 }
 
 // glob_match implements SQLite's GLOB: case sensitive, * matches any run, ?

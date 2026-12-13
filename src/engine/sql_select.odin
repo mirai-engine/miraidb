@@ -104,7 +104,8 @@ agg_stream_add :: proc(row_ctx: ^Eval_Ctx, stream: ^Agg_Stream) -> Error {
 			if acc.best.kind == .Null {
 				acc.best = value_clone(value, context.allocator)
 			} else {
-				order, comparable := value_compare(value, acc.best)
+				// Under the collation of its argument, as SQLite compares them.
+				order, comparable := value_compare_collated(value, acc.best, aggregate_collation(row_ctx, acc.call.args[0]), row_ctx.tx != nil ? row_ctx.tx.store : nil)
 				if !comparable do return errf(.Invalid_Type, "%s() mixes incompatible types", acc.name)
 				if (acc.name == "min" && order == .Less) || (acc.name == "max" && order == .Greater) {
 					value_deep_free(acc.best, context.allocator)
