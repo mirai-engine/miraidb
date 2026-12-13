@@ -8252,7 +8252,7 @@ test_mirror_survives_a_torn_commit :: proc(t: ^testing.T) {
 	// one that dies between its data pages and the header.
 	first, first_err := db.sql_execute(conn.store, "INSERT INTO t (id, v) VALUES (900, 'nine')")
 	testing.expect(t, db.error_ok(first_err))
-	testing.expect_value(t, conn.store.last_error.kind, db.Error_Kind.None)
+	testing.expect_value(t, db.store_last_error_kind(conn.store), db.Error_Kind.None)
 	db.sql_result_destroy(&first)
 	db.store_mirror_crash_before_header(conn.store)
 	second, second_err := db.sql_execute(conn.store, "INSERT INTO t (id, v) VALUES (901, 'ten')")

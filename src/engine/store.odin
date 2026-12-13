@@ -6,7 +6,6 @@ import "core:sync"
 import "core:mem"
 import "core:mem/virtual"
 import "core:strings"
-import "base:runtime"
 import "core:thread"
 import "core:time"
 
@@ -306,6 +305,9 @@ Store :: struct {
 	vfs:           ^Vfs,
 	persistent:    bool,
 	last_error:    Error,
+	// last_error_mutex guards last_error: the compactor's thread records its
+	// failures there while a commit records its own (AUDIT-14 C-6).
+	last_error_mutex: sync.Mutex,
 	// damaged is why a commit stopped halfway through applying (a page it could
 	// not read or write back): the rows in memory are then neither the old state
 	// nor the new one, so every statement is refused until the database is
@@ -658,8 +660,18 @@ store_refusal :: proc(store: ^Store) -> Error {
 // owns `err` from here on, and the message it replaces is freed.
 store_note_error :: proc(store: ^Store, err: Error) {
 	if store == nil do return
+	sync.mutex_lock(&store.last_error_mutex)
+	defer sync.mutex_unlock(&store.last_error_mutex)
 	error_free(&store.last_error)
 	store.last_error = err
+}
+
+// store_last_error_kind is the kind of the last error a background step or a
+// flush recorded, read under the lock the writers take.
+store_last_error_kind :: proc(store: ^Store) -> Error_Kind {
+	sync.mutex_lock(&store.last_error_mutex)
+	defer sync.mutex_unlock(&store.last_error_mutex)
+	return store.last_error.kind
 }
 
 // Mirror_Kept is one catalog entry as the imported file spelled it. `signature`
@@ -1113,7 +1125,10 @@ store_background_compact_step :: proc(store: ^Store) -> bool {
 
 @(private)
 store_compact_worker :: proc(data: rawptr) {
-	context = runtime.default_context()
+	// The engine's context, as every thread of it has (A6): the counted heap
+	// and the ballast an allocation the system refuses is answered from. A
+	// plain default context missed both (AUDIT-14 C-6).
+	context = oom_context()
 	store := (^Store)(data)
 	// The log, the tables and the paths were allocated with the store's
 	// allocator; a thread's default context is not that allocator. A custom
