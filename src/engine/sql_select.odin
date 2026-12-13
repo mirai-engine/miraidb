@@ -1189,6 +1189,21 @@ sql_exec_select :: proc(tx: ^Tx, stmt: Select_Stmt, params: []Value) -> (Sql_Res
 		delete(filtered)
 		return {}, errf(.Invalid_Argument, "SELECT has no projection")
 	}
+	for &group, term in group_exprs {
+		// A position behind a `*` (the parser resolves the others).
+		if literal, is_literal := group^.(Literal_Expr); is_literal && literal.value.kind == .Int {
+			position := literal.value.i
+			if position < 1 || position > i64(len(expanded)) {
+				delete(filtered)
+				return {}, errf(.Invalid_Argument, "%d%s GROUP BY term out of range - should be between 1 and %d", term + 1, ordinal_suffix(i64(term + 1)), len(expanded))
+			}
+			group = expanded[position - 1]
+		}
+		if expr_is_aggregate(group) {
+			delete(filtered)
+			return {}, errf(.Invalid_Argument, "aggregate functions are not allowed in the GROUP BY clause")
+		}
+	}
 
 	aggregate := len(stmt.group_by) > 0
 	if !aggregate {

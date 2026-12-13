@@ -152,6 +152,20 @@ BLOCKS: list[list[str]] = [
         "SELECT ix.id FROM ix WHERE d = 1 ORDER BY 1",
         "SELECT ix.id FROM ix WHERE d IN (SELECT a FROM iy) ORDER BY 1",
     ],
+    # GROUP BY n groups by the n-th column, as ORDER BY n sorts by it (S-10).
+    [
+        "CREATE TABLE w(id INTEGER PRIMARY KEY, g TEXT, v INTEGER)",
+        "INSERT INTO w(g, v) VALUES ('a', 1), ('a', 2), ('b', 2), ('b', 3), ('b', NULL)",
+        "SELECT v, count(*) FROM w GROUP BY 1 ORDER BY 1",
+        "SELECT g, count(*) FROM w GROUP BY 1 ORDER BY 1",
+        "SELECT v % 2, count(*) FROM w GROUP BY 1 ORDER BY 1",
+        "SELECT g, count(*) FROM w GROUP BY 1 HAVING count(*) > 2",
+        "SELECT * FROM w GROUP BY 2 ORDER BY 2",
+        "SELECT g, sum(v) FROM w GROUP BY 1, 2",
+        "SELECT g FROM w GROUP BY sum(v)",
+        "SELECT g FROM w GROUP BY 3",
+        "SELECT * FROM w GROUP BY 4",
+    ],
 ]
 
 RUNNER = r'''

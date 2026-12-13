@@ -755,6 +755,21 @@ group_expression_add :: proc(p: ^Parser, groups: ^[dynamic]^Expr, expr: ^Expr) -
 	return len(groups) - 1
 }
 
+// ordinal_suffix is the English ending of a position: 1st, 2nd, 3rd, 11th.
+@(private)
+ordinal_suffix :: proc(n: i64) -> string {
+	if n % 100 >= 11 && n % 100 <= 13 do return "th"
+	switch n % 10 {
+	case 1:
+		return "st"
+	case 2:
+		return "nd"
+	case 3:
+		return "rd"
+	}
+	return "th"
+}
+
 // parse_group_by reads the GROUP BY list. A plain list is one set of every
 // expression; `ROLLUP`, `CUBE` and `GROUPING SETS` add their own sets, and
 // anything beside them multiplies them: `GROUP BY a, ROLLUP(b, c)` groups by
@@ -833,6 +848,24 @@ parse_group_by :: proc(p: ^Parser, select: ^Select_Stmt) {
 		if p.err.kind != .None do return
 		for k in 0 ..< len(current) do append(&current[k], index)
 		if !p_match_punct(p, ",") do break
+	}
+	// An integer is a position in the select list, as in ORDER BY: `GROUP BY 1`
+	// groups by the first column, not by the constant 1. Behind a `*` the
+	// positions are known once the sources are (group_by_expressions).
+	starred := false
+	for item in select.projections do starred ||= item.star
+	for &group, term in groups {
+		if starred do break
+		literal, is_literal := group^.(Literal_Expr)
+		if !is_literal || literal.value.kind != .Int do continue
+		position := literal.value.i
+		if position < 1 || position > i64(len(select.projections)) {
+			p_fail(p, .Invalid_Argument, "%d%s GROUP BY term out of range - should be between 1 and %d", term + 1, ordinal_suffix(i64(term + 1)), len(select.projections))
+			return
+		}
+		item := select.projections[position - 1]
+		if item.star || item.expr == nil do continue
+		group = item.expr
 	}
 	select.group_by = groups[:]
 	if !grouping do return
