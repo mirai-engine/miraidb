@@ -598,8 +598,11 @@ store_log_path :: proc(directory: string) -> string {
 	return strings.concatenate({directory, "/log"})
 }
 
-store_close :: proc(store: ^Store) {
-	if store == nil do return
+// store_close closes the database and frees the store. Its error is the
+// final sync of the log failing: the last commits a Batched log held may not
+// be on the disk (DUR-12). The caller owns it.
+store_close :: proc(store: ^Store) -> Error {
+	if store == nil do return ERROR_NONE
 	// A release from another thread no longer reaches what is about to go.
 	memory_unregister(store)
 	store_vtab_close(store)
@@ -654,13 +657,14 @@ store_close :: proc(store: ^Store) {
 	}
 	delete(store.expr_cache)
 	stats_destroy(store)
-	log_close(&store.log)
+	close_err := log_close(&store.log)
 	db_lock_release(&store.lock)
 	error_free(&store.last_error)
 	error_free(&store.damaged)
 	// A page failure no statement answered (one of the flush above) dies here.
 	page_failure_clear()
 	free(store)
+	return close_err
 }
 
 // store_damage records that a commit stopped halfway through its apply. The

@@ -223,3 +223,25 @@ test_an_evicted_page_waits_for_its_commit_in_the_log :: proc(t: ^testing.T) {
 	defer db.store_close(reopened)
 	testing.expect_value(t, paths_store_count(reopened, "SELECT count(*) FROM t"), i64(2000))
 }
+
+// synchronous=NORMAL syncs its last commits when the database closes, and a
+// close whose sync fails says so: the error was dropped, and the program that
+// closed the database never learned its last commits may be gone (DUR-12).
+@(test)
+test_a_close_whose_sync_fails_reports_it :: proc(t: ^testing.T) {
+	memory := db.vfs_memory_new()
+	defer db.vfs_memory_destroy(memory)
+	fault := db.vfs_fault_new(memory)
+	defer db.vfs_fault_destroy(fault)
+	store, err := db.store_open("_close_sync_fault", {persistent = true, create = true, durable = true, durability = .Batched, vfs = fault})
+	if !testing.expectf(t, db.error_ok(err), "open: %s", err.message) do return
+	run_done(t, store, "CREATE TABLE t (v INT)")
+	run_done(t, store, "INSERT INTO t VALUES (1)")
+	db.vfs_fault_arm(fault, .Sync, 1)
+	close_err := db.store_close(store)
+	fired := db.vfs_fault_fired(fault)
+	db.vfs_fault_arm(fault, .None, 0)
+	defer db.error_free(&close_err)
+	testing.expect(t, fired, "the close synced the log")
+	testing.expect(t, !db.error_ok(close_err), "the close reported its failed sync")
+}

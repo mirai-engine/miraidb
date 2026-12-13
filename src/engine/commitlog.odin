@@ -442,22 +442,27 @@ log_open_memory :: proc() -> Commit_Log {
 	return log
 }
 
-log_close :: proc(log: ^Commit_Log) {
+// The sync at the close is the last of a Batched log's, which covers its
+// last commits: a failure is returned, not dropped, so the program that closes
+// the database learns those commits may be gone (DUR-12).
+log_close :: proc(log: ^Commit_Log) -> Error {
 	log_index_close(log)
 	delete(log.path)
 	log.path = ""
 	if log.memory_mode {
 		delete(log.memory)
 		log.memory_mode = false
-		return
+		return ERROR_NONE
 	}
+	sync_err := ERROR_NONE
 	if log.file != nil {
 		if log.durability != .None {
-			error_drop(log_file_sync(log.file))
+			sync_err = log_file_sync(log.file)
 		}
 		log_file_close(log.file)
 		log.file = nil
 	}
+	return sync_err
 }
 
 // log_append writes one transaction record and, when durable, waits for it to
