@@ -9662,7 +9662,8 @@ test_date_time_functions :: proc(t: ^testing.T) {
 	// Julian days put noon at the half.
 	testing.expect_value(t, scalar(t, store, "SELECT julianday('2000-01-01 12:00:00')").f, 2451545.0)
 	// Modifiers.
-	testing.expect_value(t, scalar(t, store, "SELECT date('2024-01-31', '+1 month')").s, "2024-02-29")
+	// 31 February runs over into March, as in SQLite (it was clamped to the 29th).
+	testing.expect_value(t, scalar(t, store, "SELECT date('2024-01-31', '+1 month')").s, "2024-03-02")
 	testing.expect_value(t, scalar(t, store, "SELECT date('2024-03-05', '-1 day')").s, "2024-03-04")
 	testing.expect_value(t, scalar(t, store, "SELECT datetime('2024-03-05 14:23:07', '-2 hours')").s, "2024-03-05 12:23:07")
 	testing.expect_value(t, scalar(t, store, "SELECT date('2024-03-05', 'start of month')").s, "2024-03-01")

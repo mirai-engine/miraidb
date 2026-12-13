@@ -215,6 +215,15 @@ BLOCKS: list[list[str]] = [
         "SELECT max(n) FROM c GROUP BY b = b",
         "SELECT min(n) OVER (), max(n) OVER () FROM c LIMIT 1",
     ],
+    # Dates as SQLite reads them: whole fields, a time zone, nothing after,
+    # months that run over, weekday N (S-14).
+    [
+        "SELECT time('23:59:59.9999'), date(''), date('2024-01-31', '+1 month'), date('2024-01-01', 'weekday 0'), date('2024-01-07', 'weekday 0'), date('2024-01-03', 'weekday 2')",
+        "SELECT datetime('2024-01-01T10:00:00+02:00'), datetime('2024-01-01 10:00:00Z'), datetime('2024-01-01T10:00-05:30'), datetime('2024-01-01 10:00:00.5'), date('2024-01-01xyz'), date('24-01-01'), time('5:30'), date('2024-1-01')",
+        "SELECT datetime('2024-02-29', '+1 year'), date('2023-01-31', '+1 month'), date('2024-03-31', '-1 month'), datetime('2024-01-01 12:00', '+1.5 month')",
+        "SELECT date('2024-01-01 '), date(' 2024-01-01'), datetime('2024-01-01  10:00'), time('10:00:60'), date('2024-13-01'), datetime('2024-01-01T10:00:00.123+01:00')",
+        "SELECT date('2024-01-01', ' +1 day'), date('2024-01-01', '+1 day '), date('2024-01-01', '+1 days'), date('2024-01-01', 'start of month '), date('2024-01-01', '+1 dayx'), date('2024-01-01', '+1   day'), datetime('2024-01-01', '+90 minutes'), datetime('2024-01-01', '-1.5 hours')",
+    ],
 ]
 
 RUNNER = r'''

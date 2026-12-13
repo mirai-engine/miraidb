@@ -38,19 +38,21 @@ db_time_parse :: proc(args: []Value, now_us: i64) -> (Db_Time, bool) {
 	unix := false
 	for modifier in modifiers {
 		if modifier.kind != .String do continue
-		if strings.equal_fold(strings.trim_space(modifier.s), "unixepoch") do unix = true
+		if strings.equal_fold(modifier.s, "unixepoch") do unix = true
 	}
 	moment: Db_Time
 	parsed := false
 	#partial switch input.kind {
 	case .String:
-		text := strings.trim_space(input.s)
+		// A date may end in spaces but not start with them, as SQLite reads it;
+		// a number may have them on both sides.
+		text := strings.trim_right_space(input.s)
 		if strings.equal_fold(text, "now") {
 			moment = db_time_now(now_us)
 			parsed = true
 		} else if db_time_parse_text(text, &moment) {
 			parsed = true
-		} else if number, is_number := strconv.parse_f64(text); is_number {
+		} else if number, is_number := strconv.parse_f64(strings.trim_space(text)); is_number {
 			// A text that is a number is that number, as SQLite reads it: a
 			// Julian day, or seconds with 'unixepoch'.
 			moment = Db_Time{jd = unix ? JD_UNIX_EPOCH + number / SECONDS_PER_DAY : number}
@@ -70,14 +72,18 @@ db_time_parse :: proc(args: []Value, now_us: i64) -> (Db_Time, bool) {
 	if !parsed do return {}, false
 	for modifier in modifiers {
 		if modifier.kind != .String do continue
-		if !db_time_apply_modifier(&moment, strings.trim_space(modifier.s)) do return {}, false
+		// A modifier is read as written: SQLite refuses ' +1 day'.
+		if !db_time_apply_modifier(&moment, modifier.s) do return {}, false
 	}
 	return moment, true
 }
 
 // db_time_parse_text reads 'YYYY-MM-DD', 'YYYY-MM-DD HH:MM[:SS[.fff]]',
-// 'HH:MM[:SS]' (anchored at 2000-01-01, as SQLite does) and the 'T' separator.
+// 'HH:MM[:SS]' (anchored at 2000-01-01, as SQLite does) and the 'T' separator,
+// each field with exactly its digits, then a time zone ('Z' or '±HH:MM'), as
+// SQLite reads them; anything after that but spaces makes the text no time.
 db_time_parse_text :: proc(text: string, out: ^Db_Time) -> bool {
+	if len(text) == 0 do return false
 	year := 2000
 	month := 1
 	day := 1
@@ -97,7 +103,7 @@ db_time_parse_text :: proc(text: string, out: ^Db_Time) -> bool {
 			index^ += 1
 			read += 1
 		}
-		return value, read > 0
+		return value, read == digits
 	}
 
 	// A leading '-' belongs to a negative year; otherwise the date comes first.
@@ -106,8 +112,8 @@ db_time_parse_text :: proc(text: string, out: ^Db_Time) -> bool {
 		negative_year = true
 		index += 1
 	}
-	if value, ok := read_number(text, &index, 4); ok {
-		if index < len(text) && text[index] == '-' {
+	if value, ok := read_number(text, &index, 4); ok || index > 0 {
+		if ok && index < len(text) && text[index] == '-' {
 			year = negative_year ? -value : value
 			index += 1
 			m, m_ok := read_number(text, &index, 2)
@@ -118,8 +124,15 @@ db_time_parse_text :: proc(text: string, out: ^Db_Time) -> bool {
 			d, d_ok := read_number(text, &index, 2)
 			if !d_ok do return false
 			day = d
-			if index < len(text) && (text[index] == ' ' || text[index] == 'T') do index += 1
-			else do index = len(text)
+			// The time follows after spaces or a 'T'; a date may end there.
+			at := index
+			for at < len(text) && text[at] == ' ' do at += 1
+			if at < len(text) && text[at] == 'T' && at == index do at += 1
+			if at < len(text) && text[at] >= '0' && text[at] <= '9' && at > index {
+				index = at
+			} else {
+				for index < len(text) && text[index] == ' ' do index += 1
+			}
 		} else {
 			// Not a date: the leading digits were the hour of a time-only input.
 			index = 0
@@ -140,7 +153,7 @@ db_time_parse_text :: proc(text: string, out: ^Db_Time) -> bool {
 			s, s_ok := read_number(text, &index, 2)
 			if !s_ok do return false
 			second = s
-			if index < len(text) && text[index] == '.' {
+			if index + 1 < len(text) && text[index] == '.' && text[index + 1] >= '0' && text[index + 1] <= '9' {
 				index += 1
 				scale := f64(0.1)
 				for index < len(text) && text[index] >= '0' && text[index] <= '9' {
@@ -148,10 +161,30 @@ db_time_parse_text :: proc(text: string, out: ^Db_Time) -> bool {
 					scale /= 10
 					index += 1
 				}
+				// SQLite keeps at most 999 ms of a second, so 23:59:59.9999 is not
+				// the next day.
+				if fraction > 0.999 do fraction = 0.999
 			}
 		}
+		// A time zone: 'Z', or an offset the time is that far ahead of UTC.
+		for index < len(text) && text[index] == ' ' do index += 1
+		if index < len(text) && (text[index] == 'Z' || text[index] == 'z') {
+			index += 1
+		} else if index < len(text) && (text[index] == '+' || text[index] == '-') {
+			east := text[index] == '+'
+			index += 1
+			zone_hour, zone_hour_ok := read_number(text, &index, 2)
+			if !zone_hour_ok || index >= len(text) || text[index] != ':' do return false
+			index += 1
+			zone_minute, zone_minute_ok := read_number(text, &index, 2)
+			if !zone_minute_ok || zone_hour > 14 || zone_minute > 59 do return false
+			offset := zone_hour * 60 + zone_minute
+			minute += east ? -offset : offset
+		}
+		for index < len(text) && text[index] == ' ' do index += 1
+		if index != len(text) do return false
 	}
-	if month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 60 {
+	if month < 1 || month > 12 || day < 1 || day > 31 || hour > 24 || second > 59 {
 		return false
 	}
 	days := db_days_from_civil(year, month, day)
@@ -169,7 +202,7 @@ db_time_apply_modifier :: proc(moment: ^Db_Time, modifier: string) -> bool {
 		return true
 	}
 	if strings.has_prefix(lower, "start of ") {
-		kind := strings.trim_space(lower[len("start of "):])
+		kind := lower[len("start of "):]
 		year, month, day, hour, minute, second := db_time_civil(moment^)
 		switch {
 		case kind == "day":
@@ -184,7 +217,19 @@ db_time_apply_modifier :: proc(moment: ^Db_Time, modifier: string) -> bool {
 		moment.jd = db_time_from_civil(year, month, day, hour, minute, second, 0)
 		return true
 	}
-	trimmed := strings.trim_space(lower)
+	// 'weekday N' moves forward to the next day that is weekday N (0 is
+	// Sunday), or stays on a day that already is.
+	if strings.has_prefix(lower, "weekday ") {
+		wanted, wanted_ok := parse_time_number(strings.trim_space(lower[len("weekday "):]))
+		if !wanted_ok || wanted != math.floor(wanted) || wanted > 6 do return false
+		days, day_ms := db_time_split(moment^)
+		// 1970-01-01 was a Thursday.
+		weekday := (days + 4) %% 7
+		step := (i64(wanted) - weekday + 7) %% 7
+		moment.jd = db_time_from_days(days + step, day_ms)
+		return true
+	}
+	trimmed := lower
 	sign := f64(1)
 	if len(trimmed) > 0 && (trimmed[0] == '+' || trimmed[0] == '-') {
 		if trimmed[0] == '-' do sign = -1
@@ -193,32 +238,38 @@ db_time_apply_modifier :: proc(moment: ^Db_Time, modifier: string) -> bool {
 	space := strings.index_byte(trimmed, ' ')
 	if space < 0 do return false
 	number_text := trimmed[:space]
-	unit := strings.trim_space(trimmed[space:])
+	unit := strings.trim_left_space(trimmed[space:])
+	// The unit is one word, singular or plural, and nothing after it.
+	if len(unit) > 0 && unit[len(unit) - 1] == 's' do unit = unit[:len(unit) - 1]
 	amount := f64(0)
 	value, ok := parse_time_number(number_text)
 	if !ok do return false
 	amount = value * sign
 	switch {
-	case strings.has_prefix(unit, "day"):
+	case unit == "day":
 		moment.jd += amount
-	case strings.has_prefix(unit, "hour"):
+	case unit == "hour":
 		moment.jd += amount / 24
-	case strings.has_prefix(unit, "minute"):
+	case unit == "minute":
 		moment.jd += amount / (24 * 60)
-	case strings.has_prefix(unit, "second"):
+	case unit == "second":
 		moment.jd += amount / SECONDS_PER_DAY
-	case strings.has_prefix(unit, "month"):
-		year, month, day, hour, minute, second := db_time_civil(moment^)
+	case unit == "month":
+		year, month, day, _, _, _ := db_time_civil(moment^)
+		_, day_ms := db_time_split(moment^)
 		total := (year * 12 + (month - 1)) + int(amount)
 		year = int(math.floor(f64(total) / 12))
 		month = total - year * 12 + 1
-		// A month step clamps the day: 31 January plus one month is 29 February.
-		if day > db_days_in_month(year, month) do day = db_days_in_month(year, month)
-		moment.jd = db_time_from_civil(year, month, day, hour, minute, second, 0)
-	case strings.has_prefix(unit, "year"):
-		year, month, day, hour, minute, second := db_time_civil(moment^)
+		// A day the month does not have runs over into the next, as in SQLite:
+		// 31 January plus one month is 2 March in a leap year.
+		moment.jd = db_time_from_days(db_days_from_civil(year, month, 1) + i64(day - 1), day_ms)
+		// The fraction of a month is added as days, as SQLite adds it.
+		moment.jd += (amount - f64(int(amount))) * 30
+	case unit == "year":
+		year, month, day, _, _, _ := db_time_civil(moment^)
+		_, day_ms := db_time_split(moment^)
 		year += int(amount)
-		moment.jd = db_time_from_civil(year, month, day, hour, minute, second, 0)
+		moment.jd = db_time_from_days(db_days_from_civil(year, month, 1) + i64(day - 1), day_ms)
 	case:
 		return false
 	}
@@ -284,6 +335,12 @@ db_time_split :: proc(t: Db_Time) -> (days: i64, day_ms: i64) {
 	if unix_ms % 86_400_000 < 0 do days -= 1
 	day_ms = unix_ms - days * 86_400_000
 	return
+}
+
+// db_time_from_days is the instant `day_ms` milliseconds into the day `days`
+// after 1970-01-01.
+db_time_from_days :: proc(days: i64, day_ms: i64) -> f64 {
+	return f64(days) + JD_UNIX_EPOCH + f64(day_ms) / 86_400_000
 }
 
 db_time_from_civil :: proc(year, month, day, hour, minute, second: int, millisecond: int) -> f64 {
