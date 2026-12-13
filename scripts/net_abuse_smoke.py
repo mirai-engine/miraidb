@@ -27,6 +27,7 @@ import zlib
 
 from binpath import binary_path
 from broker_smoke import (
+    WIRE_RESULT,
     free_port,
     query_message,
     read_pg_message,
@@ -142,6 +143,40 @@ def healthy(server: subprocess.Popen, port: int) -> bool:
 
 def pg_message(kind: bytes, body: bytes) -> bytes:
     return kind + struct.pack("!i", 4 + len(body)) + body
+
+
+def frame(payload: bytes, opcode: int = 2, fin: bool = True, masked: bool = True, rsv: int = 0) -> bytes:
+    """One client frame, of any length, with the header bits a test asks for."""
+    head = bytes([(0x80 if fin else 0) | rsv | opcode])
+    bit = 0x80 if masked else 0
+    if len(payload) < 126:
+        head += bytes([bit | len(payload)])
+    elif len(payload) < 65536:
+        head += bytes([bit | 126]) + struct.pack(">H", len(payload))
+    else:
+        head += bytes([bit | 127]) + struct.pack(">Q", len(payload))
+    if not masked:
+        return head + payload
+    mask = b"\x11\x22\x33\x44"
+    return head + mask + bytes(byte ^ mask[i % 4] for i, byte in enumerate(payload))
+
+
+def ws_answer(connection: socket.socket, pending: bytes, timeout: float = 5.0) -> bytes | None:
+    """The payload of the next frame the server sends, or None once it closed."""
+    try:
+        frames, _ = ws_read_frames(connection, pending, 1, timeout)
+        return frames[0][1]
+    except (AssertionError, OSError):
+        return None
+
+
+def is_result(payload: bytes | None) -> bool:
+    return payload is not None and len(payload) >= 4 and struct.unpack_from("<I", payload)[0] == WIRE_RESULT
+
+
+def http_post(path: str, body: bytes, extra: bytes = b"") -> bytes:
+    return (b"POST " + path.encode() + b" HTTP/1.1\r\nHost: x\r\nContent-Length: "
+            + str(len(body)).encode() + b"\r\n" + extra + b"\r\n" + body)
 
 
 def main() -> int:
@@ -268,6 +303,43 @@ def main() -> int:
         check(f"a {len(bomb) // 1024} KB body that inflates to 60 MB is refused", answer.startswith(b"HTTP/1.1 413"), answer[:40])
         check("the refused body did not grow the server", grown < 24, f"+{grown:.0f} MiB")
         check("the server is up after the zlib body", healthy(server, port))
+    finally:
+        stop(server)
+
+    # --- Requests and frames up to their declared caps (NET-13, NET-18). ----
+    server, port, _ = start("framing")
+    try:
+        big = query_message("SELECT length('" + "q" * 900_000 + "')")
+        answer = raw(port, http_post("/query", big), 10)
+        check("a 900 KB request (the cap is 1 MiB) is answered", answer.startswith(b"HTTP/1.1 200"), answer[:40])
+        connection, pending = ws_open(port)
+        connection.sendall(frame(query_message("SELECT length('" + "a" * 100_000 + "')")))
+        check("a 100 KB WebSocket frame (the cap is 1 MiB) is answered", is_result(ws_answer(connection, pending)))
+        connection.close()
+        upgrade = (f"GET /wire HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                   "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n").encode()
+        sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+        sock.sendall(upgrade + frame(query_message("SELECT 42")))
+        head = b""
+        while b"\r\n\r\n" not in head:
+            head += sock.recv(4096)
+        check("a frame sent in the same segment as the upgrade is answered",
+              is_result(ws_answer(sock, head.split(b"\r\n\r\n", 1)[1])))
+        sock.close()
+        body = query_message("SELECT 1")
+        twice = (b"POST /query HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: "
+                 + str(len(body)).encode() + b"\r\n\r\n" + body)
+        answer = raw(port, twice)
+        check("two Content-Length headers are refused", answer.startswith(b"HTTP/1.1 400"), answer[:40])
+        chunked = (b"POST /query HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"
+                   + hex(len(body))[2:].encode() + b"\r\n" + body + b"\r\n0\r\n\r\n")
+        answer = raw(port, chunked)
+        check("a chunked body is refused, not read as no body", answer.startswith(b"HTTP/1.1 400"), answer[:40])
+        started = time.time()
+        answer = raw(port, b"GET /health HTTP/1.1\r\nX: " + b"a" * 70_000, 10)
+        check("a header that passes its cap without ending is refused at once",
+              answer.startswith(b"HTTP/1.1 413") and time.time() - started < 5, answer[:40])
+        check("the server is up after the framing checks", healthy(server, port))
     finally:
         stop(server)
 

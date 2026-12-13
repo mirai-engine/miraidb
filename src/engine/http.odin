@@ -46,6 +46,11 @@ http_parse_request_within :: proc(
 ) -> (request: Http_Request, consumed: int, err: Error) {
 	header_end := strings.index(string(data), "\r\n\r\n")
 	if header_end < 0 {
+		// A header that has not ended within the limit never will: the caller
+		// would read on without bound.
+		if max_header > 0 && len(data) > max_header {
+			return {}, 0, errf(.Quota_Exceeded, "HTTP header is more than the %d byte limit", max_header)
+		}
 		return {}, 0, errf(.Incomplete, "incomplete HTTP request")
 	}
 	if max_header > 0 && header_end + 4 > max_header {
@@ -71,10 +76,17 @@ http_parse_request_within :: proc(
 	request.path = strings.clone(parts[1])
 
 	content_length := 0
+	has_length := false
 	for line, i in lines {
 		if i == 0 do continue
 		lower := strings.to_lower(line)
 		defer delete(lower)
+		// A body this parser cannot frame is refused rather than read as no body:
+		// the chunks would then be taken for the next request.
+		if strings.has_prefix(lower, "transfer-encoding:") {
+			http_request_destroy(&request)
+			return {}, 0, errf(.Invalid_Argument, "Transfer-Encoding is not supported: send a Content-Length")
+		}
 		if strings.has_prefix(lower, "accept-encoding:") {
 			if strings.contains(lower, "zlib") do request.accepts_zlib = true
 			continue
@@ -85,6 +97,12 @@ http_parse_request_within :: proc(
 			continue
 		}
 		if !strings.has_prefix(lower, "content-length:") do continue
+		// Two lengths were added digit by digit into one (AUDIT-16 NET-18).
+		if has_length {
+			http_request_destroy(&request)
+			return {}, 0, errf(.Invalid_Argument, "more than one Content-Length")
+		}
+		has_length = true
 		value := strings.trim_space(line[len("content-length:"):])
 		for c in value {
 			if c < '0' || c > '9' {

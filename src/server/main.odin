@@ -446,10 +446,15 @@ serve :: proc(connection: ^Connection) {
 		db.host_client_disconnect(host, owner)
 		statement_end(connection.port)
 	}
-	buffer: [64 * 1024]u8
-	n, recv_err := recv_bounded(connection, buffer[:])
+	// What has arrived grows by reads up to the caps the parser checks: a fixed
+	// 64 KiB buffer cut off a request the limits allowed (AUDIT-16 NET-13).
+	data := make([dynamic]u8, 0, 64 * 1024)
+	defer delete(data)
+	chunk: [64 * 1024]u8
+	n, recv_err := recv_bounded(connection, chunk[:])
 	if recv_err != nil || n <= 0 do return
-	if db.pg_is_startup(buffer[:n]) {
+	append(&data, ..chunk[:n])
+	if db.pg_is_startup(data[:]) {
 		// A startup that begins with an SSLRequest is a question, not a session:
 		// the answer is one byte, 'S' to continue with TLS or 'N' to continue in
 		// the clear. Answering the authentication request instead desynchronises
@@ -457,14 +462,16 @@ serve :: proc(connection: ^Connection) {
 		// connect at all without sslmode=disable. This server has no TLS, so the
 		// answer is N and the loop waits for the real startup that follows.
 		for {
-			probe, probe_ok := db.pg_parse_startup(buffer[:n])
+			probe, probe_ok := db.pg_parse_startup(data[:])
 			if !probe_ok || !probe.ssl_request do break
 			refusal := []u8{'N'}
 			_ = send(connection, refusal[:])
-			n, recv_err = recv_bounded(connection, buffer[:])
+			n, recv_err = recv_bounded(connection, chunk[:])
 			if recv_err != nil || n <= 0 do return
+			clear(&data)
+			append(&data, ..chunk[:n])
 		}
-		if db.pg_is_startup(buffer[:n]) {
+		if db.pg_is_startup(data[:]) {
 			serve_postgres(connection)
 			return
 		}
@@ -480,20 +487,20 @@ serve :: proc(connection: ^Connection) {
 	// client then read the reset instead of the 401 (the body comes after the
 	// headers, often in a segment of its own).
 	token_refused := false
-	if token, has_token := db.http_bearer_token(buffer[:n]); has_token {
+	if token, has_token := db.http_bearer_token(data[:]); has_token {
 		statement_begin(connection.port)
 		identity, proved = db.host_authenticate(host, token)
 		statement_end(connection.port)
 		if !proved {
-			if db.ws_is_upgrade(buffer[:n]) {
+			if db.ws_is_upgrade(data[:]) {
 				refuse_unauthorized(connection, "invalid or expired token")
 				return
 			}
 			token_refused = true
 		}
 	}
-	if db.ws_is_upgrade(buffer[:n]) {
-		if handshake, ok := db.ws_handshake(buffer[:n]); ok {
+	if db.ws_is_upgrade(data[:]) {
+		if handshake, ok := db.ws_handshake(data[:]); ok {
 			defer delete(handshake)
 			_ = send(connection, handshake)
 			// A connection that proved a token runs as its identity (A5).
@@ -504,7 +511,11 @@ serve :: proc(connection: ^Connection) {
 			// has nothing left to prove: on a closed server, its AUTH ends the
 			// deadline (serve_frames).
 			if proved || !connection.port.closed do connection_proved(connection)
-			serve_frames(connection, proved)
+			// Frames the client sent right behind its upgrade are the first ones:
+			// they were dropped with the upgrade's buffer.
+			upgrade_end := strings.index(string(data[:]), "\r\n\r\n")
+			early := upgrade_end >= 0 ? data[upgrade_end + 4:] : data[len(data):]
+			serve_frames(connection, proved, early)
 			return
 		}
 	}
@@ -516,7 +527,7 @@ serve :: proc(connection: ^Connection) {
 	used := 0
 	for {
 		request, used, parse_err = db.http_parse_request_within(
-			buffer[:n],
+			data[:],
 			host.max_header_bytes,
 			host.max_request_bytes,
 		)
@@ -532,12 +543,14 @@ serve :: proc(connection: ^Connection) {
 			delete(body)
 			_ = send(connection, response)
 			delete(response)
+			linger_close(connection)
 			return
 		}
-		if n >= len(buffer) do return
-		read, more_err := recv_bounded(connection, buffer[n:])
+		// The parser refuses a header or a body past its limit, so what is read
+		// here stays within them.
+		read, more_err := recv_bounded(connection, chunk[:])
 		if more_err != nil || read <= 0 do return
-		n += read
+		append(&data, ..chunk[:read])
 	}
 	_ = used
 	if token_refused {
@@ -805,33 +818,34 @@ policy_send :: proc(connection: ^Connection, bytes: []u8) -> bool {
 }
 
 @(private)
-serve_frames :: proc(connection: ^Connection, proved: bool) {
+serve_frames :: proc(connection: ^Connection, proved: bool, early: []u8) {
 	host := connection.port.host
 	owner := connection.owner
 	// On a closed server a WebSocket that did not bring a token on its upgrade
 	// sends AUTH first; anything else is answered with an error until it does.
 	proved := proved
-	buffer: [64 * 1024]u8
 	// A read may carry several frames, or the first half of one: the loop keeps
-	// the bytes it has not used and reads again until a whole frame is here.
-	held := 0
+	// the bytes it has not used and reads again until a whole frame is here. The
+	// buffer grows up to a frame the limit allows; a fixed 64 KiB one closed the
+	// connection on a frame of 100 KB (AUDIT-16 NET-13).
+	buffer := make([dynamic]u8, 0, 64 * 1024)
+	defer delete(buffer)
+	append(&buffer, ..early)
+	chunk: [64 * 1024]u8
 	for {
 		payload, consumed, opcode, frame_err := db.ws_read_frame_within(
-			buffer[:held],
+			buffer[:],
 			host.max_frame_bytes,
 		)
 		if frame_err.kind == .Incomplete {
-			if held >= len(buffer) do return
-			n, recv_err := recv_bounded(connection, buffer[held:])
+			n, recv_err := recv_bounded(connection, chunk[:])
 			if recv_err != nil || n <= 0 do return
-			held += n
+			append(&buffer, ..chunk[:n])
 			continue
 		}
 		if !db.error_ok(frame_err) do return
 		// Keep what followed this frame for the next turn of the loop.
-		tail := buffer[consumed:held]
-		copy(buffer[:], tail)
-		held -= consumed
+		remove_range(&buffer, 0, consumed)
 		if opcode == 8 {
 			delete(payload)
 			return
@@ -865,11 +879,29 @@ serve_frames :: proc(connection: ^Connection, proved: bool) {
 		free_all(context.temp_allocator)
 		// A fresh connection delivers nothing until it is asked; block here when
 		// the buffer is empty rather than spinning on an empty read.
-		if held == 0 {
-			n, recv_err := recv_bounded(connection, buffer[0:])
+		if len(buffer) == 0 {
+			n, recv_err := recv_bounded(connection, chunk[:])
 			if recv_err != nil || n <= 0 do return
-			held = n
+			append(&buffer, ..chunk[:n])
 		}
+	}
+}
+
+// linger_close ends a connection whose request was refused before it was read
+// whole: it stops sending and reads what the client still sends, for a short
+// while. Closing with bytes unread makes the system reset the connection, and
+// the client then reads the reset instead of the answer.
+@(private)
+linger_close :: proc(connection: ^Connection) {
+	_ = net.shutdown(connection.socket, .Send)
+	net.set_option(connection.socket, .Receive_Timeout, 200 * time.Millisecond)
+	started := time.tick_now()
+	drained := 0
+	scratch: [16 * 1024]u8
+	for drained < 4 << 20 && time.tick_since(started) < 2 * time.Second {
+		n, err := net.recv(connection.socket, scratch[:])
+		if err != nil || n <= 0 do break
+		drained += n
 	}
 }
 

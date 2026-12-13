@@ -39,3 +39,23 @@ test_a_zlib_body_inflates_within_the_request_limit :: proc(t: ^testing.T) {
 	defer delete(response)
 	testing.expectf(t, strings.has_prefix(string(response), "HTTP/1.1 413"), "response: %s", string(response[:min(len(response), 60)]))
 }
+
+// The parser refuses what it cannot frame: two Content-Length headers were
+// added into one (AUDIT-16 NET-18), a chunked body was read as no body, and a
+// header with no end was waited for without bound.
+@(test)
+test_http_requests_the_parser_cannot_frame_are_refused :: proc(t: ^testing.T) {
+	refused :: proc(t: ^testing.T, text: string, kind: db.Error_Kind, location := #caller_location) {
+		request, _, err := db.http_parse_request_within(transmute([]u8)text, 16 * 1024, 1 << 20)
+		defer db.http_request_destroy(&request)
+		defer db.error_free(&err)
+		testing.expectf(t, err.kind == kind, "%q: got %v", text[:min(len(text), 50)], err.kind, loc = location)
+	}
+	refused(t, "POST /query HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\nabc", .Invalid_Argument)
+	refused(t, "POST /query HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n", .Invalid_Argument)
+	endless := strings.concatenate({"GET /health HTTP/1.1\r\nX: ", strings.repeat("a", 20_000, context.temp_allocator)})
+	defer delete(endless)
+	refused(t, endless, .Quota_Exceeded)
+	refused(t, "GET /health HTTP/1.1\r\nX: aaaa", .Incomplete)
+	refused(t, "POST /query HTTP/1.1\r\nContent-Length: 3\r\n\r\nabc", .None)
+}
