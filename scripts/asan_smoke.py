@@ -91,6 +91,10 @@ EXTRA = [
 ]
 
 
+# ASAN_EXIT is the exit code the sanitizer is told to end a process with.
+ASAN_EXIT = 86
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--odin", default=os.environ.get("ODIN", "odin"))
@@ -109,7 +113,10 @@ def main() -> int:
         return 1
 
     env = dict(os.environ)
-    env["ASAN_OPTIONS"] = "windows_hook_rtl_allocators=true:halt_on_error=1"
+    # The sanitizer's own exit code, so its finding is told from a statement
+    # that failed (1): the text alone was checked, and a run that died some
+    # other way passed (AUDIT-16 QA-1).
+    env["ASAN_OPTIONS"] = f"windows_hook_rtl_allocators=true:halt_on_error=1:exitcode={ASAN_EXIT}"
     shutil.rmtree(WORK, ignore_errors=True)
     os.makedirs(WORK)
     database = os.path.join(WORK, "db")
@@ -127,12 +134,12 @@ def main() -> int:
     reports = []
     for statement in statements:
         done = launch([binary, "sql", database, statement], env)
-        if "AddressSanitizer" in done.stderr:
-            reports.append(f"{statement}\n{done.stderr[:4000]}")
+        if "AddressSanitizer" in done.stderr or done.returncode not in (0, 1):
+            reports.append(f"{statement}\nexit {done.returncode}\n{done.stderr[:4000]}")
     for command in (["check", database], ["compact", database], ["check", database]):
         done = launch([binary, *command], env)
-        if "AddressSanitizer" in done.stderr:
-            reports.append(f"{' '.join(command)}\n{done.stderr[:4000]}")
+        if "AddressSanitizer" in done.stderr or done.returncode not in (0, 1):
+            reports.append(f"{' '.join(command)}\nexit {done.returncode}\n{done.stderr[:4000]}")
     shutil.rmtree(WORK, ignore_errors=True)
 
     if reports:
