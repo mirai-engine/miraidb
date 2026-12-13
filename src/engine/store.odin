@@ -456,6 +456,14 @@ store_open :: proc(path: string, options: Store_Options) -> (^Store, Error) {
 			free(store)
 			return nil, errf(.Io, "cannot create %s: %v", open_path, mkdir_err)
 		}
+		// The new directory is a name in its parent, durable once the parent is
+		// synced (AUDIT-14 D-4); the log inside syncs the directory itself.
+		if settings.durable {
+			if dir_err := vfs_sync_parent(nil, open_path); dir_err.kind != .None {
+				free(store)
+				return nil, dir_err
+			}
+		}
 	}
 	// The directory is owned from here on. A second process that finds it held is
 	// refused with the owner's pid instead of appending to a log it does not own.

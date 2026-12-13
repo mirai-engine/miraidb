@@ -524,7 +524,8 @@ vfs_quota_destroy :: proc(vfs: ^Vfs) {
 // vfs_sync_parent syncs the directory that holds `path`, on `vfs` or the OS.
 vfs_sync_parent :: proc(vfs: ^Vfs, path: string) -> Error {
 	fs := vfs == nil ? vfs_os() : vfs
-	return fs.ops.sync_dir(fs, vfs_parent(path))
+	// "db/" names db, whose parent is what holds its name.
+	return fs.ops.sync_dir(fs, vfs_parent(strings.trim_right(path, "/\\")))
 }
 
 // vfs_parent is the directory part of a path: what precedes its last
