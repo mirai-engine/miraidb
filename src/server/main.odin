@@ -22,7 +22,8 @@ Usage:
   miraidb-server <database> --issue-token=IDENTITY [--token-ttl-seconds=N]
 
 A server with credentials is closed: when it has a PostgreSQL password, when its
-database has issued a token, or with --closed, a client that does not prove who
+database has issued a token or signed a JWT (it has a token key), or with
+--closed, a client that does not prove who
 it is gets nothing but GET /health. An HTTP request carries a bearer token
 ("Authorization: Bearer mt_..."), a WebSocket sends it on the upgrade or in an
 AUTH message before anything else, and a PostgreSQL client answers SCRAM. A
@@ -181,7 +182,9 @@ main :: proc() {
 	// Credentials close the server: a client that does not prove who it is gets
 	// refused. Without them every client may do everything, which is worth
 	// saying where the operator reads.
-	server.closed = closed || len(server.pg_password) > 0 || db.store_has_tokens(store, time.now()._nsec / 1000)
+	// Any credential closes it, a JWT key too: a database that only signs JWTs
+	// has no _token rows and started open (AUDIT-16 NET-15).
+	server.closed = closed || len(server.pg_password) > 0 || db.store_has_tokens(store, time.now()._nsec / 1000) || db.store_has_token_key(store)
 	if !server.closed {
 		reach := any_interface ? "every network this machine is on" : "this machine"
 		fmt.eprintfln(

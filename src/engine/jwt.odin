@@ -2,7 +2,9 @@ package engine
 
 import "core:crypto"
 import "core:crypto/hmac"
+import "core:encoding/json"
 import "core:fmt"
+import "core:math"
 import "core:strings"
 
 // HS256 JWTs signed with the server token key. A JWT is
@@ -78,39 +80,49 @@ b64url_decode :: proc(text: string) -> ([]u8, bool) {
 	return out[:], true
 }
 
+// jwt_object decodes one part of a JWT as a JSON object. The claims used to be
+// found by searching the text: a "sub" inside a nested object won, an exp past
+// what an i64 holds wrapped, and the header was never read (AUDIT-16 NET-16).
 @(private)
-jwt_string_claim :: proc(claims: string, name: string) -> string {
-	needle := strings.concatenate({`"`, name, `"`})
-	defer delete(needle)
-	at := strings.index(claims, needle)
-	if at < 0 do return ""
-	pos := at + len(needle)
-	for pos < len(claims) && (claims[pos] == ' ' || claims[pos] == ':') do pos += 1
-	if pos >= len(claims) || claims[pos] != '"' do return ""
-	pos += 1
-	start := pos
-	for pos < len(claims) && claims[pos] != '"' do pos += 1
-	if pos >= len(claims) do return ""
-	return claims[start:pos]
+jwt_object :: proc(part: string) -> (json.Object, bool) {
+	decoded, ok := b64url_decode(part)
+	if !ok do return nil, false
+	value, err := json.parse_string(string(decoded), .JSON, false, context.temp_allocator)
+	if err != nil do return nil, false
+	object, is_object := value.(json.Object)
+	return object, is_object
 }
 
+// jwt_string_claim answers a top-level string claim.
 @(private)
-jwt_number_claim :: proc(claims: string, name: string) -> (i64, bool) {
-	needle := strings.concatenate({`"`, name, `"`})
-	defer delete(needle)
-	at := strings.index(claims, needle)
-	if at < 0 do return 0, false
-	pos := at + len(needle)
-	for pos < len(claims) && (claims[pos] == ' ' || claims[pos] == ':') do pos += 1
-	value := i64(0)
-	digits := 0
-	for pos < len(claims) && claims[pos] >= '0' && claims[pos] <= '9' {
-		value = value * 10 + i64(claims[pos] - '0')
-		pos += 1
-		digits += 1
-	}
-	return value, digits > 0
+jwt_string_claim :: proc(claims: json.Object, name: string) -> (string, bool) {
+	value, found := claims[name]
+	if !found do return "", false
+	text, is_text := value.(json.String)
+	return string(text), is_text
 }
+
+// jwt_time_claim answers a NumericDate claim in whole seconds. A claim that is
+// there but is not a number, or is past any date a clock could reach, makes
+// the token invalid rather than absent.
+@(private)
+jwt_time_claim :: proc(claims: json.Object, name: string) -> (seconds: i64, present: bool, valid: bool) {
+	value, found := claims[name]
+	if !found do return 0, false, true
+	#partial switch number in value {
+	case json.Float:
+		if !(abs(number) < JWT_MAX_SECONDS) do return 0, true, false
+		return i64(math.floor(number)), true, true
+	case json.Integer:
+		if number <= -JWT_MAX_SECONDS || number >= JWT_MAX_SECONDS do return 0, true, false
+		return i64(number), true, true
+	}
+	return 0, true, false
+}
+
+// JWT_MAX_SECONDS bounds a NumericDate: a hundred thousand years, far past any
+// real expiry and far from where seconds stop fitting in an i64 of microseconds.
+JWT_MAX_SECONDS :: 3_200_000_000_000
 
 identity_from_hex :: proc(text: string) -> (Identity, bool) {
 	if len(text) != 64 do return Identity{}, false
@@ -132,7 +144,8 @@ jwt_identity :: proc(host: ^Host, token: string) -> (Identity, bool) {
 jwt_identity_store :: proc(store: ^Store, token: string, now_us: i64) -> (Identity, bool) {
 	// The key first, in the store's own memory; everything the check decodes
 	// after it is temporary (each decoded part used to stay in the heap).
-	key := store_token_key(store)
+	key := store_token_key_existing(store)
+	if key == nil do return Identity{}, false
 	context.allocator = context.temp_allocator
 	first := strings.index(token, ".")
 	if first < 0 do return Identity{}, false
@@ -151,21 +164,27 @@ jwt_identity_store :: proc(store: ^Store, token: string, now_us: i64) -> (Identi
 		return Identity{}, false
 	}
 
-	payload, decoded := b64url_decode(token[first + 1:second])
-	if !decoded do return Identity{}, false
-	claims := string(payload)
-	subject := jwt_string_claim(claims, "sub")
-	if len(subject) == 0 do return Identity{}, false
+	// The header says how the token was signed: only HS256 is checked here, and
+	// a header that asks for more than this code understands is not trusted.
+	header, header_ok := jwt_object(token[:first])
+	if !header_ok do return Identity{}, false
+	if algorithm, _ := jwt_string_claim(header, "alg"); algorithm != "HS256" do return Identity{}, false
+	if _, critical := header["crit"]; critical do return Identity{}, false
+	claims, claims_ok := jwt_object(token[first + 1:second])
+	if !claims_ok do return Identity{}, false
+	subject, has_subject := jwt_string_claim(claims, "sub")
+	if !has_subject do return Identity{}, false
 	// A token says when it stops being valid, and from when it is: one without
 	// an exp never expired, and nbf, aud and iss went unread (AUDIT-14 Z-6).
 	// A minute of leeway covers clocks that disagree a little.
 	now := now_us / 1_000_000
-	expiry, has_expiry := jwt_number_claim(claims, "exp")
-	if !has_expiry || expiry + JWT_LEEWAY_SECONDS < now do return Identity{}, false
-	if not_before, has_not_before := jwt_number_claim(claims, "nbf"); has_not_before {
-		if not_before - JWT_LEEWAY_SECONDS > now do return Identity{}, false
+	expiry, has_expiry, expiry_ok := jwt_time_claim(claims, "exp")
+	if !has_expiry || !expiry_ok || expiry < now - JWT_LEEWAY_SECONDS do return Identity{}, false
+	not_before, _, not_before_ok := jwt_time_claim(claims, "nbf")
+	if !not_before_ok || not_before > now + JWT_LEEWAY_SECONDS do return Identity{}, false
+	if len(store.jwt_issuer) > 0 {
+		if issuer, _ := jwt_string_claim(claims, "iss"); issuer != store.jwt_issuer do return Identity{}, false
 	}
-	if len(store.jwt_issuer) > 0 && jwt_string_claim(claims, "iss") != store.jwt_issuer do return Identity{}, false
 	if len(store.jwt_audience) > 0 && !jwt_audience_names(claims, store.jwt_audience) do return Identity{}, false
 	return identity_from_hex(subject)
 }
@@ -176,17 +195,18 @@ JWT_LEEWAY_SECONDS :: 60
 // jwt_audience_names says whether the token's aud, a string or an array of
 // strings, names `audience`.
 @(private)
-jwt_audience_names :: proc(claims: string, audience: string) -> bool {
-	if jwt_string_claim(claims, "aud") == audience do return true
-	at := strings.index(claims, `"aud"`)
-	if at < 0 do return false
-	pos := at + len(`"aud"`)
-	for pos < len(claims) && (claims[pos] == ' ' || claims[pos] == ':') do pos += 1
-	if pos >= len(claims) || claims[pos] != '[' do return false
-	end := strings.index_byte(claims[pos:], ']')
-	if end < 0 do return false
-	quoted := strings.concatenate({`"`, audience, `"`}, context.temp_allocator)
-	return strings.contains(claims[pos:pos + end], quoted)
+jwt_audience_names :: proc(claims: json.Object, audience: string) -> bool {
+	value, found := claims["aud"]
+	if !found do return false
+	#partial switch named in value {
+	case json.String:
+		return string(named) == audience
+	case json.Array:
+		for item in named {
+			if text, is_text := item.(json.String); is_text && string(text) == audience do return true
+		}
+	}
+	return false
 }
 
 // host_issue_jwt signs a JWT for `identity` that expires `ttl_us` from now. A

@@ -73,7 +73,7 @@ hex_digit :: proc(c: u8) -> (u8, bool) {
 // is the key of the database, not of a Host, so a connection that never built a
 // host (the C ABI) authenticates with the same key the server would use.
 store_token_key :: proc(store: ^Store) -> []u8 {
-	if len(store.token_key) == 32 do return store.token_key
+	if key := store_token_key_existing(store); key != nil do return key
 	catalog_scope()
 	// The key is a row in _meta, and a database opened by an embedder has no host
 	// to create that table: without this the insert below would fail and every
@@ -87,15 +87,6 @@ store_token_key :: proc(store: ^Store) -> []u8 {
 		}
 		sql_result_destroy(&result)
 	}
-	if stored, found := store_meta(store, "token_key"); found {
-		if key, ok := token_unhex(stored); ok {
-			if len(key) == 32 {
-				store.token_key = key
-				return key
-			}
-			delete(key)
-		}
-	}
 	key := make([]u8, 32)
 	crypto.rand_bytes(key)
 	encoded := token_hex(key, context.temp_allocator)
@@ -108,6 +99,34 @@ store_token_key :: proc(store: ^Store) -> []u8 {
 	error_free(&save_err)
 	store.token_key = key
 	return key
+}
+
+// store_token_key_existing returns the key when the database has one, and nil
+// when it has never issued a credential. Checking a credential reads the key and
+// never makes one: an anonymous client that sent any bearer wrote a key into an
+// open database, and a key is what a JWT is checked against.
+store_token_key_existing :: proc(store: ^Store) -> []u8 {
+	if len(store.token_key) == 32 do return store.token_key
+	if _, exists := store.tables[META_TABLE]; !exists do return nil
+	catalog_scope()
+	stored, found := store_meta(store, "token_key")
+	if !found do return nil
+	key, ok := token_unhex(stored)
+	if !ok do return nil
+	if len(key) != 32 {
+		delete(key)
+		return nil
+	}
+	store.token_key = key
+	return key
+}
+
+// store_has_token_key reports whether the database can check a credential: it
+// issued a token, or signed a JWT, or handed its key to a signer. A server on
+// such a database is closed (AUDIT-16 NET-15): a JWT-only database used to
+// start open, since it has no _token rows.
+store_has_token_key :: proc(store: ^Store) -> bool {
+	return store_token_key_existing(store) != nil
 }
 
 // store_token_digest is the stored form of a credential.
@@ -174,6 +193,7 @@ host_authenticate :: proc(host: ^Host, token: string) -> (Identity, bool) {
 store_authenticate :: proc(store: ^Store, token: string, now_us: i64) -> (Identity, bool) {
 	if len(token) == 0 do return Identity{}, false
 	catalog_scope()
+	if store_token_key_existing(store) == nil do return Identity{}, false
 	// A JWT header is the base64url of `{"alg":...}`, always starting with eyJ.
 	if strings.has_prefix(token, "eyJ") {
 		if identity, valid := jwt_identity_store(store, token, now_us); valid {

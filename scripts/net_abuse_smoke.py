@@ -345,6 +345,23 @@ def main() -> int:
     finally:
         stop(server)
 
+    # --- Any credential closes the server, a JWT key too (NET-15). ---------
+    server, port, database = start("jwtkey")
+    answer = raw(port, b"GET /schema HTTP/1.1\r\nAuthorization: Bearer eyJx.eyJ5.zz\r\n\r\n")
+    stop(server)
+    server, port, _ = start("jwtkey", fresh=False)
+    banner = server.stdout.readline()
+    check("a refused anonymous bearer does not close an open server", "open)" in banner, banner.strip())
+    stop(server)
+    issued = subprocess.run([SERVER, database, "--issue-token=" + "e5" * 32, "--token-ttl-seconds=1"],
+                            cwd=ROOT, capture_output=True, text=True, timeout=30)
+    check("a token is issued", issued.returncode == 0, issued.stderr)
+    time.sleep(2.5)
+    server, port, _ = start("jwtkey", fresh=False)
+    banner = server.stdout.readline()
+    check("a database whose only token expired still has its key, and starts closed", "closed)" in banner, banner.strip())
+    stop(server)
+
     shutil.rmtree(WORK, ignore_errors=True)
     if failures:
         print(f"{failures} check(s) failed")
