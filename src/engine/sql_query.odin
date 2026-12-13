@@ -380,15 +380,69 @@ clone_row_values :: proc(values: []Value, alloc: mem.Allocator) -> []Value {
 	return out
 }
 
-// compound_apply joins the rows of one more term to the result so far. Every
-// operator but UNION ALL answers distinct rows; the result keeps the order in
-// which its rows first appeared.
+// compound_collations is the collation each column of a compound query
+// compares its rows with under SQLite's rules: the leftmost term's that has
+// one, an explicit COLLATE or the declared collation of the column it names
+// (multiSelectCollSeq). Under the engine's rules, and for a column without
+// one, it is "".
 @(private)
-compound_apply :: proc(rows: ^[dynamic][]Value, term: [][]Value, op: Compound_Op) {
+compound_collations :: proc(tx: ^Tx, stmt: Select_Stmt) -> []string {
+	if !sqlite_rules_on() do return nil
+	collations := make([]string, len(stmt.projections), context.temp_allocator)
+	take :: proc(tx: ^Tx, collations: []string, select: Select_Stmt) {
+		for item, i in select.projections {
+			if i >= len(collations) || len(collations[i]) > 0 || item.expr == nil || item.star do continue
+			if name, ok := collate_name(item.expr); ok {
+				collations[i] = name
+				continue
+			}
+			column, is_column := item.expr^.(Column_Expr)
+			if !is_column do continue
+			refs := make([dynamic]Table_Ref, 0, 1 + len(select.joins), context.temp_allocator)
+			append(&refs, select.from)
+			for join in select.joins do append(&refs, join.table)
+			for ref in refs {
+				if ref.subquery != nil || len(ref.name) == 0 do continue
+				if len(column.table) > 0 && !qualifier_names(column.table, ref.name, ref.alias) do continue
+				table := tx_table_probe(tx, ref.name)
+				if table == nil do continue
+				index, found := schema_column_index(&table.schema, column.name)
+				if !found do continue
+				collations[i] = table.schema.columns[index].collation
+				break
+			}
+		}
+	}
+	take(tx, collations, stmt)
+	for part in stmt.compound do take(tx, collations, part.select_stmt)
+	return collations
+}
+
+// compound_key is the key two rows of a compound query are the same row by:
+// each text folded by its column's collation (NOCASE, RTRIM).
+@(private)
+compound_key :: proc(row: []Value, collations: []string) -> string {
+	if len(collations) == 0 do return encode_output_key(row)
+	folded := make([]Value, len(row), context.temp_allocator)
+	for value, i in row {
+		folded[i] = value
+		if i < len(collations) && len(collations[i]) > 0 do folded[i] = collate_ordered_value(value, collations[i])
+	}
+	return encode_output_key(folded)
+}
+
+// compound_apply joins the rows of one more term to the result so far. Every
+// operator but UNION ALL answers distinct rows, the same row by its columns'
+// collations; the result keeps the order in which its rows first appeared.
+// Under SQLite's rules a UNION keeps the last of two rows its index takes as
+// one (each insert replaces), the first otherwise.
+@(private)
+compound_apply :: proc(rows: ^[dynamic][]Value, term: [][]Value, op: Compound_Op, collations: []string = nil) {
 	if op == .Union_All {
 		for row in term do append(rows, clone_row_values(row, context.allocator))
 		return
 	}
+	last_wins := len(collations) > 0
 	in_term := make(map[string]bool)
 	defer {
 		for key in in_term do delete(key)
@@ -396,7 +450,7 @@ compound_apply :: proc(rows: ^[dynamic][]Value, term: [][]Value, op: Compound_Op
 	}
 	if op != .Union {
 		for row in term {
-			key := encode_output_key(row)
+			key := compound_key(row, collations)
 			if key in in_term {
 				delete(key)
 				continue
@@ -404,15 +458,17 @@ compound_apply :: proc(rows: ^[dynamic][]Value, term: [][]Value, op: Compound_Op
 			in_term[key] = true
 		}
 	}
-	seen := make(map[string]bool)
+	// seen maps each kept row's key to its place in `kept`.
+	seen := make(map[string]int)
 	defer {
 		for key in seen do delete(key)
 		delete(seen)
 	}
 	kept := make([dynamic][]Value, 0, len(rows))
 	for row in rows {
-		key := encode_output_key(row)
-		keep := !(key in seen)
+		key := compound_key(row, collations)
+		at, repeated := seen[key]
+		keep := !repeated
 		switch op {
 		case .Intersect:
 			keep = keep && key in in_term
@@ -421,8 +477,12 @@ compound_apply :: proc(rows: ^[dynamic][]Value, term: [][]Value, op: Compound_Op
 		case .Union, .Union_All:
 		}
 		if keep {
-			seen[key] = true
+			seen[key] = len(kept)
 			append(&kept, row)
+		} else if repeated && last_wins && op != .Intersect && (op != .Except || !(key in in_term)) {
+			delete(key)
+			free_values(kept[at])
+			kept[at] = row
 		} else {
 			delete(key)
 			free_values(row)
@@ -430,12 +490,16 @@ compound_apply :: proc(rows: ^[dynamic][]Value, term: [][]Value, op: Compound_Op
 	}
 	if op == .Union {
 		for row in term {
-			key := encode_output_key(row)
-			if key in seen {
+			key := compound_key(row, collations)
+			if at, repeated := seen[key]; repeated {
 				delete(key)
+				if last_wins {
+					free_values(kept[at])
+					kept[at] = clone_row_values(row, context.allocator)
+				}
 				continue
 			}
-			seen[key] = true
+			seen[key] = len(kept)
 			append(&kept, clone_row_values(row, context.allocator))
 		}
 	}
@@ -448,22 +512,11 @@ compound_apply :: proc(rows: ^[dynamic][]Value, term: [][]Value, op: Compound_Op
 // value, texts by the column's collation (the first COLLATE a term writes),
 // then blobs by their bytes.
 @(private)
-sqlite_compound_sort :: proc(store: ^Store, rows: [][]Value, stmt: Select_Stmt) {
+sqlite_compound_sort :: proc(store: ^Store, rows: [][]Value, collations: []string) {
 	Ctx :: struct {
 		store:      ^Store,
 		collations: []string,
 	}
-	// A column's collation is the first term's that writes one, left to
-	// right, as SQLite picks it (multiSelectCollSeq).
-	collations := make([]string, len(stmt.projections), context.temp_allocator)
-	take :: proc(collations: []string, items: []Select_Item) {
-		for item, i in items {
-			if i >= len(collations) || len(collations[i]) > 0 || item.expr == nil do continue
-			if name, ok := collate_name(item.expr); ok do collations[i] = name
-		}
-	}
-	take(collations, stmt.projections)
-	for part in stmt.compound do take(collations, part.select_stmt.projections)
 	class :: proc(v: Value) -> int {
 		#partial switch v.kind {
 		case .Null:
@@ -541,6 +594,7 @@ sql_exec_compound :: proc(tx: ^Tx, stmt: Select_Stmt, params: []Value) -> (Sql_R
 		delete(rows)
 	}
 	for row in first.rows do append(&rows, clone_row_values(row, context.allocator))
+	collations := compound_collations(tx, stmt)
 
 	for part in stmt.compound {
 		term := part.select_stmt
@@ -559,11 +613,11 @@ sql_exec_compound :: proc(tx: ^Tx, stmt: Select_Stmt, params: []Value) -> (Sql_R
 				len(first.columns),
 			)
 		}
-		compound_apply(&rows, result.rows, part.op)
+		compound_apply(&rows, result.rows, part.op, collations)
 		sql_result_destroy(&result)
 		// SQLite answers a UNION, INTERSECT or EXCEPT from the temporary index
 		// it builds, so in that index's order; a UNION ALL after it appends.
-		if part.op != .Union_All && sqlite_rules_on() do sqlite_compound_sort(tx.store, rows[:], stmt)
+		if part.op != .Union_All && sqlite_rules_on() do sqlite_compound_sort(tx.store, rows[:], collations)
 	}
 
 	if len(stmt.order_by) == 0 && stmt.limit == nil && stmt.offset == nil {
@@ -594,6 +648,8 @@ sql_exec_compound :: proc(tx: ^Tx, stmt: Select_Stmt, params: []Value) -> (Sql_R
 			name = strings.clone(unique, tx.alloc),
 			type = view_column_type(rows[:], i),
 		}
+		// The ORDER BY after a compound sorts a column by its collation.
+		if i < len(collations) && len(collations[i]) > 0 do columns[i].collation = strings.clone(collations[i], tx.alloc)
 	}
 	table, table_err := table_create(&Table_Schema{name = name, columns = columns})
 	if table_err.kind != .None do return {}, table_err

@@ -183,6 +183,19 @@ BLOCKS: list[list[str]] = [
         "SELECT id, nth_value(v, 2) OVER (ORDER BY v) FROM w ORDER BY id",
         "SELECT id, nth_value(v, 2) OVER (PARTITION BY g) FROM w ORDER BY id",
     ],
+    # UNION, EXCEPT and INTERSECT take two rows as one by each column's
+    # collation, the leftmost term's (S-13).
+    [
+        "CREATE TABLE c(n TEXT COLLATE NOCASE, b TEXT)",
+        "INSERT INTO c VALUES ('ABC', 'ABC'), ('a', 'a'), ('[', '[')",
+        "SELECT n FROM c UNION SELECT 'abc' ORDER BY 1",
+        "SELECT n FROM c UNION SELECT 'abc'",
+        "SELECT n FROM c EXCEPT SELECT 'abc'",
+        "SELECT 'x' COLLATE NOCASE EXCEPT SELECT 'X'",
+        "SELECT 'abc' UNION SELECT n FROM c",
+        "SELECT n FROM c INTERSECT SELECT 'abc'",
+        "SELECT b FROM c UNION SELECT 'abc' ORDER BY 1",
+    ],
 ]
 
 RUNNER = r'''
