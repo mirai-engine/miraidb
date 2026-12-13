@@ -292,6 +292,61 @@ Sqlite_Journal :: struct {
 	page_size: int,
 	original:  int,
 	pages:     [dynamic]Sqlite_Journal_Page,
+	// super is the super-journal the transaction named, "" for none: a
+	// transaction over several databases names it in each one's journal.
+	super:     string,
+}
+
+// sqlite_journal_super reads the name of the super-journal a rollback journal
+// ends with, as SQLite's readSuperJournal does: the 4-byte number of the page
+// that holds the pending byte, the name, its length, the checksum of its bytes
+// and the journal magic, at the end of the file. Anything else is no name.
+sqlite_journal_super :: proc(data: []u8, page_size: int) -> string {
+	if len(data) < 16 || page_size <= 0 do return ""
+	tail := len(data) - 16
+	if string(data[tail + 8:tail + 16]) != SQLITE_MIRROR_JOURNAL_MAGIC do return ""
+	length := int(sqlite_be32(data, tail))
+	if length == 0 || length > tail - 4 do return ""
+	if int(sqlite_be32(data, tail - length - 4)) != int(SQLITE_PENDING_BYTE) / page_size + 1 do return ""
+	name := data[tail - length:tail]
+	sum: u32 = 0
+	for b in name do sum += u32(b)
+	if sum != sqlite_be32(data, tail + 4) do return ""
+	// A name with a NUL in it ends there, as SQLite reads it as a C string.
+	for b, i in name do if b == 0 do return string(name[:i])
+	return string(name)
+}
+
+// sqlite_journal_committed says the journal belongs to a transaction over
+// several databases that committed: it names a super-journal and that file is
+// gone, since deleting it is the commit. SQLite does not play such a journal
+// back, and nor does the engine; it only goes.
+sqlite_journal_committed :: proc(vfs: ^Vfs, journal: Sqlite_Journal) -> bool {
+	return len(journal.super) > 0 && !log_file_exists(vfs, journal.super)
+}
+
+// sqlite_super_journal_release deletes a super-journal once no journal it names
+// is hot any more, after one of them was played back, as SQLite's pager_delsuper
+// does: left there, it kept saying the transaction never committed. `rolled` is
+// the journal just played back, which goes next.
+sqlite_super_journal_release :: proc(vfs: ^Vfs, super, rolled: string) {
+	if len(super) == 0 || !log_file_exists(vfs, super) do return
+	fs := log_vfs_or_os(vfs)
+	data, read_err := vfs_read_path(fs, super)
+	if read_err.kind != .None {
+		error_free(&read_err)
+		return
+	}
+	defer delete(data)
+	rest := string(data)
+	for len(rest) > 0 {
+		end := strings.index_byte(rest, 0)
+		name := end < 0 ? rest : rest[:end]
+		rest = end < 0 ? "" : rest[end + 1:]
+		if len(name) == 0 || name == rolled do continue
+		if sqlite_journal_hot(vfs, name) do return
+	}
+	error_drop(fs.ops.remove(fs, super))
 }
 
 @(private)
@@ -316,6 +371,7 @@ sqlite_journal_parse :: proc(data: []u8) -> (journal: Sqlite_Journal, ok: bool) 
 	if sector < 32 || sector & (sector - 1) != 0 do sector = 512
 	journal.page_size = page_size
 	journal.original = int(sqlite_be32(data, 16))
+	journal.super = sqlite_journal_super(data, page_size)
 	journal.pages = make([dynamic]Sqlite_Journal_Page, context.temp_allocator)
 	record := 4 + page_size + 4
 	stride := (record + sector - 1) / sector * sector
@@ -343,7 +399,7 @@ sqlite_journal_rollback :: proc(file: ^Sqlite_File, path: string) -> bool {
 	if read_err != nil do return false
 	defer delete(data, file.alloc)
 	journal, ok := sqlite_journal_parse(data)
-	if !ok do return false
+	if !ok || sqlite_journal_committed(nil, journal) do return false
 	applied := false
 	for page in journal.pages {
 		offset := (page.page - 1) * journal.page_size
@@ -370,7 +426,7 @@ sqlite_journal_recover_file :: proc(path: string, vfs: ^Vfs = nil) -> (recovered
 	if read_err.kind != .None do return true, error_wrap(read_err, .Io, "cannot read %s: %s", journal_path, read_err.message)
 	defer delete(data)
 	journal, ok := sqlite_journal_parse(data)
-	if ok {
+	if ok && !sqlite_journal_committed(vfs, journal) {
 		file, open_err := fs.ops.open(fs, path, {.Read, .Write})
 		if open_err.kind != .None do return true, error_wrap(open_err, .Io, "cannot roll back %s: %s", path, open_err.message)
 		for page in journal.pages {
@@ -394,6 +450,7 @@ sqlite_journal_recover_file :: proc(path: string, vfs: ^Vfs = nil) -> (recovered
 			return true, error_wrap(sync_err, .Io, "cannot roll back %s: %s", path, sync_err.message)
 		}
 		fs.ops.close(file)
+		sqlite_super_journal_release(vfs, journal.super, journal_path)
 	}
 	// A journal that does not verify is not hot; it goes as well.
 	if remove_err := fs.ops.remove(fs, journal_path); remove_err.kind != .None {

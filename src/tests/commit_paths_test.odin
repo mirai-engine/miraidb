@@ -302,3 +302,101 @@ test_a_vacuum_into_copy_is_whole_or_absent :: proc(t: ^testing.T) {
 	}
 	testing.expectf(t, whole > 0 && absent > 0, "the crashes fell before and after the copy: %d whole, %d absent of %d steps", whole, absent, steps)
 }
+
+@(private = "file")
+SUPER_PAGE :: 4096
+
+@(private = "file")
+super_put :: proc(t: ^testing.T, vfs: ^db.Vfs, path: string, data: []u8) {
+	file, err := vfs.ops.open(vfs, path, {.Read, .Write, .Create, .Trunc})
+	if !testing.expectf(t, db.error_ok(err), "create %s: %s", path, err.message) {
+		db.error_free(&err)
+		return
+	}
+	defer vfs.ops.close(file)
+	write_err := db.vfs_write_all(file, data)
+	testing.expect(t, db.error_ok(write_err))
+	db.error_free(&write_err)
+}
+
+@(private = "file")
+super_be32 :: proc(out: ^[dynamic]u8, v: u32) {
+	append(out, u8(v >> 24), u8(v >> 16), u8(v >> 8), u8(v))
+}
+
+// super_journal is a rollback journal in SQLite's format holding page 2 as
+// `old`, ending with the name of a super-journal when `super` is not empty.
+@(private = "file")
+super_journal :: proc(old: []u8, super: string) -> [dynamic]u8 {
+	magic := [8]u8{0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7}
+	nonce: u32 = 0x1234
+	out: [dynamic]u8
+	append(&out, ..magic[:])
+	super_be32(&out, 1)
+	super_be32(&out, nonce)
+	super_be32(&out, 2)
+	super_be32(&out, 512)
+	super_be32(&out, SUPER_PAGE)
+	for len(out) < 512 do append(&out, 0)
+	super_be32(&out, 2)
+	append(&out, ..old)
+	sum := nonce
+	for i := SUPER_PAGE - 200; i > 0; i -= 200 do sum += u32(old[i])
+	super_be32(&out, sum)
+	if len(super) > 0 {
+		for len(out) % 512 != 0 do append(&out, 0)
+		super_be32(&out, 0x4000_0000 / SUPER_PAGE + 1)
+		append(&out, ..transmute([]u8)super)
+		super_be32(&out, u32(len(super)))
+		name_sum: u32 = 0
+		for b in transmute([]u8)super do name_sum += u32(b)
+		super_be32(&out, name_sum)
+		append(&out, ..magic[:])
+	}
+	return out
+}
+
+// A hot journal that names a super-journal belongs to a transaction over
+// several databases. With the super-journal gone the transaction committed and
+// the journal is not played back; with it there, it did not, the journal is
+// played back and the super-journal, named by no other hot journal, goes. The
+// engine read every hot journal as one to play back (R2.1), which SQLite does
+// not (checked against SQLite 3.45 with the same bytes).
+@(test)
+test_a_journal_naming_a_super_journal_plays_back_only_while_it_exists :: proc(t: ^testing.T) {
+	memory := db.vfs_memory_new()
+	defer db.vfs_memory_destroy(memory)
+	for super_there in ([2]bool{false, true}) {
+		path := super_there ? "there.db" : "gone.db"
+		super := super_there ? "there.db-mj01" : "gone.db-mj01"
+		image := make([]u8, 2 * SUPER_PAGE)
+		defer delete(image)
+		old := make([]u8, SUPER_PAGE)
+		defer delete(old)
+		for i in 0 ..< SUPER_PAGE {
+			image[SUPER_PAGE + i] = 'N'
+			old[i] = 'O'
+		}
+		super_put(t, memory, path, image)
+		journal := super_journal(old, super)
+		defer delete(journal)
+		journal_path := super_there ? "there.db-journal" : "gone.db-journal"
+		super_put(t, memory, journal_path, journal[:])
+		if super_there {
+			listed := "there.db-journal\x00"
+			super_put(t, memory, super, transmute([]u8)listed)
+		}
+		recovered, err := db.sqlite_journal_recover_file(path, memory)
+		testing.expectf(t, db.error_ok(err), "%s: %s", path, err.message)
+		db.error_free(&err)
+		testing.expect(t, recovered, "a journal was there")
+		after, read_err := db.vfs_read_path(memory, path)
+		defer delete(after)
+		db.error_free(&read_err)
+		if len(after) == 2 * SUPER_PAGE {
+			testing.expectf(t, after[SUPER_PAGE] == (super_there ? 'O' : 'N'), "%s: page 2 holds %c", path, after[SUPER_PAGE])
+		}
+		testing.expectf(t, !db.log_file_exists(memory, super), "%s: the super-journal is left", path)
+		testing.expectf(t, !db.sqlite_journal_hot(memory, journal_path), "%s: the journal is left", path)
+	}
+}
