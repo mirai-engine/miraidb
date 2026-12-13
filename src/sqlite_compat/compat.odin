@@ -196,13 +196,48 @@ Column_Origin_C :: struct {
 }
 
 @(private)
+// db_of is the connection a handle names, nil for one that is not live, and it
+// holds the connection's mutex until the scope that called it ends: the
+// library is serialized (sqlite3_threadsafe() answers 1), so a connection is
+// used by one thread at a time, as in SQLite. A connection shared by threads
+// used to lose updates, spin, and crash on a file (AUDIT-14 C-2).
+@(deferred_out = db_leave)
 db_of :: proc(handle: rawptr) -> ^Database {
+	db := db_of_unlocked(handle)
+	if db != nil do sqlite3_mutex_enter(&db.mutex)
+	return db
+}
+
+@(private)
+db_leave :: proc(db: ^Database) {
+	if db != nil do sqlite3_mutex_leave(&db.mutex)
+}
+
+// db_of_unlocked is db_of without the mutex: for sqlite3_interrupt, which
+// another thread calls while a statement runs, and for the calls that free the
+// connection, which take the mutex themselves.
+@(private)
+db_of_unlocked :: proc(handle: rawptr) -> ^Database {
 	if !engine.handle_is_live(handle) do return nil
 	return cast(^Database)handle
 }
 
-@(private)
+// stmt_of is the statement a handle names, holding its connection's mutex until
+// the calling scope ends, as db_of does.
+@(deferred_out = stmt_leave)
 stmt_of :: proc(handle: rawptr) -> ^Statement {
+	stmt := stmt_of_unlocked(handle)
+	if stmt != nil && stmt.db != nil do sqlite3_mutex_enter(&stmt.db.mutex)
+	return stmt
+}
+
+@(private)
+stmt_leave :: proc(stmt: ^Statement) {
+	if stmt != nil && stmt.db != nil do sqlite3_mutex_leave(&stmt.db.mutex)
+}
+
+@(private)
+stmt_of_unlocked :: proc(handle: rawptr) -> ^Statement {
 	if !engine.handle_is_live(handle) do return nil
 	return cast(^Statement)handle
 }
@@ -627,11 +662,17 @@ sqlite3_open_v2 :: proc "c" (filename: cstring, ppDb: ^rawptr, flags: c.int, vfs
 @(export)
 sqlite3_close :: proc "c" (handle: rawptr) -> c.int {
 	context = engine.oom_context()
-	context = engine.oom_context()
-	db := db_of(handle)
+	// The mutex lives in what this frees: it is taken here and let go before
+	// the free, not by db_of's deferred release.
+	db := db_of_unlocked(handle)
 	if db == nil do return SQLITE_OK
+	sqlite3_mutex_enter(&db.mutex)
+	locked := true
+	defer if locked do sqlite3_mutex_leave(&db.mutex)
 	// A handle from a failed open holds only its error.
 	if db.conn == nil {
+		locked = false
+		sqlite3_mutex_leave(&db.mutex)
 		engine.handle_forget(rawptr(db))
 		delete(db.statements)
 		filename_free(db.filename)
@@ -673,6 +714,8 @@ sqlite3_close :: proc "c" (handle: rawptr) -> c.int {
 	delete(db.last_error)
 	delete(db.last_error16)
 	delete(db.preupdate_boxes)
+	locked = false
+	sqlite3_mutex_leave(&db.mutex)
 	free(db)
 	return SQLITE_OK
 }
@@ -683,12 +726,15 @@ sqlite3_close :: proc "c" (handle: rawptr) -> c.int {
 @(export)
 sqlite3_close_v2 :: proc "c" (handle: rawptr) -> c.int {
 	context = engine.oom_context()
-	db := db_of(handle)
+	db := db_of_unlocked(handle)
 	if db == nil do return SQLITE_OK
+	sqlite3_mutex_enter(&db.mutex)
 	if len(db.statements) > 0 {
 		db.zombie = true
+		sqlite3_mutex_leave(&db.mutex)
 		return SQLITE_OK
 	}
+	sqlite3_mutex_leave(&db.mutex)
 	return sqlite3_close(handle)
 }
 
@@ -744,7 +790,8 @@ sqlite3_extended_errcode :: proc "c" (handle: rawptr) -> c.int {
 @(export)
 sqlite3_interrupt :: proc "c" (handle: rawptr) {
 	context = engine.oom_context()
-	db := db_of(handle)
+	// Without the mutex: the statement to stop holds it.
+	db := db_of_unlocked(handle)
 	if db == nil do return
 	engine.session_cancel(&db.conn.session)
 }
@@ -1110,8 +1157,12 @@ sqlite3_finalize :: proc "c" (handle: rawptr) -> c.int {
 	// Finalizing NULL is a harmless no-op in SQLite: a script loop finalizes
 	// the NULL statement its last, empty, prepare gave.
 	if handle == nil do return SQLITE_OK
-	stmt := stmt_of(handle)
+	// The statement is freed here: its connection's mutex is taken by hand and
+	// let go before the free.
+	stmt := stmt_of_unlocked(handle)
 	if stmt == nil do return SQLITE_MISUSE
+	owner := stmt.db
+	if owner != nil do sqlite3_mutex_enter(&owner.mutex)
 	// A step that failed and was not reset: finalize answers its code, as
 	// SQLite's does (SQLite's shell reports a runtime error only from here).
 	code := c.int(SQLITE_OK)
@@ -1147,6 +1198,7 @@ sqlite3_finalize :: proc "c" (handle: rawptr) -> c.int {
 	stmt_pointers_release(stmt)
 	delete(stmt.pointers)
 	free(stmt)
+	if owner != nil do sqlite3_mutex_leave(&owner.mutex)
 	return code
 }
 

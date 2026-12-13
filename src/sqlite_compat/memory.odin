@@ -80,7 +80,7 @@ sqlite3_memory_alarm :: proc "c" (callback: proc "c" (arg: rawptr, used: i64, si
 @(export)
 sqlite3_is_interrupted :: proc "c" (handle: rawptr) -> c.int {
 	context = engine.oom_context()
-	db := db_of(handle)
+	db := db_of_unlocked(handle)
 	if db == nil do return 0
 	return sync.atomic_load(&db.conn.session.cancelled) ? 1 : 0
 }

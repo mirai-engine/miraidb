@@ -63,6 +63,49 @@ def load(path):
     return lib
 
 
+def threads_on_one_connection(lib, target: str) -> str:
+    """Four threads step statements on one connection, as Python's sqlite3 does
+    with check_same_thread=False. A serialized library (sqlite3_threadsafe() is
+    1) takes the connection's mutex for each call, so no update is lost, nothing
+    spins and nothing crashes. Before AUDIT-14 C-2 the calls did not take it: a
+    shared connection lost updates in memory, hung one run in six, and crashed
+    on a file. ctypes lets the GIL go during each call, so the threads run at
+    once."""
+    import threading
+    db = ctypes.c_void_p()
+    assert lib.sqlite3_open(target.encode(), ctypes.byref(db)) == OK
+    assert lib.sqlite3_exec(db, b"CREATE TABLE IF NOT EXISTS c (n INTEGER); DELETE FROM c; INSERT INTO c VALUES (0)", None, None, None) == OK
+    rounds, failures = 200, []
+
+    def work():
+        for _ in range(rounds):
+            stmt = ctypes.c_void_p()
+            code = lib.sqlite3_prepare_v2(db, b"UPDATE c SET n = n + 1", -1, ctypes.byref(stmt), None)
+            if code == OK:
+                code = lib.sqlite3_step(stmt)
+            lib.sqlite3_finalize(stmt)
+            if code != DONE:
+                failures.append(code)
+                return
+
+    threads = [threading.Thread(target=work, daemon=True) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(60)
+    if any(thread.is_alive() for thread in threads):
+        return "hung"
+    count = ctypes.c_void_p()
+    assert lib.sqlite3_prepare_v2(db, b"SELECT n FROM c", -1, ctypes.byref(count), None) == OK
+    assert lib.sqlite3_step(count) == ROW
+    total = lib.sqlite3_column_int64(count, 0)
+    lib.sqlite3_finalize(count)
+    assert lib.sqlite3_close(db) == OK
+    if failures:
+        return f"failed with {failures[0]}"
+    return "ok" if total == 4 * rounds else f"{total} of {4 * rounds} updates"
+
+
 def main() -> int:
     path = sys.argv[1] if len(sys.argv) > 1 else os.path.join("bin", "sqlite3_miraidb.dll")
     if not os.path.exists(path):
@@ -628,6 +671,16 @@ def main() -> int:
     print("blob io:", blobs_ok)
     print("mirror after DDL:", integrity, rows_after)
     print("mirror emptied:", empty_integrity, remaining)
+
+    threaded_file = os.path.join("bin", "sqlite_abi_threads.db")
+    for leftover in (threaded_file, threaded_file + "-journal"):
+        if os.path.exists(leftover):
+            os.remove(leftover)
+    for target in (":memory:", threaded_file):
+        for _ in range(3):
+            outcome = threads_on_one_connection(lib, target)
+            assert outcome == "ok", f"four threads on one connection ({target}): {outcome}"
+    print("four threads on one connection: ok")
     print("sqlite3_* smoke: ok")
     return 0
 

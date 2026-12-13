@@ -10,9 +10,8 @@ import engine "../engine"
 // static ones by id (SQLITE_MUTEX_STATIC_MAIN through _VFS3), the same mutex
 // for the same id every time. Every one is recursive, which a fast mutex may
 // be, and remembers its holder, so sqlite3_mutex_held answers as SQLite's
-// debugging build does. sqlite3_db_mutex is the connection's: the engine's
-// statements run under their session (A5) and do not take it; it is the
-// program's to serialize its own use of the connection.
+// debugging build does. sqlite3_db_mutex is the connection's, the one every
+// call on the connection or its statements takes (compat.odin, db_of).
 
 SQLITE_MUTEX_FAST :: 0
 SQLITE_MUTEX_RECURSIVE :: 1
@@ -96,7 +95,7 @@ sqlite3_mutex_notheld :: proc "c" (mutex: ^Sqlite3_Mutex) -> c.int {
 @(export)
 sqlite3_db_mutex :: proc "c" (handle: rawptr) -> ^Sqlite3_Mutex {
 	context = engine.oom_context()
-	db := db_of(handle)
+	db := db_of_unlocked(handle)
 	if db == nil do return nil
 	return &db.mutex
 }
