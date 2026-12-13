@@ -264,11 +264,13 @@ tx_materialize_view :: proc(tx: ^Tx, name, sql: string, args: []Value) -> (^Tabl
 	defer sql_result_destroy(&result)
 
 	columns := make([]Column, len(result.columns), tx.alloc)
+	collations := compound_collations(tx, select_stmt)
 	for column_name, i in result.columns {
 		columns[i] = Column {
 			name = strings.clone(column_name, tx.alloc),
 			type = view_column_type(result.rows, i),
 		}
+		if i < len(collations) && len(collations[i]) > 0 do columns[i].collation = strings.clone(collations[i], tx.alloc)
 	}
 	schema := Table_Schema {
 		name    = strings.clone(name, tx.alloc),

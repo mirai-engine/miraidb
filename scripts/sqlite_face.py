@@ -196,6 +196,17 @@ BLOCKS: list[list[str]] = [
         "SELECT n FROM c INTERSECT SELECT 'abc'",
         "SELECT b FROM c UNION SELECT 'abc' ORDER BY 1",
     ],
+    # A derived table, a CTE and a view keep their columns' collations.
+    [
+        "CREATE TABLE ro(b TEXT COLLATE NOCASE)",
+        "INSERT INTO ro VALUES ('Abc')",
+        "CREATE VIEW v AS SELECT b FROM ro",
+        "SELECT count(DISTINCT b) FROM (SELECT b FROM ro UNION ALL SELECT 'ABC')",
+        "SELECT b FROM (SELECT b FROM ro) WHERE b = 'abc'",
+        "SELECT DISTINCT b FROM (SELECT b FROM ro UNION ALL SELECT 'ABC')",
+        "SELECT b FROM v WHERE b = 'ABC'",
+        "WITH c AS (SELECT b FROM ro) SELECT b FROM c WHERE b = 'aBc'",
+    ],
 ]
 
 RUNNER = r'''

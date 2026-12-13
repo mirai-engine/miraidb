@@ -316,7 +316,7 @@ tx_materialize_cte :: proc(tx: ^Tx, cte: Cte, params: []Value, recursive: bool) 
 	result, exec_err := sql_exec_select(tx, cte.select_stmt, params)
 	if exec_err.kind != .None do return nil, exec_err
 	defer sql_result_destroy(&result)
-	return materialize_result_table(tx, cte.name, cte.columns, &result)
+	return materialize_result_table(tx, cte.name, cte.columns, &result, compound_collations(tx, cte.select_stmt))
 }
 
 // materialize_result_table turns a query result into a temporary table the rest of
@@ -327,6 +327,7 @@ materialize_result_table :: proc(
 	name: string,
 	override: []string,
 	result: ^Sql_Result,
+	collations: []string = nil,
 ) -> (^Table, Error) {
 	columns := make([]Column, len(result.columns), tx.alloc)
 	for column_name, i in result.columns {
@@ -336,6 +337,9 @@ materialize_result_table :: proc(
 			name = strings.clone(column, tx.alloc),
 			type = view_column_type(result.rows, i),
 		}
+		// A column keeps the collation its select gave it, as SQLite's
+		// subquery and view columns do (compound_collations).
+		if i < len(collations) && len(collations[i]) > 0 do columns[i].collation = strings.clone(collations[i], tx.alloc)
 	}
 	schema := Table_Schema {
 		name    = strings.clone(name, tx.alloc),
@@ -380,11 +384,11 @@ clone_row_values :: proc(values: []Value, alloc: mem.Allocator) -> []Value {
 	return out
 }
 
-// compound_collations is the collation each column of a compound query
-// compares its rows with under SQLite's rules: the leftmost term's that has
-// one, an explicit COLLATE or the declared collation of the column it names
-// (multiSelectCollSeq). Under the engine's rules, and for a column without
-// one, it is "".
+// compound_collations is the collation each column of a select (a compound
+// one included) compares its rows with under SQLite's rules: the leftmost
+// term's that has one, an explicit COLLATE or the declared collation of the
+// column it names (multiSelectCollSeq). Under the engine's rules, and for a
+// column without one, it is "".
 @(private)
 compound_collations :: proc(tx: ^Tx, stmt: Select_Stmt) -> []string {
 	if !sqlite_rules_on() do return nil
