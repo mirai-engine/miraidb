@@ -1259,6 +1259,12 @@ sq_hex :: proc(value: Value) -> string {
 		// Iterate the bytes: `for c in text` would yield runes, so hex('é')
 		// answered the code point E9 instead of the UTF-8 bytes C3A9 (D32).
 		for i in 0 ..< len(value.s) do fmt.sbprintf(&builder, "%02X", value.s[i])
+	case .Null:
+	case:
+		// A number is the bytes of its text, as SQLite writes it: hex(1.5) is
+		// 312E35. It answered ''.
+		text := sqlite_rules_on() ? sqlite_value_text(value, context.temp_allocator) : value_format(value, context.temp_allocator)
+		for i in 0 ..< len(text) do fmt.sbprintf(&builder, "%02X", text[i])
 	}
 	return strings.clone(strings.to_string(builder))
 }

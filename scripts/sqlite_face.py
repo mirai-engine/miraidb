@@ -224,6 +224,14 @@ BLOCKS: list[list[str]] = [
         "SELECT date('2024-01-01 '), date(' 2024-01-01'), datetime('2024-01-01  10:00'), time('10:00:60'), date('2024-13-01'), datetime('2024-01-01T10:00:00.123+01:00')",
         "SELECT date('2024-01-01', ' +1 day'), date('2024-01-01', '+1 day '), date('2024-01-01', '+1 days'), date('2024-01-01', 'start of month '), date('2024-01-01', '+1 dayx'), date('2024-01-01', '+1   day'), datetime('2024-01-01', '+90 minutes'), datetime('2024-01-01', '-1.5 hours')",
     ],
+    # hex of a number, LIKE's _ over a character, concat of a blob, length
+    # before a NUL (S-15).
+    [
+        "SELECT hex(1.5), hex(255), hex(12), hex(NULL), hex(-3), hex(1e100)",
+        "SELECT length('a' || char(0) || 'b'), length(123), length(1.5), length(x'00ff')",
+        "SELECT char(233) LIKE '_', 'a' || char(233) LIKE 'a_', char(233) || 'x' LIKE '%x', char(233,233) LIKE '__', char(233,233) LIKE '___', 'a]' GLOB '*[]]', char(20320) LIKE '_'",
+        "SELECT concat(1, x'41'), concat_ws(x'2d', 1, 2.5, x'42'), concat('a', NULL, 3)",
+    ],
 ]
 
 RUNNER = r'''

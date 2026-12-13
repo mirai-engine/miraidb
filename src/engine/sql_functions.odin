@@ -348,6 +348,13 @@ eval_call_builtin :: proc(ctx: ^Eval_Ctx, call: Call_Expr, lowered: string, disp
 	case "length", "char_length":
 		if len(args) != 1 do return {}, errf(.Invalid_Argument, "length() takes one argument")
 		if args[0].kind == .Null do return value_null(), ERROR_NONE
+		if sqlite_rules_on() && args[0].kind != .Bytes {
+			// SQLite counts the characters before the first NUL, and a number
+			// by its text.
+			text := args[0].kind == .String ? args[0].s : sqlite_value_text(args[0], context.temp_allocator)
+			if nul := strings.index_byte(text, 0); nul >= 0 do text = text[:nul]
+			return value_int(i64(text_char_count(text))), ERROR_NONE
+		}
 		if args[0].kind == .String do return value_int(i64(text_char_count(args[0].s))), ERROR_NONE
 		if args[0].kind == .Bytes do return value_int(i64(len(args[0].bytes))), ERROR_NONE
 		return {}, errf(.Invalid_Type, "length() expects text or bytes")
@@ -466,7 +473,7 @@ eval_call_builtin :: proc(ctx: ^Eval_Ctx, call: Call_Expr, lowered: string, disp
 		defer strings.builder_destroy(&builder)
 		for arg in args {
 			if arg.kind == .Null do continue
-			strings.write_string(&builder, value_format(arg, context.temp_allocator))
+			strings.write_string(&builder, concat_piece(arg))
 			if strings.builder_len(builder) > sql_max_length() do return {}, sql_too_big()
 		}
 		return value_string(strings.clone(strings.to_string(builder))), ERROR_NONE
@@ -815,17 +822,14 @@ eval_call_builtin :: proc(ctx: ^Eval_Ctx, call: Call_Expr, lowered: string, disp
 	case "concat_ws":
 		if len(args) < 2 do return {}, errf(.Invalid_Argument, "concat_ws() takes a separator and values")
 		if args[0].kind == .Null do return value_null(), ERROR_NONE
-		separator := value_format(args[0], context.allocator)
-		defer delete(separator)
+		separator := concat_piece(args[0])
 		builder := strings.builder_make()
 		defer strings.builder_destroy(&builder)
 		first := true
 		for arg in args[1:] {
 			if arg.kind == .Null do continue
 			if !first do strings.write_string(&builder, separator)
-			piece := value_format(arg, context.allocator)
-			strings.write_string(&builder, piece)
-			delete(piece)
+			strings.write_string(&builder, concat_piece(arg))
 			first = false
 			if strings.builder_len(builder) > sql_max_length() do return {}, sql_too_big()
 		}
@@ -1541,6 +1545,18 @@ like_match :: proc(text, pattern: string, case_insensitive: bool, escape: u8 = 0
 			append(&tokens, Like_Token{kind = .Literal, ch = ch})
 		}
 	}
+	// `_` is one character, all of its UTF-8 bytes: 'é' LIKE '_' is true.
+	char_width :: proc(lead: u8) -> int {
+		switch {
+		case lead >= 0xF0:
+			return 4
+		case lead >= 0xE0:
+			return 3
+		case lead >= 0xC0:
+			return 2
+		}
+		return 1
+	}
 	ti := 0
 	pi := 0
 	star := -1
@@ -1548,7 +1564,12 @@ like_match :: proc(text, pattern: string, case_insensitive: bool, escape: u8 = 0
 	for ti < len(t) {
 		if pi < len(tokens) {
 			token := tokens[pi]
-			if token.kind == .Any || (token.kind == .Literal && token.ch == t[ti]) {
+			if token.kind == .Any {
+				ti = min(ti + char_width(t[ti]), len(t))
+				pi += 1
+				continue
+			}
+			if token.kind == .Literal && token.ch == t[ti] {
 				ti += 1
 				pi += 1
 				continue
@@ -1562,7 +1583,7 @@ like_match :: proc(text, pattern: string, case_insensitive: bool, escape: u8 = 0
 		}
 		if star != -1 {
 			pi = star + 1
-			match += 1
+			match = min(match + char_width(t[match]), len(t))
 			ti = match
 			continue
 		}
@@ -1570,6 +1591,15 @@ like_match :: proc(text, pattern: string, case_insensitive: bool, escape: u8 = 0
 	}
 	for pi < len(tokens) && tokens[pi].kind == .Star do pi += 1
 	return pi == len(tokens)
+}
+
+// concat_piece is the text concat() and concat_ws() join a value as: under
+// SQLite's rules its text, a blob's bytes as they are (concat(1, x'41') is
+// '1A'), as `||` makes it.
+@(private)
+concat_piece :: proc(v: Value) -> string {
+	if sqlite_rules_on() do return sqlite_cast(v, "TEXT").s
+	return value_format(v, context.temp_allocator)
 }
 
 // sqlite_round is SQLite's round(X, N): N is held to 0..30 (a negative N
