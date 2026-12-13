@@ -11,6 +11,7 @@ package sqlite_compat
 // "16" alone is the machine's byte order; LE and BE name one.
 
 import "core:c"
+import "core:slice"
 import "core:strings"
 
 import engine "../engine"
@@ -121,13 +122,19 @@ sqlite3_open16 :: proc "c" (filename: rawptr, ppDb: ^rawptr) -> c.int {
 sqlite3_errmsg16 :: proc "c" (handle: rawptr) -> rawptr {
 	context = engine.oom_context()
 	message := sqlite3_errmsg(handle)
-	db := db_of(handle)
+	db := db_of_errors(handle)
 	if db == nil {
 		@(static) out_of_memory := [?]u16{'o', 'u', 't', ' ', 'o', 'f', ' ', 'm', 'e', 'm', 'o', 'r', 'y', 0}
 		return raw_data(out_of_memory[:])
 	}
+	// Kept while the message does not change, as errmsg's is (FAC-7).
+	encoded := utf16_encode(string(message), NATIVE_BIG_ENDIAN)
+	if len(encoded) == len(db.last_error16) && slice.equal(encoded, db.last_error16) {
+		delete(encoded)
+		return raw_data(db.last_error16)
+	}
 	delete(db.last_error16)
-	db.last_error16 = utf16_encode(string(message), NATIVE_BIG_ENDIAN)
+	db.last_error16 = encoded
 	return raw_data(db.last_error16)
 }
 

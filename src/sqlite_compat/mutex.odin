@@ -95,7 +95,7 @@ sqlite3_mutex_notheld :: proc "c" (mutex: ^Sqlite3_Mutex) -> c.int {
 @(export)
 sqlite3_db_mutex :: proc "c" (handle: rawptr) -> ^Sqlite3_Mutex {
 	context = engine.oom_context()
-	db := db_of_unlocked(handle)
+	db := db_of_handle(handle)
 	if db == nil do return nil
 	return &db.mutex
 }

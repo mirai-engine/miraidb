@@ -664,6 +664,27 @@ def main() -> int:
         print("differs from SQLite:", line)
     assert not differences, f"{len(differences)} difference(s) from SQLite"
 
+    # What SQLite leaves undefined, the facade answers: a handle of one kind
+    # passed for another is misuse, not a read of the wrong struct, and a
+    # second blob close frees nothing twice (AUDIT-16 FAC-4, FAC-12).
+    kinds_db = ctypes.c_void_p()
+    assert lib.sqlite3_open(b":memory:", ctypes.byref(kinds_db)) == OK
+    assert lib.sqlite3_exec(kinds_db, b"CREATE TABLE k(b BLOB); INSERT INTO k VALUES (x'01')", None, None, None) == OK
+    kinds_stmt = ctypes.c_void_p()
+    assert lib.sqlite3_prepare_v2(kinds_db, b"SELECT 1", -1, ctypes.byref(kinds_stmt), None) == OK
+    assert lib.sqlite3_exec(kinds_stmt, b"SELECT 1", None, None, None) == 21, "a statement passed as a connection"
+    lib.sqlite3_finalize.argtypes = [ctypes.c_void_p]
+    assert lib.sqlite3_finalize(kinds_db) == 21, "a connection passed as a statement"
+    lib.sqlite3_finalize(kinds_stmt)
+    lib.sqlite3_blob_open.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_longlong, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)]
+    lib.sqlite3_blob_close.argtypes = [ctypes.c_void_p]
+    kinds_blob = ctypes.c_void_p()
+    assert lib.sqlite3_blob_open(kinds_db, b"main", b"k", b"b", 1, 0, ctypes.byref(kinds_blob)) == OK
+    assert lib.sqlite3_blob_close(kinds_blob) == OK
+    assert lib.sqlite3_blob_close(kinds_blob) == OK, "a second blob close"
+    assert lib.sqlite3_close(kinds_db) == OK
+    print("handle kinds: ok")
+
     print("rows:", rows)
     print("transactions:", transactions_ok)
     print("answers SQLite gives:", "all")

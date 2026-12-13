@@ -20,6 +20,7 @@ import re
 import sys
 
 import sqlite_abi_functions
+import sqlite_abi_handles
 import sqlite_abi_affinity
 import sqlite_abi_authorizer
 import sqlite_abi_collations
@@ -414,6 +415,7 @@ def observe(lib) -> dict[str, object]:
     sqlite_abi_memory.observe_mutexes(lib, seen)
     sqlite_abi_uri.observe(lib, seen)
     sqlite_abi_semantics.observe(lib, seen)
+    sqlite_abi_handles.observe(lib, seen)
 
     seen["errstr"] = [lib.sqlite3_errstr(code) for code in (*range(0, 30), 100, 101, 516, 19 | 8 << 8, 9999)]
     assert lib.sqlite3_close(db) == 0

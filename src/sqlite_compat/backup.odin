@@ -174,7 +174,11 @@ sqlite3_backup_init :: proc "c" (dest_handle: rawptr, dest_name: cstring, source
 	backup.dest = dest
 	backup.source = source
 	backup.source_store = source_store
-	engine.handle_register(rawptr(backup))
+	// Both connections stay open while the backup is: closing either one
+	// answers BUSY (AUDIT-16 FAC-5).
+	dest.backups += 1
+	source.backups += 1
+	engine.handle_register(rawptr(backup), .Sqlite_Backup)
 	return rawptr(backup)
 }
 
@@ -192,7 +196,7 @@ backup_image :: proc(backup: ^Backup) -> ([]u8, engine.Error) {
 
 @(private)
 backup_of :: proc(handle: rawptr) -> ^Backup {
-	if !engine.handle_is_live(handle) do return nil
+	if !engine.handle_is_live(handle, .Sqlite_Backup) do return nil
 	return cast(^Backup)handle
 }
 
@@ -203,6 +207,12 @@ sqlite3_backup_step :: proc "c" (handle: rawptr, pages: c.int) -> c.int {
 	context = engine.oom_context()
 	backup := backup_of(handle)
 	if backup == nil do return SQLITE_MISUSE
+	// A step reads one connection and writes the other: it holds both
+	// mutexes, the source's first, as SQLite takes them (AUDIT-16 FAC-11).
+	sqlite3_mutex_enter(&backup.source.mutex)
+	defer sqlite3_mutex_leave(&backup.source.mutex)
+	sqlite3_mutex_enter(&backup.dest.mutex)
+	defer sqlite3_mutex_leave(&backup.dest.mutex)
 	if backup.done do return SQLITE_DONE
 	if backup.code != SQLITE_OK do return backup.code
 	if backup.dest.conn.tx != nil || backup.source.conn.tx != nil {
@@ -272,15 +282,22 @@ sqlite3_backup_pagecount :: proc "c" (handle: rawptr) -> c.int {
 @(export)
 sqlite3_backup_finish :: proc "c" (handle: rawptr) -> c.int {
 	context = engine.oom_context()
-	backup := backup_of(handle)
-	if backup == nil do return SQLITE_OK
+	if !engine.handle_forget(handle, .Sqlite_Backup) do return SQLITE_OK
+	backup := cast(^Backup)handle
+	dest, source := backup.dest, backup.source
 	code := backup.code
 	if code == SQLITE_BUSY do code = SQLITE_OK
-	if code == SQLITE_OK && engine.handle_is_live(rawptr(backup.dest)) {
-		backup.dest.last_code, backup.dest.last_extended = SQLITE_OK, SQLITE_OK
-	}
-	engine.handle_forget(handle)
+	sqlite3_mutex_enter(&source.mutex)
+	source.backups -= 1
+	sqlite3_mutex_leave(&source.mutex)
+	sqlite3_mutex_enter(&dest.mutex)
+	dest.backups -= 1
+	if code == SQLITE_OK do dest.last_code, dest.last_extended = SQLITE_OK, SQLITE_OK
+	sqlite3_mutex_leave(&dest.mutex)
 	free(backup)
+	// A connection sqlite3_close_v2 left for this backup closes now.
+	db_release(dest)
+	db_release(source)
 	return code
 }
 

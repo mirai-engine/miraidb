@@ -130,9 +130,15 @@ Database :: struct {
 	// sqlite3_db_name answered for an attached database.
 	filename:      cstring,
 	attached_name: cstring,
-	// zombie is a connection sqlite3_close_v2 closed while statements were
-	// still open: it closes when the last one is finalized.
+	// zombie is a connection sqlite3_close_v2 closed while statements, blobs
+	// or backups were still open: it closes when the last one ends.
 	zombie: bool,
+	// blobs and backups count the blob handles open on this connection and the
+	// backups that read or write it. While any is open, sqlite3_close answers
+	// BUSY, as SQLite's does: it answered OK and freed what they still used
+	// (AUDIT-16 FAC-4, FAC-5).
+	blobs:   int,
+	backups: int,
 	// not_a_database is set by sqlite3_deserialize of bytes that are not a
 	// SQLite database (backup.odin).
 	not_a_database: bool,
@@ -156,6 +162,9 @@ Statement :: struct {
 	// until the next step, reset or finalize, and the engine's own strings are
 	// not NUL-terminated, so each answer is cloned here and freed then.
 	text_cache: [dynamic]cstring,
+	// column_names holds the names sqlite3_column_name handed out, by column,
+	// until finalize.
+	column_names: [dynamic]cstring,
 	// sql_text is the statement's own text as a C string, for sqlite3_sql: it
 	// lives until finalize, unlike the column answers in text_cache.
 	sql_text: cstring,
@@ -218,8 +227,29 @@ db_leave :: proc(db: ^Database) {
 // connection, which take the mutex themselves.
 @(private)
 db_of_unlocked :: proc(handle: rawptr) -> ^Database {
-	if !engine.handle_is_live(handle) do return nil
+	db := db_of_handle(handle)
+	// A handle from a failed open has no connection: SQLite calls it sick, and
+	// every entry point but the error ones and close answers misuse. Each used to
+	// reach through the missing connection and fault (AUDIT-16 FAC-2).
+	if db == nil || db.conn == nil do return nil
+	return db
+}
+
+// db_of_handle is the Database a live handle names, even one from a failed
+// open: for close, which frees it, and the mutex.
+@(private)
+db_of_handle :: proc(handle: rawptr) -> ^Database {
+	if !engine.handle_is_live(handle, .Sqlite_Connection) do return nil
 	return cast(^Database)handle
+}
+
+// db_of_errors is db_of for the calls that read a connection's error, which a
+// failed open's handle answers too.
+@(deferred_out = db_leave)
+db_of_errors :: proc(handle: rawptr) -> ^Database {
+	db := db_of_handle(handle)
+	if db != nil do sqlite3_mutex_enter(&db.mutex)
+	return db
 }
 
 // stmt_of is the statement a handle names, holding its connection's mutex until
@@ -238,7 +268,7 @@ stmt_leave :: proc(stmt: ^Statement) {
 
 @(private)
 stmt_of_unlocked :: proc(handle: rawptr) -> ^Statement {
-	if !engine.handle_is_live(handle) do return nil
+	if !engine.handle_is_live(handle, .Sqlite_Statement) do return nil
 	return cast(^Statement)handle
 }
 
@@ -349,9 +379,35 @@ Blob :: struct {
 	expired:  bool,
 }
 
+// db_in_use says whether something still uses the connection: a statement, a
+// blob or a backup. A zombie closes once nothing does.
 @(private)
+db_in_use :: proc(db: ^Database) -> bool {
+	return len(db.statements) > 0 || db.blobs > 0 || db.backups > 0
+}
+
+// db_release closes a zombie connection once its last user went: the caller
+// has just let go of a statement, a blob or a backup, and holds no mutex.
+@(private)
+db_release :: proc(db: ^Database) {
+	if db == nil || !db.zombie || db_in_use(db) do return
+	sqlite3_close(rawptr(db))
+}
+
+// blob_of is the blob a live handle names, holding its connection's mutex
+// until the calling scope ends. A blob was a bare cast: a read after close
+// faulted and a second close freed it twice (AUDIT-16 FAC-4, FAC-11).
+@(deferred_out = blob_leave)
 blob_of :: proc(handle: rawptr) -> ^Blob {
-	return cast(^Blob)handle
+	if !engine.handle_is_live(handle, .Sqlite_Blob) do return nil
+	blob := cast(^Blob)handle
+	sqlite3_mutex_enter(&blob.db.mutex)
+	return blob
+}
+
+@(private)
+blob_leave :: proc(blob: ^Blob) {
+	if blob != nil do sqlite3_mutex_leave(&blob.db.mutex)
 }
 
 
@@ -574,7 +630,7 @@ open_failed :: proc(ppDb: ^rawptr, code: c.int, message: string) -> c.int {
 	db.last_error = string(strings.clone_to_cstring(message))
 	db.filename = filename_make("", nil)
 	db.statements = make(map[rawptr]^Statement)
-	engine.handle_register(rawptr(db))
+	engine.handle_register(rawptr(db), .Sqlite_Connection)
 	ppDb^ = rawptr(db)
 	return code & 0xff
 }
@@ -647,7 +703,7 @@ open_database :: proc(filename: cstring, ppDb: ^rawptr, open_flags: c.int) -> c.
 	}
 	db.filename = filename_make(name, params)
 	db.statements = make(map[rawptr]^Statement)
-	engine.handle_register(rawptr(db))
+	engine.handle_register(rawptr(db), .Sqlite_Connection)
 	ppDb^ = rawptr(db)
 	return SQLITE_OK
 }
@@ -664,7 +720,7 @@ sqlite3_close :: proc "c" (handle: rawptr) -> c.int {
 	context = engine.oom_context()
 	// The mutex lives in what this frees: it is taken here and let go before
 	// the free, not by db_of's deferred release.
-	db := db_of_unlocked(handle)
+	db := db_of_handle(handle)
 	if db == nil do return SQLITE_OK
 	sqlite3_mutex_enter(&db.mutex)
 	locked := true
@@ -683,8 +739,8 @@ sqlite3_close :: proc "c" (handle: rawptr) -> c.int {
 	// SQLite answers SQLITE_BUSY while a statement is not finalized, and frees
 	// nothing: the caller finalizes and closes again (F6). Freeing them here, as
 	// this used to, told a caller that checked for BUSY that everything was gone.
-	if len(db.statements) > 0 {
-		set_error(db, "the connection has statements that are not finalized")
+	if db_in_use(db) {
+		set_error(db, "unable to close due to unfinalized statements or unfinished backups")
 		return SQLITE_BUSY
 	}
 	keys := make([dynamic]rawptr, 0, len(db.statements))
@@ -726,10 +782,10 @@ sqlite3_close :: proc "c" (handle: rawptr) -> c.int {
 @(export)
 sqlite3_close_v2 :: proc "c" (handle: rawptr) -> c.int {
 	context = engine.oom_context()
-	db := db_of_unlocked(handle)
+	db := db_of_handle(handle)
 	if db == nil do return SQLITE_OK
 	sqlite3_mutex_enter(&db.mutex)
-	if len(db.statements) > 0 {
+	if db_in_use(db) {
 		db.zombie = true
 		sqlite3_mutex_leave(&db.mutex)
 		return SQLITE_OK
@@ -742,11 +798,16 @@ sqlite3_close_v2 :: proc "c" (handle: rawptr) -> c.int {
 sqlite3_errmsg :: proc "c" (handle: rawptr) -> cstring {
 	context = engine.oom_context()
 	context = engine.oom_context()
-	db := db_of(handle)
+	db := db_of_errors(handle)
 	if db == nil do return "out of memory"
 	if db.conn == nil do return cstring(raw_data(db.last_error))
-	delete(db.last_error)
-	db.last_error = string(strings.clone_to_cstring(engine.embed_error(db.conn)))
+	// The text is replaced only when it changes, so the pointer a call returned
+	// stays valid across another errmsg, as SQLite's does: each call freed the
+	// one before (AUDIT-16 FAC-7).
+	if current := engine.embed_error(db.conn); current != db.last_error {
+		delete(db.last_error)
+		db.last_error = string(strings.clone_to_cstring(current))
+	}
 	// SQLite names success too: errmsg after a call that worked is "not an
 	// error", and after a step the code it answered.
 	if len(db.last_error) == 0 {
@@ -764,7 +825,7 @@ sqlite3_errmsg :: proc "c" (handle: rawptr) -> cstring {
 @(export)
 sqlite3_errcode :: proc "c" (handle: rawptr) -> c.int {
 	context = engine.oom_context()
-	db := db_of(handle)
+	db := db_of_errors(handle)
 	if db == nil do return SQLITE_ERROR
 	// The code the last exec or step answered, so a caller can tell a duplicate
 	// key (19) from a syntax error (1) without parsing the message (D25). In
@@ -779,7 +840,7 @@ sqlite3_errcode :: proc "c" (handle: rawptr) -> c.int {
 @(export)
 sqlite3_extended_errcode :: proc "c" (handle: rawptr) -> c.int {
 	context = engine.oom_context()
-	db := db_of(handle)
+	db := db_of_errors(handle)
 	if db == nil do return SQLITE_ERROR
 	return db.last_extended
 }
@@ -1146,7 +1207,7 @@ prepare :: proc(handle: rawptr, sql: cstring, nByte: c.int, ppStmt: ^rawptr, pzT
 	stmt.stmt = statement
 	stmt.sql_text = strings.clone_to_cstring(text[:end])
 	db.statements[rawptr(stmt)] = stmt
-	engine.handle_register(rawptr(stmt))
+	engine.handle_register(rawptr(stmt), .Sqlite_Statement)
 	ppStmt^ = rawptr(stmt)
 	return SQLITE_OK
 }
@@ -1174,11 +1235,13 @@ sqlite3_finalize :: proc "c" (handle: rawptr) -> c.int {
 	}
 	if stmt.db != nil do delete_key(&stmt.db.statements, handle)
 	// The last statement of a connection sqlite3_close_v2 left open closes it.
-	zombie := stmt.db != nil && stmt.db.zombie && len(stmt.db.statements) == 0 ? stmt.db : nil
+	zombie := stmt.db != nil && stmt.db.zombie && !db_in_use(stmt.db) ? stmt.db : nil
 	defer if zombie != nil do sqlite3_close(rawptr(zombie))
 	engine.handle_forget(handle)
 	stmt_clear_text_cache(stmt)
 	delete(stmt.text_cache)
+	for name in stmt.column_names do delete(name)
+	delete(stmt.column_names)
 	delete(stmt.wide_cache)
 	delete(stmt.value_cache)
 	for units in stmt.wide_names do delete(units)
@@ -1377,10 +1440,16 @@ sqlite3_column_name :: proc "c" (handle: rawptr, index: c.int) -> cstring {
 	context = engine.oom_context()
 	stmt := stmt_of(handle)
 	if stmt == nil do return nil
+	// A column that is not there has no name: NULL, as SQLite answers (FAC-14).
+	if index < 0 || int(index) >= engine.embed_column_count(stmt.stmt) do return nil
+	// The names live until finalize, as SQLite's do: they were freed by the next
+	// step (AUDIT-16 FAC-3). A name is made again only if it changed.
+	for len(stmt.column_names) <= int(index) do append(&stmt.column_names, nil)
 	name := engine.embed_column_name(stmt.stmt, int(index))
-	clone := strings.clone_to_cstring(name, context.allocator)
-	append(&stmt.text_cache, clone)
-	return clone
+	if kept := stmt.column_names[index]; kept != nil && string(kept) == name do return kept
+	delete(stmt.column_names[index])
+	stmt.column_names[index] = strings.clone_to_cstring(name, context.allocator)
+	return stmt.column_names[index]
 }
 
 @(export)
@@ -1630,7 +1699,7 @@ sqlite3_busy_timeout :: proc "c" (handle: rawptr, milliseconds: c.int) -> c.int 
 @(export)
 sqlite3_extended_result_codes :: proc "c" (handle: rawptr, onoff: c.int) -> c.int {
 	context = engine.oom_context()
-	db := db_of(handle)
+	db := db_of_errors(handle)
 	if db == nil do return SQLITE_MISUSE
 	db.extended = onoff != 0
 	// The mode is a preference of the caller, not a state of the database, so
@@ -1768,7 +1837,7 @@ sqlite3_errstr :: proc "c" (code: c.int) -> cstring {
 @(export)
 sqlite3_error_offset :: proc "c" (handle: rawptr) -> c.int {
 	context = engine.oom_context()
-	db := db_of(handle)
+	db := db_of_errors(handle)
 	if db == nil do return -1
 	return db.error_offset
 }
@@ -2226,6 +2295,8 @@ sqlite3_blob_open :: proc "c" (
 	blob.data = data
 	blob.is_text = is_text
 	blob.writable = flags != 0
+	db.blobs += 1
+	engine.handle_register(rawptr(blob), .Sqlite_Blob)
 	ppBlob^ = rawptr(blob)
 	return SQLITE_OK
 }
@@ -2306,13 +2377,18 @@ sqlite3_blob_write :: proc "c" (handle: rawptr, buffer: rawptr, count: c.int, of
 @(export)
 sqlite3_blob_close :: proc "c" (handle: rawptr) -> c.int {
 	context = engine.oom_context()
-	blob := blob_of(handle)
-	if blob == nil do return SQLITE_OK
+	if !engine.handle_forget(handle, .Sqlite_Blob) do return SQLITE_OK
+	blob := cast(^Blob)handle
+	db := blob.db
+	sqlite3_mutex_enter(&db.mutex)
+	db.blobs -= 1
+	sqlite3_mutex_leave(&db.mutex)
 	delete(blob.data)
 	delete(blob.table)
 	delete(blob.column)
 	delete(blob.key)
 	free(blob)
+	db_release(db)
 	return SQLITE_OK
 }
 
