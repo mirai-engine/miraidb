@@ -339,6 +339,8 @@ def main() -> int:
         answer = raw(port, b"GET /health HTTP/1.1\r\nX: " + b"a" * 70_000, 10)
         check("a header that passes its cap without ending is refused at once",
               answer.startswith(b"HTTP/1.1 413") and time.time() - started < 5, answer[:40])
+        answer = raw(port, http_post("/query", b"Upgrade: websocket\r\nSec-WebSocket-Key: x\r\n\r\n"))
+        check("an Upgrade line in a body is not an upgrade", not answer.startswith(b"HTTP/1.1 101"), answer[:40])
         check("the server is up after the framing checks", healthy(server, port))
     finally:
         stop(server)

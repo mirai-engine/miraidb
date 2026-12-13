@@ -172,19 +172,32 @@ http_response :: proc(status: int, content_type: string, body: []u8) -> []u8 {
 	return out
 }
 
+// http_header_value answers the value of the header line `name` (lower case,
+// without the colon) in a request's head: only the lines between the request
+// line and the blank line that ends them, each matched from its start. Looking
+// through the whole request found an Authorization or an Upgrade in a body
+// (AUDIT-16 NET-20), and "x-authorization:" passed for "authorization:".
+http_header_value :: proc(request: []u8, name: string) -> (string, bool) {
+	text := string(request)
+	if end := strings.index(text, "\r\n\r\n"); end >= 0 do text = text[:end]
+	first := true
+	for line in strings.split_lines_iterator(&text) {
+		if first {
+			first = false
+			continue
+		}
+		colon := strings.index_byte(line, ':')
+		if colon != len(name) || !strings.equal_fold(line[:colon], name) do continue
+		return strings.trim_space(line[colon + 1:]), true
+	}
+	return "", false
+}
+
 // http_bearer_token reads the Authorization header when it uses the Bearer
 // scheme. The socket loop calls it before routing so policies see the caller.
 http_bearer_token :: proc(request: []u8) -> (string, bool) {
-	text := string(request)
-	lower := strings.to_lower(text)
-	defer delete(lower)
-	position := strings.index(lower, "authorization:")
-	if position < 0 do return "", false
-	start := position + len("authorization:")
-	end := start
-	for end < len(text) && text[end] != '\r' && text[end] != '\n' do end += 1
-	value := strings.trim_space(text[start:end])
-	if !strings.has_prefix(strings.to_lower(value, context.temp_allocator), "bearer ") do return "", false
+	value, found := http_header_value(request, "authorization")
+	if !found || len(value) < len("bearer ") || !strings.equal_fold(value[:len("bearer ")], "bearer ") do return "", false
 	return strings.trim_space(value[len("bearer "):]), true
 }
 

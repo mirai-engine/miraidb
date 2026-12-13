@@ -96,28 +96,20 @@ ws_accept_key :: proc(key: string) -> string {
 	return encoded
 }
 
+// ws_is_upgrade answers whether the request's head asks for a WebSocket: an
+// Upgrade header whose value names it, not those words anywhere in the request.
 ws_is_upgrade :: proc(request: []u8) -> bool {
-	text := strings.to_lower(string(request))
-	defer delete(text)
-	return strings.index(text, "upgrade: websocket") >= 0
-}
-
-@(private)
-ws_header :: proc(request: []u8, name: string) -> (string, bool) {
-	text := string(request)
-	lower := strings.to_lower(text)
-	defer delete(lower)
-	position := strings.index(lower, name)
-	if position < 0 do return "", false
-	start := position + len(name)
-	end := start
-	for end < len(text) && text[end] != '\r' && text[end] != '\n' do end += 1
-	return strings.trim_space(text[start:end]), true
+	value, found := http_header_value(request, "upgrade")
+	if !found do return false
+	for token in strings.split_iterator(&value, ",") {
+		if strings.equal_fold(strings.trim_space(token), "websocket") do return true
+	}
+	return false
 }
 
 // ws_handshake answers a valid upgrade request with 101 and the accept key.
 ws_handshake :: proc(request: []u8) -> ([]u8, bool) {
-	key, found := ws_header(request, "sec-websocket-key:")
+	key, found := http_header_value(request, "sec-websocket-key")
 	if !found do return nil, false
 	accept := ws_accept_key(key)
 	defer delete(accept)

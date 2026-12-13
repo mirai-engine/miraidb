@@ -59,3 +59,23 @@ test_http_requests_the_parser_cannot_frame_are_refused :: proc(t: ^testing.T) {
 	refused(t, "GET /health HTTP/1.1\r\nX: aaaa", .Incomplete)
 	refused(t, "POST /query HTTP/1.1\r\nContent-Length: 3\r\n\r\nabc", .None)
 }
+
+// Who a request is and whether it asks for a WebSocket come from its header
+// lines only: a body that carried "Upgrade: websocket" got a 101, and one that
+// carried an Authorization line was taken for a token (AUDIT-16 NET-20).
+@(test)
+test_upgrade_and_bearer_come_from_the_header_lines :: proc(t: ^testing.T) {
+	in_body := transmute([]u8)string("POST /query HTTP/1.1\r\nContent-Length: 60\r\n\r\nUpgrade: websocket\r\nAuthorization: Bearer stolen\r\nx")
+	testing.expect(t, !db.ws_is_upgrade(in_body))
+	_, has_token := db.http_bearer_token(in_body)
+	testing.expect(t, !has_token)
+	lookalike := transmute([]u8)string("GET / HTTP/1.1\r\nX-Authorization: Bearer nope\r\nX-Upgrade: websocket\r\n\r\n")
+	testing.expect(t, !db.ws_is_upgrade(lookalike))
+	_, has_lookalike := db.http_bearer_token(lookalike)
+	testing.expect(t, !has_lookalike)
+	real := transmute([]u8)string("GET /wire HTTP/1.1\r\nupgrade: WebSocket\r\nAUTHORIZATION: bearer tok\r\n\r\n")
+	testing.expect(t, db.ws_is_upgrade(real))
+	token, has_real := db.http_bearer_token(real)
+	testing.expect(t, has_real)
+	testing.expect_value(t, token, "tok")
+}
