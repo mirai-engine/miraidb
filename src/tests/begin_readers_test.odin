@@ -55,3 +55,20 @@ test_open_begin_does_not_block_readers :: proc(t: ^testing.T) {
 	exec_ok(t, second, "INSERT INTO t VALUES (3)")
 	testing.expect_value(t, count_rows(t, first), i64(3))
 }
+
+// PRAGMA page_size=N and PRAGMA page_count take the store's lock to read. A
+// write transaction held that lock exclusively, so either one inside a BEGIN
+// waited for itself forever; it holds the writer now, and both answer.
+@(test)
+test_pragmas_inside_a_transaction_answer :: proc(t: ^testing.T) {
+	conn, open_err := db.embed_open(":memory:")
+	if !testing.expectf(t, db.error_ok(open_err), "open: %s", open_err.message) do return
+	defer db.embed_close(conn)
+	exec_ok(t, conn, "CREATE TABLE t (id INTEGER PRIMARY KEY)")
+	exec_ok(t, conn, "BEGIN")
+	exec_ok(t, conn, "INSERT INTO t VALUES (1)")
+	exec_ok(t, conn, "PRAGMA page_size = 8192")
+	exec_ok(t, conn, "PRAGMA page_count")
+	exec_ok(t, conn, "COMMIT")
+	testing.expect_value(t, count_rows(t, conn), i64(1))
+}
