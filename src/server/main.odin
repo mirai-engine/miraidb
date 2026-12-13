@@ -18,7 +18,7 @@ USAGE :: `miraidb-server - HTTP front end for a miraidb database
 Usage:
   miraidb-server <database> [--port=8080] [--any] [--allow-host] [--closed]
                             [--password=PASS] [--statement-timeout-ms=N] [--budget=N]
-                            [--jwt-audience=AUD] [--jwt-issuer=ISS]
+                            [--jwt-audience=AUD] [--jwt-issuer=ISS] [--auth-timeout-ms=N]
   miraidb-server <database> --issue-token=IDENTITY [--token-ttl-seconds=N]
 
 A server with credentials is closed: when it has a PostgreSQL password, when its
@@ -27,6 +27,11 @@ it is gets nothing but GET /health. An HTTP request carries a bearer token
 ("Authorization: Bearer mt_..."), a WebSocket sends it on the upgrade or in an
 AUTH message before anything else, and a PostgreSQL client answers SCRAM. A
 server without credentials accepts every client and says so when it starts.
+
+A client has --auth-timeout-ms (60000 by default, as PostgreSQL's
+authentication_timeout) to send its request, its WebSocket upgrade or its
+PostgreSQL startup and password; one that stays silent gives its place back.
+At most 64 clients are served at once; one more is answered 503.
 
 A JWT (HS256, with the database's key) must carry an exp and is refused before
 its nbf; with --jwt-audience or --jwt-issuer its aud or iss must name them too.
@@ -78,6 +83,7 @@ main :: proc() {
 	budget := u64(0)
 	password := ""
 	jwt_audience, jwt_issuer := "", ""
+	auth_timeout_ms := i64(60_000)
 	closed := false
 	issue_for := ""
 	token_ttl_seconds := i64(0)
@@ -107,6 +113,13 @@ main :: proc() {
 			token_ttl_seconds = i64(parsed)
 		case strings.has_prefix(arg, "--password="):
 			password = arg[len("--password="):]
+		case strings.has_prefix(arg, "--auth-timeout-ms="):
+			parsed, ok := strconv.parse_int(arg[len("--auth-timeout-ms="):])
+			if !ok || parsed < 0 {
+				fmt.eprintln("miraidb-server: --auth-timeout-ms needs a number of milliseconds")
+				os.exit(2)
+			}
+			auth_timeout_ms = i64(parsed)
 		case strings.has_prefix(arg, "--jwt-audience="):
 			jwt_audience = arg[len("--jwt-audience="):]
 		case strings.has_prefix(arg, "--jwt-issuer="):
@@ -161,6 +174,7 @@ main :: proc() {
 		server.pg_password = os.get_env("MIRAIDB_PG_PASSWORD", context.allocator)
 	}
 	server.timeout_us = statement_timeout_ms * 1000
+	server.auth_timeout = time.Duration(auth_timeout_ms) * time.Millisecond
 	// Credentials close the server: a client that does not prove who it is gets
 	// refused. Without them every client may do everything, which is worth
 	// saying where the operator reads.
@@ -198,6 +212,17 @@ main :: proc() {
 	for {
 		client, _, accept_err := net.accept_tcp(listener)
 		if accept_err != nil do continue
+		// The cap is checked before a thread exists: every client got a thread
+		// first and was counted inside it, so a flood of sockets was a flood of
+		// threads (AUDIT-14 Z-7).
+		if sync.atomic_load(&server.threads) >= db.HOST_MAX_CLIENTS {
+			reject := transmute([]u8)string("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+			net.set_option(client, .Send_Timeout, time.Second)
+			_, _ = net.send(client, reject)
+			net.close(client)
+			continue
+		}
+		sync.atomic_add(&server.threads, 1)
 		client_counter += 1
 		connection := new(Connection)
 		connection^ = Connection{port = &server, socket = client, owner = client_counter}
@@ -213,6 +238,10 @@ main :: proc() {
 Server :: struct {
 	host:        ^db.Host,
 	statements:  sync.Mutex,
+	// threads counts the connection threads alive; auth_timeout is how long a
+	// client may take to say who it is before its socket is closed.
+	threads:      int,
+	auth_timeout: time.Duration,
 	// registry guards `connections`. It is not the statement lock: a connection
 	// has to be able to register, and to finish its startup, while another
 	// connection runs a statement or waits inside a transaction. Sharing one
@@ -308,6 +337,8 @@ serve_connection :: proc(data: rawptr) {
 	// heap, and a block one heap made and the other freed crashed the server.
 	context = db.oom_context()
 	connection := (^Connection)(data)
+	server := connection.port
+	defer sync.atomic_sub(&server.threads, 1)
 	defer free(connection)
 	serve(connection)
 }
@@ -363,6 +394,9 @@ serve :: proc(connection: ^Connection) {
 	client := connection.socket
 	owner := connection.owner
 	defer net.close(client)
+	// Until the client has said who it is, a read waits at most the
+	// authentication timeout: a silent socket used to hold its place forever.
+	if connection.port.auth_timeout > 0 do net.set_option(client, .Receive_Timeout, connection.port.auth_timeout)
 	if !db.host_client_connect(host, owner) {
 		reject := transmute([]u8)string("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
 		_ = send(connection, reject)
@@ -431,6 +465,8 @@ serve :: proc(connection: ^Connection) {
 			if proved {
 				if session := db.host_client_session(host, owner); session != nil do db.session_set_identity(session, identity)
 			}
+			// A subscriber may listen in silence for as long as it likes.
+			net.set_option(client, .Receive_Timeout, time.Duration(0))
 			serve_frames(connection, proved)
 			return
 		}
@@ -624,6 +660,8 @@ serve_postgres :: proc(connection: ^Connection) {
 		ready := pg_ready_bytes()
 		_ = send(connection, ready)
 		delete(ready)
+		// Nothing to prove: a session may now wait for its next query.
+		net.set_option(client, .Receive_Timeout, time.Duration(0))
 	}
 	session := db.pg_session_init()
 	session.owner = connection.owner
@@ -665,6 +703,7 @@ serve_postgres :: proc(connection: ^Connection) {
 					delete(response)
 				}
 				if auth == .Failed do return
+				if auth == .Ready do net.set_option(client, .Receive_Timeout, time.Duration(0))
 				continue
 			}
 			if holding {
@@ -696,8 +735,10 @@ serve_postgres :: proc(connection: ^Connection) {
 
 // PG_MAX_MESSAGE bounds one frontend message, so a length field cannot make the
 // server buffer without limit. PostgreSQL's own limit for a query is 1 GiB; this
-// engine has no use for one larger than this.
-PG_MAX_MESSAGE :: 64 * 1024 * 1024
+// engine has no use for one larger than this. It was 64 MiB, which 64 clients
+// could make 4 GiB of buffers (AUDIT-14 Z-7); COPY sends its rows in messages
+// of their own.
+PG_MAX_MESSAGE :: 16 * 1024 * 1024
 
 // policy_send queues `bytes` in the client's outbox and writes them. When the
 // outbox budget is exceeded the message is discarded and the connection is

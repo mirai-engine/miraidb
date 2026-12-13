@@ -294,6 +294,61 @@ def main() -> int:
         out, err = stop(server)
     check("--closed does not warn", "warning" not in err, err)
 
+    # --- Limits (AUDIT-14 Z-7). ----------------------------------------------
+    # A client that connects and says nothing gives its place back when the
+    # authentication timeout ends: 64 silent sockets used to keep every other
+    # client out for as long as they stayed open. A PostgreSQL message is
+    # bounded at 16 MiB: a length past it closes the connection.
+    shutil.rmtree(os.path.join(work, "limits"), ignore_errors=True)
+    port = free_port()
+    server = start("_auth_tmp/limits", port, "--auth-timeout-ms=500")
+    silent = []
+    try:
+        check("the limits server starts", wait_healthy(port, server))
+        for _ in range(70):
+            try:
+                silent.append(socket.create_connection(("127.0.0.1", port), timeout=5))
+            except OSError:
+                break
+        time.sleep(0.2)
+        answered = False
+        deadline = time.time() + 5
+        while time.time() < deadline and not answered:
+            try:
+                connection = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+                connection.request("GET", "/health")
+                answered = connection.getresponse().status == 200
+                connection.close()
+            except OSError:
+                pass
+            if not answered:
+                time.sleep(0.1)
+        check("silent sockets give their place back", answered)
+        big = socket.create_connection(("127.0.0.1", port), timeout=5)
+        startup = struct.pack("!i", 196608) + b"user\0u\0database\0d\0\0"
+        big.sendall(struct.pack("!i", len(startup) + 4) + startup)
+        read_pg_message(big)  # the authentication answer
+        big.sendall(b"Q" + struct.pack("!i", 20 * 1024 * 1024))
+        big.settimeout(5)
+        closed = False
+        while True:
+            try:
+                data = big.recv(1024)
+            except socket.timeout:
+                break  # still open: the message was waited for
+            except OSError:
+                closed = True  # reset
+                break
+            if data == b"":
+                closed = True
+                break
+        big.close()
+        check("a 20 MiB PostgreSQL message closes the connection", closed)
+    finally:
+        for sock in silent:
+            sock.close()
+        stop(server)
+
     shutil.rmtree(work, ignore_errors=True)
     print(f"{'FAIL' if failures else 'ok'}: {failures} failure(s)")
     return 1 if failures else 0
