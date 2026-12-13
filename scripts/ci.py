@@ -188,6 +188,12 @@ def build_gates(args: argparse.Namespace) -> list[Gate]:
             gates.append(
                 Gate("SQLite file across processes", [args.windows_python, "scripts/sqlite_processes.py"])
             )
+            # Crashes and locks shared with SQLite on one file (R2.2): the
+            # facade killed along a commit, SQLite killed after a cache spill,
+            # a foreign WAL, a reader holding its transaction.
+            gates.append(
+                Gate("SQLite crashes across processes", [args.windows_python, "scripts/sqlite_crash_cross.py"])
+            )
             # SQLite's own command-line shell, built against SQLite and against
             # the facade: the same cases give the same output.
             gates.append(
