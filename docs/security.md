@@ -75,9 +75,14 @@ nothing changes) when it:
 
 - reads `_token` or `_meta`: `_meta` holds the key that signs every token and
   JWT, and reading it was minting any identity;
-- creates, writes, alters, renames or drops `_token`, `_meta`, `_role`,
-  `_grant`, `_policy` or `_owner`, directly or through a trigger or a view, or
-  puts a trigger on any table whose name starts with `_`;
+- creates, writes, alters, renames or drops any table whose name starts with
+  `_` (the engine's catalogs: tokens, grants, owners, triggers, views and the
+  rest), directly or through a trigger or a view, or puts a trigger on one. The
+  engine keeps those catalogs in step with what a client may do (CREATE VIEW,
+  CREATE TRIGGER on its own table, ALTER TABLE, full-text tables), but a client
+  never writes them itself;
+- sets a pragma that is the whole database's: `synchronous`,
+  `history_retention` or `page_size`;
 - runs `GRANT`, `REVOKE`, `CREATE POLICY` or `DROP POLICY`;
 - runs `SET identity`, which named any identity without a token.
 
@@ -133,8 +138,9 @@ it, so a row policy filters every delta as it filters the snapshot (Z-1).
   cap limit what one client can make the server hold, but not every input path
   is bounded yet: the hardening of network input is tracked in the project's
   plan. A client that has not authenticated is cut off after
-  `--auth-timeout-ms` (60 s by default), and a client over `max_clients` is
-  refused before a thread starts.
+  `--auth-timeout-ms` (60 s by default), counted from its connection, not from
+  its last read; a WebSocket on a closed server stays under that deadline until
+  its AUTH. A client over `max_clients` is refused before a thread starts.
 
 ## Connections
 

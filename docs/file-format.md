@@ -49,9 +49,20 @@ Every record is:
 
 A record is accepted only when the payload fits in the file, its checksum
 matches (when the log carries one) and its sequence is exactly one more than the previous accepted record.
-Replay stops at the first record that fails any of those checks. The valid
-length is then the end of the last accepted record; the file is truncated there
-so the next append starts on a clean boundary.
+Replay stops at the first record that fails any of those checks. When nothing
+the replay could trust follows it, that record is a torn tail: the valid length
+is the end of the last accepted record, and the file is truncated there so the
+next append starts on a clean boundary. When a record with a valid CRC32C and a
+later sequence follows it, the stop is damage, not a tail: the open is refused
+and the log left as it is, since cutting there would drop committed records.
+`miraidb repair <database>` (`Store_Options.repair_log`) cuts it at the damage
+when that loss is accepted.
+
+A compaction removes the later segments from the last one down before it
+replaces segment 0, so a crash leaves a run of segments whose records the
+snapshot already holds. Commits after such a crash are appended there, and the
+first of them follows the old records with a gap: replay accepts a record that
+is exactly the snapshot's sequence plus one after such a gap.
 
 Recording the sequence in the log makes reordering and accidental duplication
 detectable at replay time.

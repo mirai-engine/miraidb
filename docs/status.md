@@ -152,9 +152,10 @@ the gaps are named rather than left to be discovered.
   face against SQLite statement by statement, the
   measurements, the SQLite surface count, the heap sanitizer and the
   document check.
-- `miraidb` has 17 commands: `create`, `sql`, `sqlite`, `import-sqlite`,
+- `miraidb` has 18 commands: `create`, `sql`, `sqlite`, `import-sqlite`,
   `export-sqlite`, `repl`, `inspect`, `describe`, `bench`, `bench-read`,
-  `codegen`, `export`, `call`, `subscribe`, `check`, `compact`, `snapshot`.
+  `codegen`, `export`, `call`, `subscribe`, `check`, `compact`, `snapshot`,
+  `repair`.
 - The command line is decoded as UTF-8 (from the wide command line on Windows,
   where the usual argument path is the ANSI code page), and `--json` escapes a
   byte that does not form UTF-8 as `\u00XX`, so a document it prints always
@@ -177,7 +178,7 @@ the gaps are named rather than left to be discovered.
   under WSL (`scripts/ci.py`). Other targets (`linux_arm64`, `darwin_arm64`) are
   not checked by any gate. The POSIX lock carried a missing `core:sys/posix`
   import and two wrong integer types until the Linux build ran it.
-- 611 integration tests covering CRUD, recovery, constraints, transactions,
+- 618 integration tests covering CRUD, recovery, constraints, transactions,
   aggregates, indexes, joins, window functions, triggers, bind parameters,
   snapshots, compaction, migrations, reducers, subscriptions, the scheduler,
   the SQLite reader and writer, the C ABI facade and idempotency.
