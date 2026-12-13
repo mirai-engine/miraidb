@@ -214,6 +214,9 @@ rowid_alias_name :: proc(name: string) -> bool {
 @(private)
 rowid_value :: proc(source: Source) -> (Value, bool) {
 	if source.table == nil do return {}, false
+	// The row an outer join makes up for a side without a match has no
+	// values, and its rowid is NULL like its columns (it read 0).
+	if len(source.row.values) == 0 && len(source.table.schema.columns) > 0 && !source.table.schema.without_rowid do return value_null(), true
 	return schema_rowid_value(&source.table.schema, source.row)
 }
 

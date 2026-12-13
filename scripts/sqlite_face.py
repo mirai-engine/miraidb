@@ -103,6 +103,15 @@ BLOCKS: list[list[str]] = [
     [
         "SELECT 5 > CAST('4' AS TEXT), CAST('10' AS INTEGER) = '10', CAST(3 AS TEXT) = 3, CAST(1 AS BLOB) = 1, CAST('4' AS TEXT) < 5",
     ],
+    # The rowid of the row an outer join makes up is NULL.
+    [
+        "CREATE TABLE a(v)",
+        "CREATE TABLE b(v)",
+        "CREATE TABLE c(id INTEGER PRIMARY KEY, v)",
+        "INSERT INTO a VALUES (1)",
+        "SELECT b.rowid, b.rowid IS NULL, c.rowid, c.id, c.oid FROM a LEFT JOIN b ON 0 LEFT JOIN c ON 0",
+        "SELECT count(*) FROM a LEFT JOIN b ON 0 WHERE b.rowid IS NULL",
+    ],
 ]
 
 RUNNER = r'''
