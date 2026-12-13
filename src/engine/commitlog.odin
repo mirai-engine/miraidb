@@ -200,6 +200,10 @@ Commit_Log :: struct {
 	size:       i64,
 	base_seq:   u64,
 	pending:    int, // commits since the last sync in Batched mode
+	// deferred holds back the per-commit sync while a group commit appends
+	// its records; the group syncs once at its end (log_flush). A rotation
+	// still syncs, as the mode says.
+	deferred: bool,
 	// memory_mode keeps the log in a buffer instead of a file: commits are still
 	// recorded (for simulation and tests) but nothing is durable.
 	memory_mode: bool,
@@ -487,6 +491,7 @@ log_append :: proc(log: ^Commit_Log, commit_seq: u64, payload: []u8) -> Error {
 	}
 	log.size += i64(len(record))
 	if log.vfs == nil do log_index_write(log, commit_seq, record_offset)
+	if log.deferred do return ERROR_NONE
 	#partial switch log.durability {
 	case .Full:
 		if sync_err := log_file_sync(log.file); sync_err.kind != .None do return log_append_undo(log, record_offset, sync_err)

@@ -26,7 +26,7 @@ Crash_Run :: struct {
 }
 
 @(private = "file")
-crash_workload :: proc(t: ^testing.T, vfs: ^db.Vfs, durability: db.Durability, segment: i64) -> (run: Crash_Run) {
+crash_workload :: proc(t: ^testing.T, vfs: ^db.Vfs, durability: db.Durability, segment: i64, grouped: bool) -> (run: Crash_Run) {
 	store, open_err := db.store_open(
 		"crash",
 		{persistent = true, create = true, durable = true, durability = durability, vfs = vfs, log_segment_bytes = segment},
@@ -39,10 +39,15 @@ crash_workload :: proc(t: ^testing.T, vfs: ^db.Vfs, durability: db.Durability, s
 	if db.error_ok(run_err(t, store, "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")) {
 		run.created_at = db.vfs_crash_steps(vfs)
 	}
+	if grouped do run_err(t, store, "CREATE TABLE pad (id INTEGER PRIMARY KEY, v TEXT)")
 	for i in 1 ..= CRASH_ROWS {
 		run.started = i
 		statement := fmt.tprintf("INSERT INTO t VALUES (%d, 'row %d of the crash workload')", i, i)
-		if db.error_ok(run_err(t, store, statement)) do run.acked[i - 1] = db.vfs_crash_steps(vfs)
+		if grouped {
+			if crash_group(store, i) do run.acked[i - 1] = db.vfs_crash_steps(vfs)
+		} else if db.error_ok(run_err(t, store, statement)) {
+			run.acked[i - 1] = db.vfs_crash_steps(vfs)
+		}
 		if i == CRASH_ROWS / 2 {
 			compact_err := db.store_compact(store)
 			db.error_free(&compact_err)
@@ -50,6 +55,36 @@ crash_workload :: proc(t: ^testing.T, vfs: ^db.Vfs, durability: db.Durability, s
 	}
 	db.store_close(store)
 	return
+}
+
+// crash_group commits a row of t and one of pad as one group, as the commit
+// queue does: two records, one sync at the end, and with small segments the
+// second record opens a new segment while the first is not synced yet. (Two
+// prepared inserts into one table collide on their row ids: DE-46.)
+@(private = "file")
+crash_group :: proc(store: ^db.Store, id: int) -> bool {
+	prepared: [2]^db.Prepared_Tx
+	defer for p in prepared do if p != nil do db.prepared_destroy(p)
+	for table, i in ([2]string{"t", "pad"}) {
+		tx := db.tx_begin_write(store)
+		statement := fmt.tprintf("INSERT INTO %s VALUES (%d, 'row %d of the crash workload')", table, id, id)
+		result, err := db.sql_execute_in_tx(tx, statement)
+		db.sql_result_destroy(&result)
+		if !db.error_ok(err) {
+			db.error_free(&err)
+			db.tx_rollback(tx)
+			return false
+		}
+		prepare_err: db.Error
+		prepared[i], prepare_err = db.tx_prepare(tx)
+		if !db.error_ok(prepare_err) {
+			db.error_free(&prepare_err)
+			return false
+		}
+	}
+	_, commit_err := db.store_commit_prepared(store, prepared[:])
+	defer db.error_free(&commit_err)
+	return db.error_ok(commit_err)
 }
 
 // crash_check reopens one image and says what is wrong with it, "" when nothing.
@@ -92,17 +127,17 @@ crash_check :: proc(image: ^db.Vfs, run: Crash_Run, step: u64, durability: db.Du
 // crash_sweep crashes the workload at every step in `mode` and reports the
 // images that came back wrong.
 @(private = "file")
-crash_sweep :: proc(t: ^testing.T, mode: db.Crash_Mode, durability: db.Durability, segment: i64) -> (failures: int, steps: u64) {
+crash_sweep :: proc(t: ^testing.T, mode: db.Crash_Mode, durability: db.Durability, segment: i64, grouped := false) -> (failures: int, steps: u64) {
 	{
 		vfs := db.vfs_crash_new()
 		defer db.vfs_crash_destroy(vfs)
-		crash_workload(t, vfs, durability, segment)
+		crash_workload(t, vfs, durability, segment, grouped)
 		steps = db.vfs_crash_steps(vfs)
 	}
 	for step in 1 ..= steps {
 		vfs := db.vfs_crash_new()
 		db.vfs_crash_arm(vfs, step, mode)
-		run := crash_workload(t, vfs, durability, segment)
+		run := crash_workload(t, vfs, durability, segment, grouped)
 		image := db.vfs_crash_take_image(vfs)
 		db.vfs_crash_destroy(vfs)
 		if image == nil do continue
@@ -131,6 +166,12 @@ test_crash_at_every_step :: proc(t: ^testing.T) {
 				fmt.sbprintf(&report, "%v/%v/%d %d/%d ", mode, durability, segment, failures, steps)
 			}
 		}
+	}
+	// Group commits sync once per group, over the same small segments.
+	for mode in db.Crash_Mode {
+		failures, steps := crash_sweep(t, mode, .Full, 300, grouped = true)
+		testing.expectf(t, failures == 0, "%v grouped: %d of %d crash points broke the database", mode, failures, steps)
+		fmt.sbprintf(&report, "%v/grouped %d/%d ", mode, failures, steps)
 	}
 	log.infof("crash sweep: %s", strings.to_string(report))
 }

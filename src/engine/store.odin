@@ -2225,8 +2225,22 @@ store_commit_prepared :: proc(store: ^Store, prepared: []^Prepared_Tx) -> (int, 
 	sync.lock(&store.mutex)
 	seq := store.commit_seq
 	log_before := store.log.size
-	saved_durability := store.log.durability
-	store.log.durability = .None
+	segment_before := store.log.segment
+	// The group syncs once at its end. It used to set the durability to None
+	// for that, and a rotation inside the group then left the segment it
+	// closed and the one it opened unsynced (AUDIT-14 D-7).
+	store.log.deferred = true
+	defer store.log.deferred = false
+	// rewind takes back what the group appended. Records in a segment the group
+	// already closed cannot be taken back: the store then refuses writes until
+	// it is reopened and the log says what was committed.
+	rewind :: proc(store: ^Store, size: i64, segment: int, cause: Error) {
+		if store.log.segment == segment {
+			error_drop(log_rewind(&store.log, size))
+		} else {
+			store_damage(store, cause)
+		}
+	}
 	written := 0
 	for group in prepared {
 		if group == nil do continue
@@ -2234,8 +2248,7 @@ store_commit_prepared :: proc(store: ^Store, prepared: []^Prepared_Tx) -> (int, 
 			seq += 1
 			if log_err := log_append(&store.log, seq, group.payload); log_err.kind != .None {
 				// The commit already failed; a rewind that fails too is not the error to report.
-				error_drop(log_rewind(&store.log, log_before))
-				store.log.durability = saved_durability
+				rewind(store, log_before, segment_before, log_err)
 				sync.unlock(&store.mutex)
 				return written, log_err
 			}
@@ -2253,14 +2266,13 @@ store_commit_prepared :: proc(store: ^Store, prepared: []^Prepared_Tx) -> (int, 
 				clear(&store.traded)
 				store_damage(store, apply_err)
 				// The commit already failed; a rewind that fails too is not the error to report.
-				error_drop(log_rewind(&store.log, log_before))
-				store.log.durability = saved_durability
+				rewind(store, log_before, segment_before, apply_err)
 				sync.unlock(&store.mutex)
 				return written, apply_err
 			}
 		}
 	}
-	store.log.durability = saved_durability
+	store.log.deferred = false
 	store.commit_seq = seq
 	store.last_commit_us = now_microseconds()
 	store_note_commit_time(store, seq, store.last_commit_us)
