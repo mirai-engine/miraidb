@@ -290,9 +290,12 @@ ALTER TABLE t ALTER qty SET DATA TYPE REAL;  -- the standard's spelling
   A generated column is refused, because its value is computed rather than stored.
 - Text that names a column — a generated expression, a trigger body, a policy
   condition, a view — is stored as written and is **not** rewritten by a rename.
-- Inside an explicit transaction, a renamed table keeps answering to its old
-  name until `COMMIT`, and the new name is not visible before then. Statements
-  that follow a rename in the same transaction should use the old name.
+- Inside an explicit transaction, the statements after a rename see the table
+  under its new name only, as in SQLite; a table the transaction created can be
+  renamed too, so SQLite's way of rebuilding a table (create the new one, copy,
+  drop the old one, rename) runs in one transaction. A table renamed in a
+  transaction keeps its old name in the database until `COMMIT`, so another
+  table cannot be renamed to it before then.
 - A virtual table (full-text or spatial) keeps the column names its index was
   built with, so renaming one is refused.
 
@@ -502,7 +505,8 @@ is `NULL`, and `DISTINCT` keeps one of each.
 - `WHERE` asks a value for its truth. A number is true when it is not zero, and a
   text is converted to a number first, as SQLite does: its numeric prefix counts,
   so `'12'` is true, `'12a'` is true, `'a'` is false, `''` is false and `'0'` is
-  false. The same rule governs `CASE WHEN`, `HAVING` and a policy's `USING`.
+  false. The same rule governs `CASE WHEN`, `HAVING`, a policy's `USING`,
+  `IS TRUE` and `IS FALSE`, and `iif(...)`, which is a `CASE`.
   Comparison stays strict: `1 = '1'` is a type error, not a match.
 - `INSERT OR REPLACE` deletes every row the new one collides with, on the primary
   key or on any unique index, and then inserts: two rows that collide under two
@@ -1003,7 +1007,11 @@ DROP TRIGGER audit_insert;
   write. The condition is checked when `CREATE TRIGGER` parses it, so a typo is
   reported there rather than on the first write.
 - `UPDATE OF <columns>` fires only for an UPDATE whose SET names one of them. A
-  trigger that fires itself stops at a depth of 8 and fails the statement.
+  trigger does not fire again while it is running, as in SQLite with
+  `recursive_triggers` off: a trigger whose body writes its own table, or two
+  that write each other's, stop there instead of failing. Chains of different
+  triggers nest up to 1 000 deep, and less when the thread's stack would not
+  hold them; past that the statement fails.
 - `RAISE(IGNORE)` skips the row that fired the trigger and the statement goes
   on; `RAISE(ABORT, 'message')` takes the statement back, `RAISE(FAIL, …)` keeps
   the rows it wrote before this one, and `RAISE(ROLLBACK, …)` ends the

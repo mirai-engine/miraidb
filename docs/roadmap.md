@@ -82,7 +82,7 @@ the CI gate checks; they are not a comparison with the reference.
 
 | Dimension | Baseline today | Contract |
 |---|---|---|
-| Insert throughput | 46 838 /s on the 20k gate (baseline 42 219); 54 580 /s over 50k, run directly | not worse on the same hardware. CI fails on bytes per row (10%) only, and reports wall clock twice per run, because this machine alone moved a metric by 30x with no code change; `--strict-time` enforces 10% on a quiet machine |
+| Insert throughput | 46 838 /s on the 20k gate (baseline 42 219); 54 580 /s over 50k, run directly | not worse on the same hardware. CI fails on bytes per row (10%), and on a time only past three times its baseline, because this machine alone moved a metric by 30x with no code change; `--strict-time` enforces 10% on a quiet machine |
 | Read transaction, anyone reading | **1.5 µs** on the gate (20 000 rows, warm); opening one after a commit is **6.2 µs**: it copies nothing | costs one reference per table |
 | Commit with a read open | **0.19 ms** over 50 000 rows (0.15 over 20 000): it shares the rows by block, the index trees by node and the arena with the reader, and copies what it writes (R7) | under 1 ms over 50 000 rows, a gate of `scripts/bench.py --check` |
 | Commit record | one record, CRC32C, group commit | durability never traded for speed silently |
@@ -93,7 +93,7 @@ the CI gate checks; they are not a comparison with the reference.
 | Subscription delta | O(rows touched), for a join too: an equi-join is indexed by its key | O(rows touched) for the table the commit changed |
 
 Every row of this table is met today. `scripts/bench.py` gates bytes per row and
-the commit with a read open; its timings are reported, not enforced, unless
-`--strict-time` is given. The read and commit numbers come from `bench-read`, and the subscription row by
+the commit with a read open; its timings fail past three times the baseline,
+and past 10% with `--strict-time`. The read and commit numbers come from `bench-read`, and the subscription row by
 `test_join_subscription_probes_the_join_key`. The engineering gates are listed in
-`docs/status.md` and run by `scripts/ci.py` (46 gates).
+`docs/status.md` and run by `scripts/ci.py` (48 gates).

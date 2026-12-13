@@ -147,7 +147,7 @@ the gaps are named rather than left to be discovered.
 ### Tooling
 
 - `python3 scripts/ci.py` runs every gate in one command and reports each one;
-  it is what "green" means. 46 gates (`--list` prints them): the suite, the
+  it is what "green" means. 48 gates (`--list` prints them): the suite, the
   corpus, the smokes, CPython's own sqlite3 tests on the facade, the SQLite
   face against SQLite statement by statement, the
   measurements, the SQLite surface count, the heap sanitizer and the
@@ -178,7 +178,7 @@ the gaps are named rather than left to be discovered.
   under WSL (`scripts/ci.py`). Other targets (`linux_arm64`, `darwin_arm64`) are
   not checked by any gate. The POSIX lock carried a missing `core:sys/posix`
   import and two wrong integer types until the Linux build ran it.
-- 628 integration tests covering CRUD, recovery, constraints, transactions,
+- 641 integration tests covering CRUD, recovery, constraints, transactions,
   aggregates, indexes, joins, window functions, triggers, bind parameters,
   snapshots, compaction, migrations, reducers, subscriptions, the scheduler,
   the SQLite reader and writer, the C ABI facade and idempotency.
