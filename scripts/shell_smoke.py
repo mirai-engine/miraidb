@@ -150,7 +150,18 @@ def main() -> int:
         accepted = ask("INSERT INTO r (id, name) VALUES (3, 'c')")
         stamped = ask("SELECT length(at) FROM r WHERE id = 3")
 
+        # check and inspect read: a log a crash left with a torn record at its end
+        # keeps it, where a writer's open cut it back (AUDIT-14 D-10).
+        log_path = os.path.join(database, "log")
+        with open(log_path, "ab") as handle:
+            handle.write(b"\x07torn!")
+        torn_size = os.path.getsize(log_path)
+        checked = subprocess.run([BINARY, "check", windows_path(database)], capture_output=True, text=True, timeout=120)
+        inspected = subprocess.run([BINARY, "inspect", windows_path(database)], capture_output=True, text=True, timeout=120)
+        untouched = os.path.getsize(log_path) == torn_size
+
         checks = {
+            "check and inspect leave the log alone": untouched and checked.returncode == 0 and inspected.returncode == 0,
             "last line without newline": "tail-without-newline" in tail.stdout,
             "json keeps the real": real.stdout.strip() == "[[1.0,1,1.5]]",
             "argv is utf-8": utf8_rows == [["C3A9", 1, "\u00e9"]],

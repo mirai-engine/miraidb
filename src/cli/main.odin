@@ -473,7 +473,9 @@ main :: proc() {
 		print_result(result)
 	case "inspect":
 		if len(arguments) < 1 do usage_error("inspect needs a database path")
-		store, err := db.store_open(arguments[0], {persistent = persistent, create = false, durable = false})
+		// A reader: it does not cut back a log a crash left torn, and it runs
+		// beside the writer (AUDIT-14 D-10).
+		store, err := db.store_open(arguments[0], {persistent = persistent, create = false, durable = false, read_only = persistent})
 		if !db.error_ok(err) do fail(err)
 		defer db.store_close(store)
 		inspect(store)
@@ -493,7 +495,7 @@ main :: proc() {
 		fmt.printfln("wrote %s/snapshot at commit sequence %d", arguments[0], store.commit_seq)
 	case "check":
 		if len(arguments) < 1 do usage_error("check needs a database path")
-		store, err := db.store_open(arguments[0], {persistent = persistent, create = false, durable = false})
+		store, err := db.store_open(arguments[0], {persistent = persistent, create = false, durable = false, read_only = persistent})
 		if !db.error_ok(err) do fail(err)
 		defer db.store_close(store)
 		check(store)
