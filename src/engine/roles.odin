@@ -11,6 +11,7 @@ package engine
 
 import "core:fmt"
 import "core:strings"
+import "core:sync"
 
 ROLE_TABLE :: "_role"
 GRANT_TABLE :: "_grant"
@@ -143,8 +144,9 @@ sql_exec_grant :: proc(tx: ^Tx, stmt: Grant_Stmt) -> (Sql_Result, Error) {
 	if ensure_err := roles_ensure_tables(tx); ensure_err.kind != .None {
 		return {}, ensure_err
 	}
-	// The next write re-reads the catalog.
-	tx.store.grants_checked = false
+	// This transaction reads the catalog it changes; the store's cache is
+	// cleared when the commit applies it.
+	tx.grants_changed = true
 	if len(stmt.table) == 0 {
 		// Role membership.
 		if len(stmt.identity) == 0 {
@@ -234,17 +236,19 @@ has_role :: proc(tx: ^Tx, role: string) -> (bool, Error) {
 @(private)
 grants_active :: proc(tx: ^Tx) -> bool {
 	if !tx_system_table_exists(tx, GRANT_TABLE, &tx.grant_probe) do return false
-	if !tx.store.grants_checked {
-		tx.store.grants_checked = true
-		tx.store.grants_active = false
-		result, err := sql_execute_in_tx_params(tx, "SELECT 1 FROM _grant LIMIT 1", nil)
-		if err.kind == .None {
-			tx.store.grants_active = len(result.rows) > 0
-			sql_result_destroy(&result)
-		}
-		error_free(&err)
+	state := sync.atomic_load(&tx.store.grants_state)
+	if state != 0 && !tx.grants_changed do return state == 2
+	active := false
+	result, err := sql_execute_in_tx_params(tx, "SELECT 1 FROM _grant LIMIT 1", nil)
+	if err.kind == .None {
+		active = len(result.rows) > 0
+		sql_result_destroy(&result)
 	}
-	return tx.store.grants_active
+	error_free(&err)
+	// A transaction that changed the catalog answers for itself alone: its
+	// rows are not committed, and a rollback would have left them cached.
+	if !tx.grants_changed do sync.atomic_store(&tx.store.grants_state, active ? 2 : 1)
+	return active
 }
 
 // permission_allows says whether the current identity may write to a table.

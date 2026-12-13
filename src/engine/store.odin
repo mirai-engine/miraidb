@@ -84,6 +84,10 @@ Store :: struct {
 	// system. A virtual file system and an in-memory log have no second process.
 	lock: Db_Lock,
 	mutex:         sync.RW_Mutex,
+	// side guards what a statement changes outside its transaction, which a
+	// reader may walk at the same time: the connected virtual tables and the
+	// listeners.
+	side:          sync.Recursive_Mutex,
 	tables:        map[string]^Table,
 	// arenas are transaction arenas a closed transaction handed back, emptied
 	// and ready. Opening an arena maps and commits fresh pages (VirtualAlloc on
@@ -167,10 +171,11 @@ Store :: struct {
 	// (Session.cancelled). It is cooperative: a running statement checks it
 	// between rows, so the caller still owns the outcome.
 	cancelled:     bool,
-	// grants_checked caches whether the permission catalog has any rows, so a
-	// database that never granted anything skips the check entirely.
-	grants_checked: bool,
-	grants_active:  bool,
+	// grants_state caches whether the permission catalog has any rows, so a
+	// database that never granted anything skips the check entirely: 0 not
+	// known, 1 none, 2 some. Atomic: readers fill it while a writer runs, and a
+	// commit that writes the catalog clears it.
+	grants_state: int,
 	// token_key is the HMAC key credential digests are built with, loaded on
 	// first use. It lives here rather than on the Host because a token is a
 	// property of the database: an embedded connection that never built a Host
@@ -1612,6 +1617,8 @@ store_row_table :: proc(store: ^Store, name: string, cache: ^Apply_Cache) -> (^T
 // there the row it replaced or removed, in `old_alloc` (Commit_Changes.old).
 store_apply :: proc(store: ^Store, op: Store_Op, cache: ^Apply_Cache = nil, old: ^[]Value = nil, old_alloc := context.allocator) -> Error {
 	if store_op_changes_catalog(op) do store_catalog_changed(store)
+	// The permission catalog changed: what grants_active cached is not known.
+	if op.name == GRANT_TABLE do sync.atomic_store(&store.grants_state, 0)
 	// Any other op may create, replace or drop a table: the cache forgets.
 	if cache != nil && op.kind != .Insert && op.kind != .Update && op.kind != .Delete do cache^ = {}
 	switch op.kind {
@@ -1997,6 +2004,10 @@ Notification_Deliver :: proc(ctx: rawptr, owner: u64, channel, payload: string)
 // first time, the name is cloned: the statement's arena goes away with the
 // statement, and the key outlives it.
 store_listen :: proc(store: ^Store, owner: u64, channel: string) {
+	// LISTEN runs in a statement, and other connections listen and notify at
+	// the same time (AUDIT-14 C-3).
+	sync.recursive_mutex_lock(&store.side)
+	defer sync.recursive_mutex_unlock(&store.side)
 	if store.listeners == nil do store.listeners = make(map[Listener_Key]bool)
 	// The stored spelling is kept for every listener of a channel, but each key
 	// owns its own copy: shared, store_close freed one string once per owner
@@ -2011,6 +2022,8 @@ store_listen :: proc(store: ^Store, owner: u64, channel: string) {
 // there is one.
 @(private)
 store_listener_channel :: proc(store: ^Store, channel: string) -> (string, bool) {
+	sync.recursive_mutex_lock(&store.side)
+	defer sync.recursive_mutex_unlock(&store.side)
 	for key in store.listeners {
 		if strings.equal_fold(key.channel, channel) do return key.channel, true
 	}
@@ -2020,6 +2033,8 @@ store_listener_channel :: proc(store: ^Store, channel: string) -> (string, bool)
 // store_unlisten takes an owner off one channel, or off every channel it listens
 // to. It reports whether there was anything to take it off.
 store_unlisten :: proc(store: ^Store, owner: u64, channel: string, all: bool) -> bool {
+	sync.recursive_mutex_lock(&store.side)
+	defer sync.recursive_mutex_unlock(&store.side)
 	removed := false
 	dropped := make([dynamic]Listener_Key, 0, len(store.listeners), context.temp_allocator)
 	for key in store.listeners {
@@ -2039,6 +2054,8 @@ store_unlisten :: proc(store: ^Store, owner: u64, channel: string, all: bool) ->
 // store_notify delivers one NOTIFY to every listener of the channel but the
 // sender, which is what PostgreSQL does, and answers how many heard it.
 store_notify :: proc(store: ^Store, from: u64, channel, payload: string) -> int {
+	sync.recursive_mutex_lock(&store.side)
+	defer sync.recursive_mutex_unlock(&store.side)
 	delivered := 0
 	for key in store.listeners {
 		if key.owner == from do continue

@@ -2,6 +2,7 @@ package engine
 
 import "base:runtime"
 import "core:strings"
+import "core:sync"
 
 // --- Virtual tables a program implements ------------------------------------
 //
@@ -96,6 +97,8 @@ store_register_vtab_module :: proc(store: ^Store, name: string, module: Vtab_Mod
 // serves, and reports whether it was there.
 store_unregister_vtab_module :: proc(store: ^Store, name: string) -> bool {
 	if store == nil || store.vtab_modules == nil do return false
+	sync.recursive_mutex_lock(&store.side)
+	defer sync.recursive_mutex_unlock(&store.side)
 	for key, module in store.vtab_modules {
 		if !strings.equal_fold(key, name) do continue
 		for i := len(store.vtabs) - 1; i >= 0; i -= 1 {
@@ -132,6 +135,8 @@ store_vtab_close :: proc(store: ^Store) {
 	delete(store.vtab_modules)
 	store.vtab_modules = nil
 	// What is left belongs to the engine's own modules.
+	sync.recursive_mutex_lock(&store.side)
+	defer sync.recursive_mutex_unlock(&store.side)
 	for vtab in store.vtabs do vtab_free(vtab)
 	delete(store.vtabs)
 	store.vtabs = nil
@@ -176,6 +181,10 @@ vtab_catalog_entry :: proc(tx: ^Tx, name: string) -> (module: string, args: []st
 vtab_find :: proc(tx: ^Tx, name: string) -> (^Vtab, bool, Error) {
 	store := tx.store
 	if store == nil do return nil, false, ERROR_NONE
+	// The list is walked and grown here by readers and by a writer's statement
+	// at once (AUDIT-14 C-3).
+	sync.recursive_mutex_lock(&store.side)
+	defer sync.recursive_mutex_unlock(&store.side)
 	if (store.vtab_modules == nil || len(store.vtab_modules) == 0) && !strings.equal_fold(name, SERIES_MODULE) && len(store.vtabs) == 0 {
 		return nil, false, ERROR_NONE
 	}
@@ -214,6 +223,8 @@ vtab_connect :: proc(store: ^Store, module: Vtab_Module, module_name: string, na
 		handle  = handle,
 		columns = columns,
 	}
+	sync.recursive_mutex_lock(&store.side)
+	defer sync.recursive_mutex_unlock(&store.side)
 	if store.vtabs == nil do store.vtabs = make([dynamic]^Vtab, 0, 4, alloc)
 	append(&store.vtabs, vtab)
 	return vtab, ERROR_NONE
@@ -305,11 +316,13 @@ vtab_drop :: proc(tx: ^Tx, name: string) -> (bool, Error) {
 		if module.disconnect != nil {
 			if err := module.disconnect(module.ctx, vtab.handle, true); err.kind != .None do return true, err
 		}
+		sync.recursive_mutex_lock(&tx.store.side)
 		for candidate, i in tx.store.vtabs {
 			if candidate != vtab do continue
 			vtab_list_remove(&tx.store.vtabs, i)
 			break
 		}
+		sync.recursive_mutex_unlock(&tx.store.side)
 		vtab_free(vtab)
 	}
 	drop_row := strings.concatenate({"DELETE FROM ", VIRTUAL_TABLE, " WHERE name = ?"}, tx.alloc)

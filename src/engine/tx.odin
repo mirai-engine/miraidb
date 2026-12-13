@@ -175,6 +175,9 @@ Tx :: struct {
 	// only when this transaction creates, drops or renames a table or rolls back
 	// to a savepoint, which reset them.
 	grant_probe:         Probe_State,
+	// grants_changed says a GRANT or REVOKE ran in this transaction: it reads
+	// the permission catalog itself instead of the store's cache.
+	grants_changed:      bool,
 	trigger_probe:       Probe_State,
 	// trigger_memo is what trigger_list answered in this transaction, by
 	// table, event, timing and catalog generation (trigger.odin).
