@@ -5,6 +5,7 @@ import "core:mem/virtual"
 import "core:slice"
 import "core:strings"
 import "core:sync"
+import "core:time"
 import "base:intrinsics"
 
 // A Tx is one transaction. A write transaction holds the store's write lock for
@@ -72,6 +73,12 @@ Tx :: struct {
 	// that table first, so what this transaction reads cannot change under it.
 	use_frozen:   bool,
 	locked:       bool,
+	// writer_held says this write transaction holds the store's writer;
+	// keep_writer, that its commit lets it go itself, after the flush.
+	// writer_refused says it waited for the writer and gave up.
+	writer_held:    bool,
+	keep_writer:    bool,
+	writer_refused: bool,
 	frozen:       map[string]^Table,
 	frozen_list:  [dynamic]^Table,
 	// cte_tables holds the common table expressions materialized for the current
@@ -667,13 +674,50 @@ tx_begin_write_in :: proc(session: ^Session) -> ^Tx {
 	tx.state.altered = make(map[string]^Table)
 	tx.state.dropped = make(map[string]bool)
 	tx.state.index_ops = make([dynamic]Tx_Index_Op)
-	tx.locked = true
-	sync.lock(&store.mutex)
-	// Read after the lock: a writer that waited for it reads what the writers
+	// The writer, not the store's lock: readers start and run while this
+	// transaction is open, and its commit takes the lock only to apply
+	// (AUDIT-14 C-3). The rows it stages are its own until then, and what it
+	// reads of the live tables only a commit changes, which waits for the
+	// writer. A store with page-backed tables keeps the lock throughout: its
+	// page cache is not shared safely with a reader.
+	if tx_writer_take(store, session) {
+		tx.writer_held = true
+		if store.has_paged {
+			tx.locked = true
+			sync.lock(&store.mutex)
+		}
+	} else {
+		tx.writer_refused = true
+	}
+	// Read after the writer: a writer that waited for it reads what the writers
 	// before it committed, not the rows they replaced (AUDIT-14 C-1).
 	tx.read_seq = store.commit_seq
 	tx.catalog_seen = store_catalog_generation(store)
 	return tx
+}
+
+// tx_writer_take takes the store's writer, waiting as the session says.
+@(private)
+tx_writer_take :: proc(store: ^Store, session: ^Session) -> bool {
+	if sync.mutex_try_lock(&store.writer) do return true
+	if session == nil || session.writer_wait == nil {
+		sync.mutex_lock(&store.writer)
+		return true
+	}
+	started := time.tick_now()
+	for count := 0; ; count += 1 {
+		if !session.writer_wait(session.writer_wait_ctx, count, started) do return false
+		if sync.mutex_try_lock(&store.writer) do return true
+	}
+}
+
+// tx_begin_write_checked begins a write transaction, or answers "database is
+// locked" when the session gave up waiting for another one to end.
+tx_begin_write_checked :: proc(session: ^Session) -> (^Tx, Error) {
+	tx := tx_begin_write_in(session)
+	if !tx.writer_refused do return tx, ERROR_NONE
+	tx_discard(tx)
+	return nil, errf(.Locked, "database is locked")
 }
 
 tx_begin_read :: proc(store: ^Store) -> ^Tx {
@@ -837,6 +881,7 @@ tx_discard :: proc(tx: ^Tx) {
 			sync.unlock(&store.mutex)
 		}
 	}
+	if tx.writer_held && !tx.keep_writer do sync.mutex_unlock(&store.writer)
 	free(tx)
 	if pinned do store_unpin_read(store, pinned_seq)
 }
@@ -2668,6 +2713,12 @@ tx_commit :: proc(tx: ^Tx) -> Error {
 		delete(logged)
 	}
 	defer delete(payload)
+	// The store's lock from here: the log record and the apply are what a
+	// reader must never see half done.
+	if !tx.locked {
+		sync.lock(&tx.store.mutex)
+		tx.locked = true
+	}
 	next_seq := tx.store.commit_seq + 1
 	log_before := tx.store.log.size
 	has_log_record := logged_count > 0
@@ -2751,6 +2802,11 @@ tx_commit :: proc(tx: ^Tx) -> Error {
 		tx.vtabs_done = true
 		error_drop(vtab_transaction_step(tx, .Commit))
 	}
+	// The writer stays held through the flush to the file: the next writer
+	// reads the mirror's state, which the flush writes (AUDIT-14 C-3).
+	writer_kept := tx.writer_held
+	tx.keep_writer = true
+	defer if writer_kept do sync.mutex_unlock(&store.writer)
 	tx_discard(tx)
 	// A database opened from a .sqlite file keeps that file current, so a client
 	// reading it with any SQLite driver sees the commit. Opened that way, the
@@ -2791,7 +2847,17 @@ tx_commit :: proc(tx: ^Tx) -> Error {
 		}
 		store_note_error(store, mirror_err)
 	}
+	// The deltas go out in commit order: the next commit cannot publish before
+	// this one, though it may begin as soon as the writer is let go
+	// (AUDIT-14 C-5). A subscriber that commits from its callback publishes
+	// inside this one.
+	sync.recursive_mutex_lock(&store.publishing)
+	if writer_kept {
+		writer_kept = false
+		sync.mutex_unlock(&store.writer)
+	}
 	if notify != nil do store_publish(store, &changes)
+	sync.recursive_mutex_unlock(&store.publishing)
 	// The history the retention no longer keeps goes now (D3).
 	store_retain(store)
 	return ERROR_NONE

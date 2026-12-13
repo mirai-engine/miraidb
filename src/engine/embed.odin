@@ -140,10 +140,31 @@ embed_open :: proc(path: string, options := Store_Options{persistent = true, cre
 		store = opened
 	}
 	conn.store = store
-	session_init(&conn.session, conn.store)
+	embed_session_init(conn)
 	conn.owns_store = true
 	if len(store.sqlite_mirror) > 0 do sqlite_share_join(conn, path)
 	return conn, ERROR_NONE
+}
+
+// embed_session_init starts the connection's session. A write that finds
+// another connection's transaction open on the store waits as SQLite's busy
+// timeout or busy handler say, then fails with "database is locked"
+// (AUDIT-14 C-3): a second connection on the same thread used to wait for a
+// BEGIN that thread could never commit.
+@(private)
+embed_session_init :: proc(conn: ^Embed_Conn) {
+	session_init(&conn.session, conn.store)
+	conn.session.writer_wait = embed_writer_wait
+	conn.session.writer_wait_ctx = conn
+}
+
+@(private)
+embed_writer_wait :: proc(ctx: rawptr, count: int, started: time.Tick) -> bool {
+	conn := (^Embed_Conn)(ctx)
+	if conn.busy_handler != nil do return conn.busy_handler(conn.busy_user, count)
+	if time.tick_since(started) >= time.Duration(max(conn.busy_timeout_ms, 0)) * time.Millisecond do return false
+	time.sleep(time.Millisecond)
+	return true
 }
 
 // embed_open_sqlite reads a SQLite file into a store that mirrors back to
@@ -157,7 +178,7 @@ embed_open_sqlite :: proc(conn: ^Embed_Conn, path: string) -> (^Embed_Conn, Erro
 		if open_err.kind != .None do return nil, open_err
 		store_set_sqlite_mirror(opened, path)
 		conn.store = opened
-		session_init(&conn.session, conn.store)
+		embed_session_init(conn)
 		conn.owns_store = true
 		return conn, ERROR_NONE
 	}
@@ -173,7 +194,7 @@ embed_open_sqlite :: proc(conn: ^Embed_Conn, path: string) -> (^Embed_Conn, Erro
 	// The file stays the user's database: every commit mirrors back to it.
 	store_set_sqlite_mirror(opened, path)
 	conn.store = opened
-	session_init(&conn.session, conn.store)
+	embed_session_init(conn)
 	conn.owns_store = true
 	// The tables as this read found them: the first catch-up after another
 	// connection's commit reloads only what that commit changed.
@@ -204,7 +225,7 @@ embed_set_busy_handler :: proc(conn: ^Embed_Conn, handler: Busy_Handler, user: r
 embed_wrap :: proc(store: ^Store) -> ^Embed_Conn {
 	conn := new(Embed_Conn)
 	conn.store = store
-	session_init(&conn.session, conn.store)
+	embed_session_init(conn)
 	return conn
 }
 
@@ -404,7 +425,9 @@ embed_run_statement :: proc(conn: ^Embed_Conn, prepared: ^Stmt_Prepared, params:
 		#partial switch stmt in prepared.query.statement {
 		case Begin_Stmt:
 			if conn.tx != nil do return {}, errf(.Sql_Not_A_Query, "cannot start a transaction within a transaction")
-			conn.tx = tx_begin_write_in(&conn.session)
+			tx, locked := tx_begin_write_checked(&conn.session)
+			if locked.kind != .None do return {}, locked
+			conn.tx = tx
 			conn.savepoint_began = false
 			return ack(conn)
 		case Commit_Stmt:
@@ -423,7 +446,9 @@ embed_run_statement :: proc(conn: ^Embed_Conn, prepared: ^Stmt_Prepared, params:
 			switch stmt.kind {
 			case .Set:
 				if conn.tx == nil {
-					conn.tx = tx_begin_write_in(&conn.session)
+					tx, locked := tx_begin_write_checked(&conn.session)
+					if locked.kind != .None do return {}, locked
+					conn.tx = tx
 					conn.savepoint_began = true
 				}
 				if err := tx_savepoint(conn.tx, stmt.name); err.kind != .None do return {}, err

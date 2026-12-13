@@ -231,7 +231,8 @@ sql_run_statement :: proc(session: ^Session, statement: Statement, params: []Val
 		result.commit_seq = store.commit_seq
 		return result, exec_err
 	case Insert_Stmt, Update_Stmt, Delete_Stmt, Merge_Stmt, Copy_Stmt, Create_Table_Stmt, Alter_Table_Stmt, Create_Type_Stmt, Drop_Table_Stmt, Create_Index_Stmt, Drop_Index_Stmt, Create_View_Stmt, Drop_View_Stmt, Create_Policy_Stmt, Drop_Policy_Stmt, Truncate_Stmt, Create_Trigger_Stmt, Drop_Trigger_Stmt, Grant_Stmt, Create_Virtual_Table_Stmt, Load_Extension_Stmt:
-		tx := tx_begin_write_in(session)
+		tx, locked := tx_begin_write_checked(session)
+		if locked.kind != .None do return {}, locked
 		// OR FAIL undoes the failing row alone, which needs the statement journal
 		// even here, where a plain failure simply discards the transaction.
 		fail_mode := statement_fails_partially(stmt)
@@ -313,7 +314,8 @@ sql_run_statement :: proc(session: ^Session, statement: Statement, params: []Val
 			statement_name(stmt),
 		)
 	case Reindex_Stmt:
-		tx := tx_begin_write_in(session)
+		tx, locked := tx_begin_write_checked(session)
+		if locked.kind != .None do return {}, locked
 		result, reindex_err := sql_exec_mutation(tx, stmt, params)
 		if reindex_err.kind != .None {
 			tx_rollback(tx)
@@ -325,7 +327,8 @@ sql_run_statement :: proc(session: ^Session, statement: Statement, params: []Val
 	case Listen_Stmt, Unlisten_Stmt, Notify_Stmt:
 		// These belong to the database, not to a transaction: an embedded call
 		// with no connection identity is the only listener it can have.
-		tx := tx_begin_write_in(session)
+		tx, locked := tx_begin_write_checked(session)
+		if locked.kind != .None do return {}, locked
 		result, exec_err := sql_exec_mutation(tx, stmt, params)
 		if exec_err.kind != .None {
 			tx_rollback(tx)

@@ -84,6 +84,15 @@ Store :: struct {
 	// system. A virtual file system and an in-memory log have no second process.
 	lock: Db_Lock,
 	mutex:         sync.RW_Mutex,
+	// writer serializes the write transactions: one holds it from its BEGIN
+	// through its commit's flush, and takes `mutex` exclusively only while the
+	// commit applies. Readers start and run while a write transaction is open,
+	// where an open BEGIN used to keep every new reader waiting (AUDIT-14 C-3).
+	writer:        sync.Mutex,
+	// publishing keeps the commits' deltas in commit order once the writer is
+	// let go; recursive, so a subscriber may commit from its callback
+	// (AUDIT-14 C-5).
+	publishing:    sync.Recursive_Mutex,
 	// side guards what a statement changes outside its transaction, which a
 	// reader may walk at the same time: the connected virtual tables and the
 	// listeners.
@@ -1826,6 +1835,10 @@ store_compact :: proc(store: ^Store) -> Error {
 	if !store.persistent {
 		return errf(.Invalid_Argument, "an in-memory database has nothing to compact")
 	}
+	// The log is the writer's: a compaction waits for an open write
+	// transaction, which no longer holds the store's lock (AUDIT-14 C-3).
+	sync.mutex_lock(&store.writer)
+	defer sync.mutex_unlock(&store.writer)
 	sync.lock(&store.mutex)
 	defer sync.unlock(&store.mutex)
 	// A log whose sync failed stays refused until the database is reopened: a
@@ -2102,6 +2115,10 @@ store_work_used :: proc(store: ^Store) -> u64 {
 // store_prune_versions drops row history no reader needs anymore: callers pass
 // the oldest read sequence still in use.
 store_prune_versions :: proc(store: ^Store, before_seq: u64) {
+	// Pruning rewrites the live tables a write transaction reads: it waits for
+	// the writer (AUDIT-14 C-3).
+	sync.mutex_lock(&store.writer)
+	defer sync.mutex_unlock(&store.writer)
 	sync.lock(&store.mutex)
 	defer sync.unlock(&store.mutex)
 	for _, table in store.tables do store_prune_table(table, before_seq)
@@ -2154,6 +2171,8 @@ store_unpin_read :: proc(store: ^Store, seq: u64) {
 // history gone whatever the order; that is the contract of a caller that prunes.
 store_prune_history :: proc(store: ^Store) {
 	if store == nil do return
+	if !sync.mutex_try_lock(&store.writer) do return
+	defer sync.mutex_unlock(&store.writer)
 	if !sync.rw_mutex_try_lock(&store.mutex) do return
 	defer sync.unlock(&store.mutex)
 	if len(store.pinned_reads) > 0 do return
@@ -2258,6 +2277,9 @@ store_commit_queue :: proc(store: ^Store, queue: ^Commit_Queue, max_entries: int
 // store is locked only for the duration of the group.
 store_commit_prepared :: proc(store: ^Store, prepared: []^Prepared_Tx) -> (int, Error) {
 	if len(prepared) == 0 do return 0, ERROR_NONE
+	// A group commits as a transaction does: under the writer, which a write
+	// transaction holds while it reads the live tables (AUDIT-14 C-3).
+	sync.mutex_lock(&store.writer)
 	sync.lock(&store.mutex)
 	seq := store.commit_seq
 	log_before := store.log.size
@@ -2286,6 +2308,7 @@ store_commit_prepared :: proc(store: ^Store, prepared: []^Prepared_Tx) -> (int, 
 				// The commit already failed; a rewind that fails too is not the error to report.
 				rewind(store, log_before, segment_before, log_err)
 				sync.unlock(&store.mutex)
+				sync.mutex_unlock(&store.writer)
 				return written, log_err
 			}
 			written += 1
@@ -2304,6 +2327,7 @@ store_commit_prepared :: proc(store: ^Store, prepared: []^Prepared_Tx) -> (int, 
 				// The commit already failed; a rewind that fails too is not the error to report.
 				rewind(store, log_before, segment_before, apply_err)
 				sync.unlock(&store.mutex)
+				sync.mutex_unlock(&store.writer)
 				return written, apply_err
 			}
 		}
@@ -2321,6 +2345,9 @@ store_commit_prepared :: proc(store: ^Store, prepared: []^Prepared_Tx) -> (int, 
 		}
 	}
 	sync.unlock(&store.mutex)
+	sync.recursive_mutex_lock(&store.publishing)
+	sync.mutex_unlock(&store.writer)
+	defer sync.recursive_mutex_unlock(&store.publishing)
 	if flush_err.kind != .None do return written, flush_err
 	for group in prepared {
 		if group != nil do store_publish(store, &group.changes)

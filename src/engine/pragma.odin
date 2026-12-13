@@ -576,7 +576,11 @@ sql_exec_pragma :: proc(store: ^Store, body: string, locked: bool, tx: ^Tx = nil
 			if !known {
 				return {}, errf(.Invalid_Argument, "unknown synchronous level %s", argument)
 			}
+			// A commit reads the level under the store's lock, from another
+			// connection's write as well (AUDIT-14 C-3).
+			if !locked do sync.lock(&store.mutex)
 			if !store.log.memory_mode do store.log.durability = level
+			if !locked do sync.unlock(&store.mutex)
 			return Sql_Result{kind = .Ack, message = strings.clone("ok"), commit_seq = store.commit_seq}, ERROR_NONE
 		}
 		return pragma_single(

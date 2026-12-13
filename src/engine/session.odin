@@ -3,6 +3,7 @@ package engine
 import "core:mem"
 import "core:strings"
 import "core:sync"
+import "core:time"
 
 // A session is one connection's state, which the engine owns for every front
 // (A5): the embedded API, the C API, the SQLite facade, PostgreSQL's wire and
@@ -55,6 +56,12 @@ Session :: struct {
 	// (sqlite3_interrupt): another thread sets it, so it is atomic. The store's
 	// own flag (Store.cancelled) stops every connection's.
 	cancelled:      bool,
+	// writer_wait decides, while another transaction holds the store's
+	// writer, whether to try again: it waits as it likes and answers false to
+	// give up, which refuses the write with "database is locked", as SQLite's
+	// busy timeout does. nil waits as long as it takes (AUDIT-14 C-3).
+	writer_wait:     proc(ctx: rawptr, count: int, started: time.Tick) -> bool,
+	writer_wait_ctx: rawptr,
 	// progress is the handler session_cancelled calls every progress_every
 	// rows (sqlite3_progress_handler).
 	progress:       proc(ctx: rawptr) -> bool,

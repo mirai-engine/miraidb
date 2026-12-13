@@ -99,6 +99,10 @@ store_note_commit_time :: proc(store: ^Store, seq: u64, us: i64) {
 // statement or a pinned read holding it means the next commit prunes instead.
 store_retain :: proc(store: ^Store) {
 	if store == nil || store.retention.kind == .Everything do return
+	// Pruning rewrites the live tables an open write transaction reads, so it
+	// needs the writer as well (AUDIT-14 C-3); a writer at work prunes next.
+	if !sync.mutex_try_lock(&store.writer) do return
+	defer sync.mutex_unlock(&store.writer)
 	if !sync.rw_mutex_try_lock(&store.mutex) do return
 	defer sync.unlock(&store.mutex)
 	cutoff := store.commit_seq
