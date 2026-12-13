@@ -1269,6 +1269,18 @@ sqlite_file_parse :: proc(
 		delete(data, alloc)
 		return {}, errf(.Invalid_Argument, "%s is not a SQLite database", path)
 	}
+	// A read version past 2 is a format SQLite does not know: "file is not a
+	// database", as its lockBtree answers. A schema format past 4 is one it
+	// cannot read: "unsupported file format". The engine read and wrote both
+	// (SQF-10).
+	if data[19] > 2 {
+		delete(data, alloc)
+		return {}, errf(.Format_Too_New, "file is not a database")
+	}
+	if sqlite_be32(data, 44) > 4 {
+		delete(data, alloc)
+		return {}, errf(.Sql_Unsupported, "unsupported file format")
+	}
 	file := Sqlite_File{data = data, alloc = alloc}
 	page_size := u32(sqlite_be16(data, 16))
 	if page_size == 1 do page_size = 65536
@@ -1291,6 +1303,16 @@ sqlite_file_parse :: proc(
 		wal_path := fmt.aprintf("%s-wal", path, allocator = alloc)
 		defer delete(wal_path, alloc)
 		sqlite_wal_load(&file, wal_path)
+	}
+	// The header's page count holds when it is not zero and the change counter
+	// it was written with is the file's (offsets 24 and 92); SQLite then
+	// refuses a file shorter than it as damaged, and the engine read the pages
+	// the file has (SQF-6). A WAL may hold the pages the file lacks.
+	header_pages := int(sqlite_be32(file.data, 28))
+	if header_pages != 0 && sqlite_be32(file.data, 24) == sqlite_be32(file.data, 92) && file.wal_committed == 0 &&
+	   header_pages > len(file.data) / int(page_size) {
+		delete(file.data, alloc)
+		return {}, errf(.Corrupt_Log, "database disk image is malformed")
 	}
 	if file.encoding != 0 && file.encoding != 1 {
 		delete(data, alloc)

@@ -69,15 +69,9 @@ KNOWN = {
     "freelist_trunk_cycle": "lax",
     "freelist_trunk_page1": "lax",
     "freelist_trunk_past_end": "lax",
-    # A header page count past the file, which SQLite trusts and refuses.
-    "hdr_pagecount_gt_file": "lax",
-    "hdr_pagecount_huge": "lax",
     # A page of the wrong type, a right child of 0 (SQF-9).
     "index_leaf_as_table_leaf": "lax",
     "interior_right_zero": "lax",
-    # Versions and schema format past what SQLite reads (SQF-10).
-    "format_version_3": "lax",
-    "schema_format_9": "lax",
     # Schemas SQLite refuses as malformed (SQF-10).
     "schema_dup_table_name": "lax",
     "schema_sql_garbage": "lax",
