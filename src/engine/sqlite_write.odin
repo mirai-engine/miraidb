@@ -16,6 +16,7 @@ import "core:mem"
 import "core:os"
 import "core:slice"
 import "core:strings"
+import "core:sync"
 
 SQLITE_WRITE_PAGE_SIZE :: 4096
 
@@ -1254,6 +1255,8 @@ sqlite_file_image :: proc(store: ^Store, alloc := context.allocator) -> (image: 
 		// An index the engine could not build goes back as the file had it: its
 		// table refuses writes while it is kept, so its entries are still the
 		// ones the rows imply (D24).
+		sync.rw_mutex_shared_lock(&store.mirror_kept_lock)
+		defer sync.rw_mutex_shared_unlock(&store.mirror_kept_lock)
 		for kept in store.mirror_kept {
 			if kept.kind != "index" || !strings.equal_fold(kept.table, table.schema.name) do continue
 			built := false

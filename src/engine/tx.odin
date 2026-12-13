@@ -1649,6 +1649,8 @@ tx_write_refused :: proc(tx: ^Tx, name: string) -> bool {
 // registered what it needs since the open gets it built, and the write runs.
 @(private)
 tx_kept_index_refusal :: proc(tx: ^Tx, name: string) -> Error {
+	sync.rw_mutex_shared_lock(&tx.store.mirror_kept_lock)
+	defer sync.rw_mutex_shared_unlock(&tx.store.mirror_kept_lock)
 	for kept in tx.store.mirror_kept {
 		if kept.kind != "index" || !strings.equal_fold(kept.table, name) do continue
 		// Built in this transaction, or by an earlier one on a store whose

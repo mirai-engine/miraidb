@@ -315,6 +315,10 @@ Store :: struct {
 	// did not have to change instead of rebuilding it from a model that does not
 	// hold its rules (D27).
 	mirror_kept:          [dynamic]Mirror_Kept,
+	// mirror_kept_lock guards mirror_kept: a rewrite rebuilds it while it
+	// holds the store's lock shared, which readers of sqlite_schema hold too,
+	// and they read freed or another table's text (CON-3).
+	mirror_kept_lock:     sync.RW_Mutex,
 	// mirror_kept_indexes counts the entries of mirror_kept that are an index
 	// the engine could not build, so a write to a table without one pays a
 	// comparison and not a walk (tx_kept_index_refusal).
@@ -777,6 +781,11 @@ Mirror_Kept :: struct {
 // store_mirror_keep records the file's catalog, so a later rewrite can put back
 // what the engine does not model.
 store_mirror_keep :: proc(store: ^Store, file: ^Sqlite_File) {
+	// What the engine models is asked before the list is locked: the catalog
+	// it reads may look the list up.
+	modelled := store_catalog_objects(store, context.temp_allocator)
+	sync.rw_mutex_lock(&store.mirror_kept_lock)
+	defer sync.rw_mutex_unlock(&store.mirror_kept_lock)
 	// Why a kept index could not be built outlives the list it is in: a rewrite
 	// keeps the catalog again from the file it wrote, which no import read.
 	reasons := make(map[string]string, 4, context.temp_allocator)
@@ -787,7 +796,7 @@ store_mirror_keep :: proc(store: ^Store, file: ^Sqlite_File) {
 		reasons[strings.clone(name, context.temp_allocator)] = strings.clone(reason, context.temp_allocator)
 	}
 	store_mirror_skip_reasons_clear(store)
-	store_mirror_kept_destroy(store)
+	store_mirror_kept_clear(store)
 	for &table in file.tables {
 		schema, found := store.tables[table.name]
 		if !found do continue
@@ -814,7 +823,6 @@ store_mirror_keep :: proc(store: ^Store, file: ^Sqlite_File) {
 			},
 		)
 	}
-	modelled := store_catalog_objects(store, context.temp_allocator)
 	for &object in file.others {
 		known := false
 		for row in modelled do known ||= row.type == object.kind && row.name == object.name
@@ -871,20 +879,62 @@ store_mirror_skip_reasons_clear :: proc(store: ^Store) {
 // not build.
 store_mirror_kept_index :: proc(store: ^Store, name: string) -> (Mirror_Kept, bool) {
 	if store == nil || store.mirror_kept_indexes == 0 do return {}, false
+	sync.rw_mutex_shared_lock(&store.mirror_kept_lock)
+	defer sync.rw_mutex_shared_unlock(&store.mirror_kept_lock)
 	for kept in store.mirror_kept {
-		if kept.kind == "index" && strings.equal_fold(kept.name, name) do return kept, true
+		if kept.kind == "index" && strings.equal_fold(kept.name, name) do return mirror_kept_copy(kept), true
 	}
 	return {}, false
 }
 
+// store_mirror_kept_lookup is the kept entry named `name`, copied into the
+// temporary allocator: the list may be rebuilt as soon as the lock goes.
 store_mirror_kept_lookup :: proc(store: ^Store, name: string) -> (Mirror_Kept, bool) {
+	sync.rw_mutex_shared_lock(&store.mirror_kept_lock)
+	defer sync.rw_mutex_shared_unlock(&store.mirror_kept_lock)
 	for kept in store.mirror_kept {
-		if kept.name == name do return kept, true
+		if kept.name == name do return mirror_kept_copy(kept), true
 	}
 	return {}, false
 }
 
+@(private)
+mirror_kept_copy :: proc(kept: Mirror_Kept) -> Mirror_Kept {
+	out := kept
+	alloc := context.temp_allocator
+	out.kind = strings.clone(kept.kind, alloc)
+	out.name = strings.clone(kept.name, alloc)
+	out.table = strings.clone(kept.table, alloc)
+	out.sql = strings.clone(kept.sql, alloc)
+	out.signature = strings.clone(kept.signature, alloc)
+	out.reason = strings.clone(kept.reason, alloc)
+	if kept.key_indexes != nil {
+		out.key_indexes = make([]string, len(kept.key_indexes), alloc)
+		for name, i in kept.key_indexes do out.key_indexes[i] = strings.clone(name, alloc)
+	}
+	if kept.payloads != nil {
+		out.payloads = make([][]u8, len(kept.payloads), alloc)
+		for payload, i in kept.payloads do out.payloads[i] = slice_clone_bytes(payload, alloc)
+	}
+	return out
+}
+
+@(private)
+slice_clone_bytes :: proc(data: []u8, alloc: mem.Allocator) -> []u8 {
+	out := make([]u8, len(data), alloc)
+	copy(out, data)
+	return out
+}
+
+// store_mirror_kept_destroy frees the list; nothing else may hold the store.
 store_mirror_kept_destroy :: proc(store: ^Store) {
+	store_mirror_kept_clear(store)
+}
+
+// store_mirror_kept_clear empties the list; the caller holds its lock
+// exclusively, or the store alone.
+@(private)
+store_mirror_kept_clear :: proc(store: ^Store) {
 	for kept in store.mirror_kept {
 		// A view or a trigger has no signature, and freeing a string that was
 		// never cloned would free the empty literal.

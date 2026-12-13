@@ -5,6 +5,9 @@ package tests
 // fails the test instead of hanging the suite.
 
 import "base:runtime"
+import "core:fmt"
+import "core:os"
+import "core:strings"
 import "core:sync"
 import "core:testing"
 import "core:thread"
@@ -181,4 +184,67 @@ test_an_index_expression_may_evaluate_its_index_again :: proc(t: ^testing.T) {
 	testing.expect_value(t, state.err, db.Error_Kind.None)
 	testing.expect(t, sync.atomic_load(&state.calls) >= 2, "the function ran, and ran again inside itself")
 	testing.expect_value(t, scalar(t, store, "SELECT count(*) FROM t WHERE reenter(a) = 1").i, i64(1))
+}
+
+@(private = "file")
+Kept_Readers :: struct {
+	store:      ^db.Store,
+	stop:       i32,
+	mismatches: i32,
+	reads:      i32,
+}
+
+// The catalog a .sqlite file kept is rebuilt when a schema change rewrites
+// the file, under the store's lock held shared, which readers of
+// sqlite_schema hold too: they read another table's text, a truncated one, or
+// freed memory (CON-3). The list has its own lock now, and the rows a reader
+// makes are copies.
+@(test)
+test_sqlite_schema_reads_while_the_kept_catalog_is_rebuilt :: proc(t: ^testing.T) {
+	// Every thread on one allocator, as a program's are: a table version a
+	// reader drops last is freed on the reader's thread.
+	context = db.oom_context()
+	path :: "_test_locks_kept.sqlite"
+	os.remove(path)
+	os.remove(path + "-journal")
+	defer os.remove(path)
+	defer os.remove(path + "-journal")
+	testing.expect(t, db.sqlite_create_empty_file(path))
+	conn, err := db.embed_open(path)
+	if !testing.expectf(t, db.error_ok(err), "open: %s", err.message) do return
+	defer db.embed_close(conn)
+	for i in 0 ..< 20 do run_done(t, conn.store, fmt.tprintf("CREATE TABLE base%d (a INTEGER PRIMARY KEY, b TEXT, c_%d INTEGER)", i, i))
+	state := Kept_Readers{store = conn.store}
+	readers: [3]^thread.Thread
+	for &reader in readers {
+		reader = thread.create_and_start_with_data(&state, proc(data: rawptr) {
+			state := (^Kept_Readers)(data)
+			context = db.oom_context()
+			for sync.atomic_load(&state.stop) == 0 {
+				result, err := db.sql_execute(state.store, "SELECT name, sql FROM sqlite_schema WHERE type = 'table'")
+				if db.error_ok(err) {
+					for row in result.rows {
+						name := row[0].kind == .String ? row[0].s : ""
+						sql := row[1].kind == .String ? row[1].s : ""
+						if len(name) > 0 && !strings.contains(sql, name) do sync.atomic_add(&state.mismatches, 1)
+					}
+				}
+				db.sql_result_destroy(&result)
+				db.error_free(&err)
+				sync.atomic_add(&state.reads, 1)
+			}
+		})
+	}
+	deadline := time.tick_add(time.tick_now(), 2 * time.Second)
+	for n := 0; time.tick_diff(time.tick_now(), deadline) > 0; n += 1 {
+		run_done(t, conn.store, fmt.tprintf("CREATE TABLE churn%d (a INTEGER PRIMARY KEY, b TEXT)", n))
+		run_done(t, conn.store, fmt.tprintf("DROP TABLE churn%d", n))
+	}
+	sync.atomic_store(&state.stop, 1)
+	for reader in readers {
+		thread.join(reader)
+		thread.destroy(reader)
+	}
+	testing.expect(t, sync.atomic_load(&state.reads) > 0, "the readers read")
+	testing.expect_value(t, sync.atomic_load(&state.mismatches), i32(0))
 }

@@ -4,6 +4,7 @@ import "core:fmt"
 import "core:mem"
 import "core:slice"
 import "core:strings"
+import "core:sync"
 
 // sqlite_schema is SQLite's catalog table: one row per table, index, view and
 // trigger, with the statement that makes it. A program asks it which tables
@@ -283,6 +284,8 @@ catalog_object_rows :: proc(store: ^Store, views: [][2]string, triggers: []Sqlit
 	for trigger in triggers {
 		append(out, Sqlite_Schema_Row{type = "trigger", name = trigger.name, tbl_name = trigger.table, sql = sqlite_trigger_sql(store, trigger, texts, alloc)})
 	}
+	sync.rw_mutex_shared_lock(&store.mirror_kept_lock)
+	defer sync.rw_mutex_shared_unlock(&store.mirror_kept_lock)
 	for kept in store.mirror_kept {
 		if kept.kind != "view" && kept.kind != "trigger" do continue
 		if kept.modelled do continue
@@ -293,7 +296,8 @@ catalog_object_rows :: proc(store: ^Store, views: [][2]string, triggers: []Sqlit
 			for trigger in triggers do modelled ||= trigger.name == kept.name
 		}
 		if modelled do continue
-		append(out, Sqlite_Schema_Row{type = kept.kind, name = kept.name, tbl_name = kept.table, sql = kept.sql})
+		// Copied: the list may be rebuilt as soon as its lock goes (CON-3).
+		append(out, Sqlite_Schema_Row{type = strings.clone(kept.kind, alloc), name = strings.clone(kept.name, alloc), tbl_name = strings.clone(kept.table, alloc), sql = strings.clone(kept.sql, alloc)})
 	}
 }
 
@@ -391,11 +395,13 @@ sqlite_schema_rows :: proc(tx: ^Tx, temp: bool, alloc: mem.Allocator) -> [dynami
 		// An index the engine could not build is still the file's, and the
 		// catalog lists it as SQLite does (D24).
 		if !temp && tx.store.mirror_kept_indexes > 0 {
+			sync.rw_mutex_shared_lock(&tx.store.mirror_kept_lock)
+			defer sync.rw_mutex_shared_unlock(&tx.store.mirror_kept_lock)
 			for kept in tx.store.mirror_kept {
 				if kept.kind != "index" || !strings.equal_fold(kept.table, table.schema.name) do continue
 				built := false
 				for index in table.schema.indexes do built ||= strings.equal_fold(index.name, kept.name)
-				if !built do append(&out, Sqlite_Schema_Row{type = "index", name = kept.name, tbl_name = table.schema.name, sql = strings.clone(kept.sql, alloc)})
+				if !built do append(&out, Sqlite_Schema_Row{type = "index", name = strings.clone(kept.name, alloc), tbl_name = table.schema.name, sql = strings.clone(kept.sql, alloc)})
 			}
 		}
 	}
