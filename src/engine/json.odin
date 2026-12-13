@@ -176,7 +176,8 @@ json_parse_number :: proc(p: ^Json_Parser) -> (f64, bool) {
 		// A literal past an i64 is still a JSON number.
 		number = parsed_f64
 	} else {
-		return 0, false
+		// Past the range of a double it is infinity, as SQLite reads 1e400.
+		number = sqlite_text_to_real(text)
 	}
 	return number, true
 }
@@ -397,12 +398,14 @@ json_write_to :: proc(b: ^strings.Builder, value: Json_Value) {
 			strings.write_string(b, value.raw)
 		} else if value.is_integer && math.abs(value.number) < 9.2e18 {
 			fmt.sbprintf(b, "%d", i64(value.number))
-		} else if value.number == math.floor(value.number) && math.abs(value.number) < 1e15 {
-			// A real that happens to be integral keeps its point, so a consumer
-			// reads the same type the query produced.
-			fmt.sbprintf(b, "%d.0", i64(value.number))
+		} else if math.is_nan(value.number) {
+			strings.write_string(b, "null")
+		} else if math.is_inf(value.number) {
+			// SQLite writes an infinity as a number too large to read back.
+			strings.write_string(b, value.number > 0 ? "9.0e+999" : "-9.0e+999")
 		} else {
-			fmt.sbprintf(b, "%v", value.number)
+			// A real as SQLite writes one: 1.0e+20, 1.0e-05, 100.0.
+			strings.write_string(b, sqlite_real_text(value.number, context.temp_allocator))
 		}
 	case .String:
 		json_write_string(b, value.text)
@@ -475,9 +478,10 @@ json_from_value :: proc(value: Value, alloc: mem.Allocator) -> Json_Value {
 	case .Bool:
 		return Json_Value{kind = .Bool, boolean = value.b}
 	case .Int:
-		return Json_Value{kind = .Number, number = f64(value.i), is_integer = true}
+		// The digits are kept: a double has no room for every 64-bit integer.
+		return Json_Value{kind = .Number, number = f64(value.i), is_integer = true, raw = fmt.aprintf("%d", value.i, allocator = alloc)}
 	case .Uint:
-		return Json_Value{kind = .Number, number = f64(value.u), is_integer = true}
+		return Json_Value{kind = .Number, number = f64(value.u), is_integer = true, raw = fmt.aprintf("%d", value.u, allocator = alloc)}
 	case .Float:
 		return Json_Value{kind = .Number, number = value.f}
 	case .String:
@@ -501,7 +505,14 @@ json_to_value :: proc(value: Json_Value, alloc: mem.Allocator) -> Value {
 		return value_bool(value.boolean)
 	case .Number:
 		if value.is_integer {
-			return value_int(i64(value.number))
+			// From its digits when it has them; one past 64 bits is a real, as
+			// SQLite reads it (it wrapped to the smallest integer).
+			if len(value.raw) > 0 {
+				digits := value.raw[0] == '+' ? value.raw[1:] : value.raw
+				if number, ok := parse_i64_decimal(digits); ok do return value_int(number)
+				return value_float(sqlite_text_to_real(value.raw))
+			}
+			if value.number >= -9223372036854775808.0 && value.number < 9223372036854775808.0 do return value_int(i64(value.number))
 		}
 		return value_float(value.number)
 	case .String:

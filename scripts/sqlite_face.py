@@ -232,6 +232,13 @@ BLOCKS: list[list[str]] = [
         "SELECT char(233) LIKE '_', 'a' || char(233) LIKE 'a_', char(233) || 'x' LIKE '%x', char(233,233) LIKE '__', char(233,233) LIKE '___', 'a]' GLOB '*[]]', char(20320) LIKE '_'",
         "SELECT concat(1, x'41'), concat_ws(x'2d', 1, 2.5, x'42'), concat('a', NULL, 3)",
     ],
+    # JSON numbers: an integer past 64 bits is a real, 1e400 is infinity, and
+    # a real is written as SQLite writes it (S-16).
+    [
+        "SELECT json_extract('{\"a\":12345678901234567890}', '$.a'), json_extract('{\"a\":1e400}', '$.a'), json_extract('{\"a\":-12345678901234567890}', '$.a'), json_extract('[9223372036854775807]', '$[0]'), json_extract('[-9223372036854775808]', '$[0]')",
+        "SELECT json_array(9223372036854775807), json_object('b', 1e20), json_array(1.5, 0.1, 1e-5, 100.0), json_array(-0.0), json_quote(1e20), json('1e400'), json_array(1e400)",
+        "SELECT json_set('{}', '$.x', 9223372036854775807), json_type('[12345678901234567890]', '$[0]')",
+    ],
 ]
 
 RUNNER = r'''
