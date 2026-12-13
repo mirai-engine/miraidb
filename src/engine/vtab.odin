@@ -181,13 +181,16 @@ vtab_catalog_entry :: proc(tx: ^Tx, name: string) -> (module: string, args: []st
 vtab_find :: proc(tx: ^Tx, name: string) -> (^Vtab, bool, Error) {
 	store := tx.store
 	if store == nil do return nil, false, ERROR_NONE
+	// Most names are no virtual table, and most stores have none: that is
+	// answered without the lock, as every table lookup asks (a word each, read
+	// as a whole).
+	if (store.vtab_modules == nil || len(store.vtab_modules) == 0) && !strings.equal_fold(name, SERIES_MODULE) && len(store.vtabs) == 0 {
+		return nil, false, ERROR_NONE
+	}
 	// The list is walked and grown here by readers and by a writer's statement
 	// at once (AUDIT-14 C-3).
 	sync.recursive_mutex_lock(&store.side)
 	defer sync.recursive_mutex_unlock(&store.side)
-	if (store.vtab_modules == nil || len(store.vtab_modules) == 0) && !strings.equal_fold(name, SERIES_MODULE) && len(store.vtabs) == 0 {
-		return nil, false, ERROR_NONE
-	}
 	for vtab in store.vtabs {
 		if strings.equal_fold(vtab.name, name) do return vtab, true, ERROR_NONE
 	}

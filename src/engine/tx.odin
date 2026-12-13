@@ -2855,13 +2855,15 @@ tx_commit :: proc(tx: ^Tx) -> Error {
 	// this one, though it may begin as soon as the writer is let go
 	// (AUDIT-14 C-5). A subscriber that commits from its callback publishes
 	// inside this one.
-	sync.recursive_mutex_lock(&store.publishing)
+	if notify != nil do sync.recursive_mutex_lock(&store.publishing)
 	if writer_kept {
 		writer_kept = false
 		sync.mutex_unlock(&store.writer)
 	}
-	if notify != nil do store_publish(store, &changes)
-	sync.recursive_mutex_unlock(&store.publishing)
+	if notify != nil {
+		store_publish(store, &changes)
+		sync.recursive_mutex_unlock(&store.publishing)
+	}
 	// The history the retention no longer keeps goes now (D3).
 	store_retain(store)
 	return ERROR_NONE
