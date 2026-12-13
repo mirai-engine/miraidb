@@ -26,6 +26,7 @@ from __future__ import annotations
 import concurrent.futures
 import http.client
 import os
+import random
 import shutil
 import socket
 import struct
@@ -128,9 +129,23 @@ def post(port: int, sql: str):
 
 
 def free_port() -> int:
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        return probe.getsockname()[1]
+    """A port no one listens on, below the ranges the OS hands out on its own.
+
+    Port 0 gave one from the ephemeral range, and between closing the probe and
+    the server binding it, any outgoing connection on the machine could be given
+    the same port (AUDIT-16 QA-26). Below 32768 (Linux's range starts there,
+    Windows' at 49152) only a process that asks for the port by number takes it.
+    """
+    rng = random.SystemRandom()
+    for _ in range(200):
+        port = rng.randrange(20000, 32000)
+        with socket.socket() as probe:
+            try:
+                probe.bind(("127.0.0.1", port))
+            except OSError:
+                continue
+            return port
+    raise RuntimeError("no free port between 20000 and 32000")
 
 
 def read_pg_message(sock) -> bytes:

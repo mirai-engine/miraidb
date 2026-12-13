@@ -22,6 +22,8 @@ import sys
 import tempfile
 import time
 
+from broker_smoke import free_port
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
@@ -81,12 +83,6 @@ class Client:
             kind, body = self.read()
             if kind not in (b"C", b"Z", b"N"):
                 return kind, body
-
-
-def free_port() -> int:
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        return probe.getsockname()[1]
 
 
 def wait_for_port(port: int, timeout: float = 15.0) -> None:
