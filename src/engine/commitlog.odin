@@ -204,6 +204,10 @@ Commit_Log :: struct {
 	// its records; the group syncs once at its end (log_flush). A rotation
 	// still syncs, as the mode says.
 	deferred: bool,
+	// unsynced says the live segment holds a record no fsync has covered yet:
+	// a page file must not take that record's rows before the log does
+	// (log_sync_for_pages).
+	unsynced: bool,
 	// sync_failed is set by the first fsync of the log that fails. The kernel
 	// may have dropped the pages it could not write, so a later fsync that
 	// succeeds proves nothing: the log refuses every commit until the database
@@ -509,6 +513,7 @@ log_append :: proc(log: ^Commit_Log, commit_seq: u64, payload: []u8) -> Error {
 		return log_append_undo(log, record_offset, write_err)
 	}
 	log.size += i64(len(record))
+	log.unsynced = true
 	if log.vfs == nil do log_index_write(log, commit_seq, record_offset)
 	if log.deferred do return ERROR_NONE
 	#partial switch log.durability {
@@ -530,8 +535,27 @@ log_append :: proc(log: ^Commit_Log, commit_seq: u64, payload: []u8) -> Error {
 log_sync :: proc(log: ^Commit_Log) -> Error {
 	if log.sync_failed do return errf(.Io, "the database must be reopened: a sync of its log failed")
 	sync_err := log_file_sync(log.file)
-	if sync_err.kind != .None do log.sync_failed = true
+	if sync_err.kind != .None {
+		log.sync_failed = true
+	} else {
+		log.unsynced = false
+	}
 	return sync_err
+}
+
+// log_sync_for_pages syncs the log before a page file writes a page out of its
+// pool. The page may hold rows of a commit whose record is not synced yet
+// (synchronous=NORMAL or OFF, or a group that syncs at its end), and the open
+// trusts page files whose sequence matches the log's: a power cut that kept
+// the page and lost the record left half of that commit in a database that
+// opened as whole (DUR-7). It syncs whatever the durability mode says: a page
+// written early is the exception, and the sync it costs is the price of not
+// keeping the page.
+log_sync_for_pages :: proc(log: ^Commit_Log) -> Error {
+	if log == nil || !log.unsynced || log.file == nil || log.memory_mode do return ERROR_NONE
+	if sync_err := log_sync(log); sync_err.kind != .None do return sync_err
+	log.pending = 0
+	return ERROR_NONE
 }
 
 // log_append_undo takes back a record whose write or sync failed, so the commit

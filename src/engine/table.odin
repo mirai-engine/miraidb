@@ -175,6 +175,9 @@ Table :: struct {
 	index_dir:    string,
 	index_vfs:    ^Vfs,
 	index_frames: int,
+	// page_log is the log the store commits through, which the index files
+	// sync before they write a page early, as the row file does.
+	page_log:     ^Commit_Log,
 	// paged holds the rows in a page file. When it is set the map above stays
 	// empty: the page file is the storage, not a copy of a map, which is what
 	// keeps a table larger than the pool out of RAM. A paged table keeps one

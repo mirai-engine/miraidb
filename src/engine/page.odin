@@ -165,6 +165,9 @@ Page_File :: struct {
 	free_head:    Page_Id,
 	free_pages:   u32,
 	applied_seq:  u64,
+	// log is the commit log whose records the pages hold rows of: a dirty page
+	// is written out of the pool only once the log is synced (page_evict).
+	log:          ^Commit_Log,
 	// header_kind is the kind page 0 is written with, so a flush keeps a row
 	// file and an index file distinguishable.
 	header_kind:  Page_Kind,
@@ -504,6 +507,7 @@ page_evict :: proc(pf: ^Page_File) -> (int, Error) {
 			continue
 		}
 		if frame.dirty {
+			if sync_err := log_sync_for_pages(pf.log); sync_err.kind != .None do return -1, sync_err
 			page_seal(frame.data)
 			if write_err := page_write_raw(pf, frame.id, frame.data); write_err.kind != .None {
 				return -1, write_err

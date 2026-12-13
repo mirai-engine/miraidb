@@ -669,6 +669,7 @@ table_index_attach_pages :: proc(t: ^Table, index: int) -> Error {
 	if frames <= 0 do frames = INDEX_PAGE_FRAMES
 	pages, create_err := ordered_create(t.index_vfs, path, frames)
 	if create_err.kind != .None do return create_err
+	pages.file.log = t.page_log
 	index_tree_free(&t.indexes[index])
 	t.indexes[index].backend = pages
 	return ERROR_NONE
@@ -687,6 +688,7 @@ table_index_open_pages :: proc(t: ^Table, index: int) -> Error {
 	if frames <= 0 do frames = INDEX_PAGE_FRAMES
 	pages, open_err := ordered_open(t.index_vfs, path, frames)
 	if open_err.kind != .None do return open_err
+	pages.file.log = t.page_log
 	index_tree_free(&t.indexes[index])
 	t.indexes[index].backend = pages
 	return ERROR_NONE

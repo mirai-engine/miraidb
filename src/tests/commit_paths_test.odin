@@ -187,3 +187,39 @@ test_a_group_whose_sync_fails_is_taken_back :: proc(t: ^testing.T) {
 	defer db.store_close(reopened)
 	testing.expect_value(t, paths_store_count(reopened, "SELECT count(*) FROM t"), i64(1))
 }
+
+// A page written out of a full pool holds rows of a commit whose record the
+// log may not have synced yet (synchronous=NORMAL). The open trusts page files
+// whose sequence matches the log's, so a power cut that kept the page and lost
+// the record opened half a commit as whole (DUR-7). The log is synced before
+// the page is written: the moment a page of a commit can reach the disk, its
+// record is there first, and a power cut right after keeps the whole commit.
+@(test)
+test_an_evicted_page_waits_for_its_commit_in_the_log :: proc(t: ^testing.T) {
+	vfs := db.vfs_crash_new()
+	defer db.vfs_crash_destroy(vfs)
+	options := db.Store_Options {
+		persistent   = true,
+		create       = true,
+		durable      = true,
+		durability   = .Batched,
+		vfs          = vfs,
+		paged_tables = true,
+		page_frames  = 8,
+	}
+	store, err := db.store_open("evicted", options)
+	if !testing.expectf(t, db.error_ok(err), "open: %s", err.message) do return
+	run_done(t, store, "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
+	db.store_close(store)
+	options.create = false
+	store, err = db.store_open("evicted", options)
+	if !testing.expectf(t, db.error_ok(err), "reopen: %s", err.message) do return
+	defer db.store_close(store)
+	run_done(t, store, "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 2000) INSERT INTO t SELECT x, printf('%0100d', x) FROM c")
+	image := db.vfs_crash_now(vfs, .Power)
+	defer db.vfs_memory_destroy(image)
+	reopened, reopen_err := db.store_open("evicted", {persistent = true, create = false, durable = false, vfs = image})
+	if !testing.expectf(t, db.error_ok(reopen_err), "open the image: %s", reopen_err.message) do return
+	defer db.store_close(reopened)
+	testing.expect_value(t, paths_store_count(reopened, "SELECT count(*) FROM t"), i64(2000))
+}

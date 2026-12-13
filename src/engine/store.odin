@@ -1382,6 +1382,8 @@ store_table_new :: proc(store: ^Store, schema_in: Table_Schema) -> (^Table, Erro
 	table.index_dir = index_dir
 	table.index_vfs = store.vfs
 	table.index_frames = store.page_frames
+	table.page_log = &store.log
+	rows.file.log = &store.log
 	if store.vfs == nil {
 		if mkdir_err := os.make_directory_all(index_dir); mkdir_err != nil {
 			table_destroy(table)
@@ -1504,6 +1506,8 @@ store_table_open_paged :: proc(store: ^Store, entry: ^Catalog_Entry, seq: u64) -
 	table.index_dir = store_table_index_dir(store, table.schema.name)
 	table.index_vfs = store.vfs
 	table.index_frames = store.page_frames
+	table.page_log = &store.log
+	rows.file.log = &store.log
 	for _, i in table.indexes {
 		if attach_err := table_index_open_pages(table, i); attach_err.kind != .None {
 			table_destroy(table)
