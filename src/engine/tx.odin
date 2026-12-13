@@ -655,7 +655,7 @@ tx_begin_write :: proc(store: ^Store) -> ^Tx {
 }
 
 // tx_begin_write_in begins a write transaction in a connection's session.
-tx_begin_write_in :: proc(session: ^Session) -> ^Tx {
+tx_begin_write_in :: proc(session: ^Session, may_refuse := false) -> ^Tx {
 	store := session.store
 	tx := new(Tx)
 	tx.session = session
@@ -680,7 +680,7 @@ tx_begin_write_in :: proc(session: ^Session) -> ^Tx {
 	// reads of the live tables only a commit changes, which waits for the
 	// writer. A store with page-backed tables keeps the lock throughout: its
 	// page cache is not shared safely with a reader.
-	if tx_writer_take(store, session) {
+	if tx_writer_take(store, may_refuse ? session : nil) {
 		tx.writer_held = true
 		if store.has_paged {
 			tx.locked = true
@@ -696,7 +696,10 @@ tx_begin_write_in :: proc(session: ^Session) -> ^Tx {
 	return tx
 }
 
-// tx_writer_take takes the store's writer, waiting as the session says.
+// tx_writer_take takes the store's writer, waiting as the session says; with no
+// session it waits as long as it takes. Only tx_begin_write_checked passes the
+// session: a caller that does not look for the refusal must never get a
+// transaction without the writer.
 @(private)
 tx_writer_take :: proc(store: ^Store, session: ^Session) -> bool {
 	if sync.mutex_try_lock(&store.writer) do return true
@@ -714,7 +717,7 @@ tx_writer_take :: proc(store: ^Store, session: ^Session) -> bool {
 // tx_begin_write_checked begins a write transaction, or answers "database is
 // locked" when the session gave up waiting for another one to end.
 tx_begin_write_checked :: proc(session: ^Session) -> (^Tx, Error) {
-	tx := tx_begin_write_in(session)
+	tx := tx_begin_write_in(session, may_refuse = true)
 	if !tx.writer_refused do return tx, ERROR_NONE
 	tx_discard(tx)
 	return nil, errf(.Locked, "database is locked")
