@@ -276,25 +276,8 @@ log_open :: proc(
 		if !create {
 			return log, errf(.Io, "log %s does not exist", path)
 		}
-		file, open_err := log_file_open(vfs, path, {.Read, .Write, .Create, .Trunc})
-		if open_err.kind != .None {
-			return log, error_wrap(open_err, .Io, "cannot create %s: %v", path, open_err.message)
-		}
-		header: [LOG_HEADER_LEN]u8
-		copy(header[:8], LOG_MAGIC)
-		put_u32_le(header[8:12], LOG_VERSION)
-		put_u32_le(header[12:16], u32(checksum))
-		put_u64_le(header[16:24], 0)
-		if _, write_err := log_file_write(file, header[:]); write_err.kind != .None {
-			log_file_close(file)
-			return log, error_wrap(write_err, .Io, "cannot write the log header: %v", write_err.message)
-		}
-		if durability == .Full {
-			if sync_err := log_file_sync(file); sync_err.kind != .None {
-				log_file_close(file)
-				return log, error_wrap(sync_err, .Io, "cannot sync the log header: %v", sync_err.message)
-			}
-		}
+		file, create_err := log_create_segment(vfs, path, checksum, 0, durability)
+		if create_err.kind != .None do return log, create_err
 		log.file = file
 		log.size = i64(LOG_HEADER_LEN)
 		return log, ERROR_NONE
@@ -346,6 +329,49 @@ log_open :: proc(
 	return log, ERROR_NONE
 }
 
+// log_create_segment makes a segment holding only its header and opens it for
+// appending. The header is written under a temporary name and renamed into
+// place, so a crash never leaves a segment shorter than its header, which no
+// open accepts (AUDIT-14 D-5).
+@(private)
+log_create_segment :: proc(vfs: ^Vfs, path: string, checksum: Checksum, base: u64, durability: Durability) -> (^Log_File, Error) {
+	temp := strings.concatenate({path, ".new"})
+	defer delete(temp)
+	fs := log_vfs_or_os(vfs)
+	file, open_err := log_file_open(vfs, temp, {.Read, .Write, .Create, .Trunc})
+	if open_err.kind != .None {
+		return nil, error_wrap(open_err, .Io, "cannot create %s: %v", temp, open_err.message)
+	}
+	header: [LOG_HEADER_LEN]u8
+	copy(header[:8], LOG_MAGIC)
+	put_u32_le(header[8:12], LOG_VERSION)
+	put_u32_le(header[12:16], u32(checksum))
+	put_u64_le(header[16:24], base)
+	_, write_err := log_file_write(file, header[:])
+	if write_err.kind == .None && durability != .None {
+		write_err = log_file_sync(file)
+	}
+	// Windows renames only a closed file.
+	log_file_close(file)
+	if write_err.kind != .None {
+		error_drop(fs.ops.remove(fs, temp))
+		return nil, error_wrap(write_err, .Io, "cannot write the header of %s: %v", path, write_err.message)
+	}
+	if rename_err := fs.ops.rename(fs, temp, path); rename_err.kind != .None {
+		error_drop(fs.ops.remove(fs, temp))
+		return nil, error_wrap(rename_err, .Io, "cannot publish %s: %v", path, rename_err.message)
+	}
+	reopened, reopen_err := log_file_open(vfs, path, {.Read, .Write})
+	if reopen_err.kind != .None {
+		return nil, error_wrap(reopen_err, .Io, "cannot open %s: %v", path, reopen_err.message)
+	}
+	if _, seek_err := log_file_seek_end(reopened); seek_err.kind != .None {
+		log_file_close(reopened)
+		return nil, error_wrap(seek_err, .Io, "cannot seek to the end of %s: %v", path, seek_err.message)
+	}
+	return reopened, ERROR_NONE
+}
+
 // log_rotate closes the live segment and opens the next one. The caller is about
 // to append the record for `next_seq`, so the new header's base is one less.
 @(private)
@@ -363,25 +389,8 @@ log_rotate :: proc(log: ^Commit_Log, next_seq: u64) -> Error {
 	new_path := log_segment_path(log.directory, new_index)
 	kept := false
 	defer if !kept do delete(new_path)
-	file, open_err := log_file_open(log.vfs, new_path, {.Read, .Write, .Create, .Trunc})
-	if open_err.kind != .None {
-		return error_wrap(open_err, .Io, "cannot create %s: %v", new_path, open_err.message)
-	}
-	header: [LOG_HEADER_LEN]u8
-	copy(header[:8], LOG_MAGIC)
-	put_u32_le(header[8:12], LOG_VERSION)
-	put_u32_le(header[12:16], u32(log.checksum))
-	put_u64_le(header[16:24], next_seq - 1)
-	if _, write_err := log_file_write(file, header[:]); write_err.kind != .None {
-		log_file_close(file)
-		return error_wrap(write_err, .Io, "cannot write the segment header: %v", write_err.message)
-	}
-	if log.durability != .None {
-		if sync_err := log_file_sync(file); sync_err.kind != .None {
-			log_file_close(file)
-			return error_wrap(sync_err, .Io, "cannot sync the segment header: %v", sync_err.message)
-		}
-	}
+	file, create_err := log_create_segment(log.vfs, new_path, log.checksum, next_seq - 1, log.durability)
+	if create_err.kind != .None do return create_err
 	log.file = file
 	delete(log.path)
 	log.path = new_path
