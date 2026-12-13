@@ -239,7 +239,9 @@ Store :: struct {
 	// mirror_guard runs around each write of the mirrored SQLite file (begin,
 	// then end): the shared-file layer takes SQLite's EXCLUSIVE lock there
 	// (sqlite_share.odin).
-	mirror_guard:        proc(ctx: rawptr, begin: bool),
+	// The begin answers whether it took the lock: a commit that did not get
+	// it within the connection's busy timeout writes nothing.
+	mirror_guard:        proc(ctx: rawptr, begin: bool) -> bool,
 	// mirror_vfs is what the mirrored file is written through (nil: the
 	// operating system), and mirror_failed says the last commit could not write
 	// it, so the connection reads the file again before its next statement (D8).
@@ -1011,10 +1013,15 @@ store_sqlite_mirror_flush :: proc(store: ^Store, changes: ^Commit_Changes = nil,
 	defer store.mirror_flush_ns += u64(time.tick_since(started))
 	// The guard (EXCLUSIVE, for a file other processes share) is taken right
 	// before the first write, and `guarded` tells the caller to let it go.
-	exclusive :: proc(store: ^Store, guarded: ^bool) {
-		if guarded == nil || guarded^ || store.mirror_guard == nil do return
-		store.mirror_guard(store.mirror_guard_ctx, true)
+	// A reader of another process that keeps its lock past the connection's
+	// busy timeout makes the commit fail with "database is locked", as SQLite's
+	// does: the engine wrote anyway after five seconds, under that reader's
+	// open transaction, which then read a malformed file (SQF-7).
+	exclusive :: proc(store: ^Store, guarded: ^bool) -> bool {
+		if guarded == nil || guarded^ || store.mirror_guard == nil do return true
+		if !store.mirror_guard(store.mirror_guard_ctx, true) do return false
 		guarded^ = true
+		return true
 	}
 	// A file another process keeps in WAL mode is not written: its commits
 	// live in the -wal, which a later open plays back over whatever the engine
@@ -1029,7 +1036,7 @@ store_sqlite_mirror_flush :: proc(store: ^Store, changes: ^Commit_Changes = nil,
 	// next commit's pages would otherwise land on a torn file that no journal
 	// covers any more (D8). The layout is then read again from the file.
 	if store.mirror_vfs != nil || sqlite_journal_hot(nil, strings.concatenate({store.sqlite_mirror, "-journal"}, context.temp_allocator)) {
-		exclusive(store, guarded)
+		if !exclusive(store, guarded) do return errf(.Locked, "database is locked")
 	}
 	recovered, recover_err := sqlite_journal_recover_file(store.sqlite_mirror, store.mirror_vfs)
 	if recover_err.kind != .None do return recover_err
@@ -1044,7 +1051,7 @@ store_sqlite_mirror_flush :: proc(store: ^Store, changes: ^Commit_Changes = nil,
 			store.mirror_reason = strings.clone(build_err.message)
 			build_kind := build_err.kind
 			error_free(&build_err)
-			exclusive(store, guarded)
+			if !exclusive(store, guarded) do return errf(.Locked, "database is locked")
 			return store_sqlite_mirror_rewrite(store, build_kind == .Sql_Unsupported ? "unpatchable table" : "layout")
 		}
 		store.mirror = built
@@ -1055,7 +1062,7 @@ store_sqlite_mirror_flush :: proc(store: ^Store, changes: ^Commit_Changes = nil,
 	store.mirror_pages_written += store.mirror.pages_written - before_pages
 	store.mirror_bytes_written += store.mirror.bytes_written - before_bytes
 	if apply_err.kind != .None do return apply_err
-	exclusive(store, guarded)
+	if !exclusive(store, guarded) do return errf(.Locked, "database is locked")
 	if needs_full {
 		delete(store.mirror_reason)
 		store.mirror_reason = strings.clone(store.mirror.fallback_reason)

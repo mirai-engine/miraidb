@@ -3024,10 +3024,7 @@ tx_commit :: proc(tx: ^Tx) -> Error {
 	// A store with no log of its own has the file as its only copy: the file
 	// goes back to the state before this commit while the lock is still held.
 	if mirror_err.kind != .None && !store.persistent {
-		if guard != nil && !guarded {
-			guard(guard_ctx, true)
-			guarded = true
-		}
+		if guard != nil && !guarded do guarded = guard(guard_ctx, true)
 		store_mirror_failed(store)
 	}
 	if guard != nil && guarded do guard(guard_ctx, false)

@@ -56,7 +56,7 @@ SQLITE_RESERVED_BYTE :: SQLITE_PENDING_BYTE + 1
 SQLITE_SHARED_FIRST :: SQLITE_PENDING_BYTE + 2
 @(private)
 SQLITE_SHARED_SIZE :: u32(510)
-// How long a commit waits for another process's readers before it writes.
+// How long an open waits for another process's commit before it reads the file.
 @(private)
 SQLITE_EXCLUSIVE_WAIT_MS :: 5000
 
@@ -141,7 +141,7 @@ sqlite_share_attach :: proc(conn: ^Embed_Conn, share: ^Sqlite_Share) {
 	conn.share = share
 	conn.share_generation = share.generation
 	conn.store.mirror_guard = sqlite_share_mirror_guard
-	conn.store.mirror_guard_ctx = share
+	conn.store.mirror_guard_ctx = conn
 	if counter, ok := sqlite_share_counter(share); ok do conn.share_counter = counter
 }
 
@@ -329,27 +329,32 @@ sqlite_share_read_file :: proc(share: ^Sqlite_Share, path: string) -> ([]u8, boo
 
 // sqlite_share_mirror_guard is the store's hook around the write of its file:
 // EXCLUSIVE while it writes (PENDING first, so no new reader starts, then the
-// shared range once the readers there are have finished). A reader that keeps
-// its lock longer than SQLITE_EXCLUSIVE_WAIT_MS does not stop the commit, which
-// the log already holds; the write goes ahead.
+// shared range once the readers there are have finished). It waits as the
+// committing connection's busy timeout or handler says, as SQLite's commit
+// does, and answers false when the readers outlast it: the write does not
+// happen. It went ahead after five seconds whatever the timeout, under a
+// reader's open transaction (SQF-7).
 @(private)
-sqlite_share_mirror_guard :: proc(ctx: rawptr, begin: bool) {
-	share := (^Sqlite_Share)(ctx)
-	if !share.has_handle do return
+sqlite_share_mirror_guard :: proc(ctx: rawptr, begin: bool) -> bool {
+	conn := (^Embed_Conn)(ctx)
+	share := conn.share
+	if share == nil || !share.has_handle do return true
 	if !begin {
 		lock_os_release_range(share.handle, SQLITE_SHARED_FIRST, SQLITE_SHARED_SIZE)
 		lock_os_release_range(share.handle, SQLITE_PENDING_BYTE, 1)
-		return
+		return true
 	}
-	deadline := time.tick_add(time.tick_now(), SQLITE_EXCLUSIVE_WAIT_MS * time.Millisecond)
+	wait := busy_wait_begin(conn)
 	for !lock_os_acquire_range(share.handle, SQLITE_PENDING_BYTE, 1, true) {
-		if time.tick_diff(time.tick_now(), deadline) <= 0 do break
-		time.sleep(time.Millisecond)
+		if !busy_wait_again(conn, &wait) do return false
 	}
 	for !lock_os_acquire_range(share.handle, SQLITE_SHARED_FIRST, SQLITE_SHARED_SIZE, true) {
-		if time.tick_diff(time.tick_now(), deadline) <= 0 do break
-		time.sleep(time.Millisecond)
+		if !busy_wait_again(conn, &wait) {
+			lock_os_release_range(share.handle, SQLITE_PENDING_BYTE, 1)
+			return false
+		}
 	}
+	return true
 }
 
 // sqlite_share_refresh reads the file again when another connection committed

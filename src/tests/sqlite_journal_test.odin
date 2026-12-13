@@ -6,6 +6,7 @@ package tests
 
 import "core:os"
 import "core:testing"
+import "core:time"
 
 import db "../engine"
 
@@ -138,4 +139,42 @@ journal_count :: proc(t: ^testing.T, conn: ^db.Embed_Conn, sql: string, loc := #
 	defer db.error_free(&err)
 	if !testing.expectf(t, db.error_ok(err) && has_row, "step %s: %s", sql, err.message, loc = loc) do return -1
 	return db.embed_column_int(stmt, 0)
+}
+
+// A reader of another process that holds SHARED past the committing
+// connection's busy timeout makes the commit fail with "database is locked",
+// as SQLite's does, and nothing is written: the engine wrote anyway after five
+// seconds, whatever the timeout, under that reader's open transaction (SQF-7).
+// A second handle on the file stands for the other process, which only
+// Windows' locks tell apart within one process.
+@(test)
+test_a_commit_waits_out_a_foreign_reader_only_as_long_as_its_busy_timeout :: proc(t: ^testing.T) {
+	when ODIN_OS != .Windows do return
+	path :: "_test_foreign_reader.sqlite"
+	os.remove(path)
+	os.remove(path + "-journal")
+	defer os.remove(path)
+	defer os.remove(path + "-journal")
+	testing.expect(t, db.sqlite_create_empty_file(path))
+	conn, err := db.embed_open(path, {persistent = true, create = false, durable = true})
+	if !testing.expectf(t, db.error_ok(err), "open: %s", err.message) do return
+	defer db.embed_close(conn)
+	journal_ok(t, conn, "CREATE TABLE t (v INT)")
+	journal_ok(t, conn, "INSERT INTO t VALUES (1)")
+	reader, open_err := db.lock_os_open(path)
+	if !testing.expectf(t, db.error_ok(open_err), "open a second handle: %s", open_err.message) do return
+	defer db.lock_os_close(reader)
+	shared_first := u64(0x4000_0000) + 2
+	testing.expect(t, db.lock_os_acquire_range(reader, shared_first, 510, false), "the other reader takes SHARED")
+	db.embed_set_busy_timeout(conn, 50)
+	started := time.tick_now()
+	refused := db.embed_exec(conn, "INSERT INTO t VALUES (2)")
+	waited := time.tick_since(started)
+	testing.expectf(t, refused.kind == .Locked, "the commit under a foreign reader answered %v: %s", refused.kind, refused.message)
+	db.error_free(&refused)
+	testing.expectf(t, waited < 2 * time.Second, "the commit waited %v, past its 50 ms busy timeout", waited)
+	db.lock_os_release_range(reader, shared_first, 510)
+	testing.expect_value(t, journal_count(t, conn, "SELECT count(*) FROM t"), i64(1))
+	journal_ok(t, conn, "INSERT INTO t VALUES (3)")
+	testing.expect_value(t, journal_count(t, conn, "SELECT count(*) FROM t"), i64(2))
 }
