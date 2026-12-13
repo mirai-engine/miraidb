@@ -269,6 +269,14 @@ Store :: struct {
 	sqlite_page_size_pending: int,
 	// mirror is that file's layout, read once and then patched page by page.
 	mirror:              ^Sqlite_Mirror,
+	// super_journal is the super-journal of the transaction over several
+	// databases this store is committing its part of, "" outside one
+	// (super_journal.odin); super_entered says its part reached the disk.
+	super_journal:       string,
+	super_entered:       bool,
+	// super_crash is the test seam that stops such a commit around its
+	// commit point.
+	super_crash:         Super_Crash,
 	// The cost of the mirror, in pages: what a commit had to write, and how many
 	// commits fell back to re-encoding the whole file.
 	mirror_pages_written: int,
@@ -526,6 +534,15 @@ store_open :: proc(path: string, options: Store_Options) -> (^Store, Error) {
 	if !settings.durable do durability = .None
 	checksum := settings.checksum
 	if checksum == .Default do checksum = .CRC32C
+	// A transaction over several databases that never reached its commit
+	// point is taken out of the log before anything reads it.
+	if !store.read_only {
+		if super_err := store_super_recover(open_path, settings.vfs); super_err.kind != .None {
+			db_lock_release(&store.lock)
+			store_discard_unopened(store)
+			return nil, super_err
+		}
+	}
 	log, log_err := log_open(open_path, settings.create, durability, checksum, settings.vfs)
 	if log_err.kind != .None {
 		// What the open got as far as (its path, at least) goes with it.
@@ -1039,6 +1056,10 @@ store_sqlite_mirror_flush :: proc(store: ^Store, changes: ^Commit_Changes = nil,
 	before_bytes = store.mirror.bytes_written
 	// PRAGMA synchronous=OFF reaches the file too (A4.4, DE-16).
 	store.mirror.sync_off = store.log.durability == .None
+	// Part of a transaction over several databases, the journal names the
+	// super-journal and stays until it goes (super_journal.odin).
+	store.mirror.super = store.super_journal
+	if len(store.super_journal) > 0 do store.super_entered = true
 	commit_err := mirror_commit_pages(store.mirror)
 	store.mirror_pages_written += store.mirror.pages_written - before_pages
 	store.mirror_bytes_written += store.mirror.bytes_written - before_bytes
@@ -1099,7 +1120,8 @@ store_sqlite_mirror_rewrite :: proc(store: ^Store, cause: string) -> Error {
 	if image_err.kind != .None do return image_err
 	defer delete(image)
 	sqlite_image_continue_counter(store.sqlite_mirror, image)
-	if write_err := sqlite_file_write_journaled(store.sqlite_mirror, image, store.mirror_vfs); write_err.kind != .None do return write_err
+	if len(store.super_journal) > 0 do store.super_entered = true
+	if write_err := sqlite_file_write_journaled(store.sqlite_mirror, image, store.mirror_vfs, store.super_journal); write_err.kind != .None do return write_err
 	// The file is written. A layout this writer cannot patch (a WITHOUT ROWID
 	// table) only means the next commit rewrites it again; it is no failure of
 	// this one, whose file is whole; the next rewrite keeps the catalog again.

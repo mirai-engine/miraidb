@@ -464,7 +464,7 @@ sqlite_journal_recover_file :: proc(path: string, vfs: ^Vfs = nil) -> (recovered
 // that is durable before the first byte of the file moves, and the journal goes
 // once the new file is. Writing the image over the file directly lost the
 // database to a failure halfway (D8).
-sqlite_file_write_journaled :: proc(path: string, image: []u8, vfs: ^Vfs = nil) -> Error {
+sqlite_file_write_journaled :: proc(path: string, image: []u8, vfs: ^Vfs = nil, super := "") -> Error {
 	fs := log_vfs_or_os(vfs)
 	journal_path := strings.concatenate({path, "-journal"}, context.temp_allocator)
 	journaled := false
@@ -500,11 +500,22 @@ sqlite_file_write_journaled :: proc(path: string, image: []u8, vfs: ^Vfs = nil) 
 				copy(journal[at + 4:at + 4 + page_size], original)
 				mirror_put_be32(journal, at + 4 + page_size, mirror_page_checksum(original, nonce))
 			}
+			// Part of a transaction over several databases, the journal ends
+			// with the super-journal's name (super_journal.odin).
+			tail: []u8
+			if len(super) > 0 do tail = sqlite_journal_super_tail(len(journal), super, page_size)
+			defer delete(tail)
 			file, open_err := fs.ops.open(fs, journal_path, {.Read, .Write, .Create, .Trunc})
 			if open_err.kind != .None do return error_wrap(open_err, .Io, "cannot write %s: %s", journal_path, open_err.message)
 			if write_err := vfs_write_all(file, journal); write_err.kind != .None {
 				fs.ops.close(file)
 				return error_wrap(write_err, .Io, "cannot write %s: %s", journal_path, write_err.message)
+			}
+			if len(tail) > 0 {
+				if write_err := vfs_write_all(file, tail); write_err.kind != .None {
+					fs.ops.close(file)
+					return error_wrap(write_err, .Io, "cannot write %s: %s", journal_path, write_err.message)
+				}
 			}
 			if sync_err := fs.ops.sync(file); sync_err.kind != .None {
 				fs.ops.close(file)
@@ -544,7 +555,9 @@ sqlite_file_write_journaled :: proc(path: string, image: []u8, vfs: ^Vfs = nil) 
 			return error_wrap(dir_err, .Io, "cannot sync the directory of %s: %s", path, dir_err.message)
 		}
 	}
-	if journaled {
+	// Part of a transaction over several databases, the journal stays until
+	// the super-journal goes.
+	if journaled && len(super) == 0 {
 		if remove_err := fs.ops.remove(fs, journal_path); remove_err.kind != .None {
 			return error_wrap(remove_err, .Io, "cannot remove %s: %s", journal_path, remove_err.message)
 		}

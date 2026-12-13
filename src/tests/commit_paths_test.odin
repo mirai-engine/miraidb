@@ -4,6 +4,8 @@ package tests
 // same steps in the same order, so what one refuses another does not let
 // through half done.
 
+import "core:os"
+import "core:strings"
 import "core:testing"
 
 import db "../engine"
@@ -398,5 +400,115 @@ test_a_journal_naming_a_super_journal_plays_back_only_while_it_exists :: proc(t:
 		}
 		testing.expectf(t, !db.log_file_exists(memory, super), "%s: the super-journal is left", path)
 		testing.expectf(t, !db.sqlite_journal_hot(memory, journal_path), "%s: the journal is left", path)
+	}
+}
+
+@(private = "file")
+SJ_MAIN :: "_test_sj_main"
+@(private = "file")
+SJ_AUX :: "_test_sj_aux"
+@(private = "file")
+SJ_FILE :: "_test_sj_file.sqlite"
+
+// sj_left lists what a transaction over several databases left in the
+// working directory and in the engine databases: super-journals and markers.
+@(private = "file")
+sj_left :: proc() -> int {
+	left := 0
+	entries, err := os.read_all_directory_by_path(".", context.temp_allocator)
+	if err != nil do return -1
+	for entry in entries {
+		if strings.has_prefix(entry.name, "_test_sj_") && strings.contains(entry.name, "-mj") do left += 1
+	}
+	for dir in ([]string{SJ_MAIN, SJ_AUX}) {
+		if os.exists(strings.concatenate({dir, "/", db.SUPER_MARKER_NAME}, context.temp_allocator)) do left += 1
+	}
+	return left
+}
+
+@(private = "file")
+sj_clean :: proc() {
+	db.remove_tree(SJ_MAIN)
+	db.remove_tree(SJ_AUX)
+	os.remove(SJ_FILE)
+	os.remove(SJ_FILE + "-journal")
+	entries, err := os.read_all_directory_by_path(".", context.temp_allocator)
+	if err != nil do return
+	for entry in entries do if strings.has_prefix(entry.name, "_test_sj_") do db.remove_tree(entry.name)
+}
+
+// sj_open opens main with both attachments, and with `create` makes them.
+@(private = "file")
+sj_open :: proc(t: ^testing.T, create: bool, loc := #caller_location) -> ^db.Embed_Conn {
+	if create {
+		aux, aux_err := db.store_open(SJ_AUX, {persistent = true, create = true, durable = true})
+		if !testing.expectf(t, db.error_ok(aux_err), "create aux: %s", aux_err.message, loc = loc) do return nil
+		db.store_close(aux)
+		testing.expect(t, db.sqlite_create_empty_file(SJ_FILE), "create the .sqlite file", loc = loc)
+	}
+	conn, err := db.embed_open(SJ_MAIN)
+	if !testing.expectf(t, db.error_ok(err), "open main: %s", err.message, loc = loc) do return nil
+	paths_ok(t, conn, "ATTACH '" + SJ_AUX + "' AS aux", loc = loc)
+	paths_ok(t, conn, "ATTACH '" + SJ_FILE + "' AS file", loc = loc)
+	if create {
+		paths_ok(t, conn, "CREATE TABLE m (v INT)", loc = loc)
+		paths_ok(t, conn, "CREATE TABLE aux.a (v INT)", loc = loc)
+		paths_ok(t, conn, "CREATE TABLE file.f (v INT)", loc = loc)
+	}
+	return conn
+}
+
+// sj_counts are the rows of the three databases' tables, read after a
+// reopen.
+@(private = "file")
+sj_counts :: proc(t: ^testing.T, loc := #caller_location) -> [3]i64 {
+	conn := sj_open(t, false, loc)
+	if conn == nil do return {-1, -1, -1}
+	defer db.embed_close(conn)
+	counts := [3]i64 {
+		paths_count(t, conn, "SELECT count(*) FROM m", loc),
+		paths_count(t, conn, "SELECT count(*) FROM aux.a", loc),
+		paths_count(t, conn, "SELECT count(*) FROM file.f", loc),
+	}
+	// A .sqlite file's journal is played back where it is read, and goes from
+	// the disk with the next write, as a journal of one database does; the
+	// super-journal stays as long as a journal that names it is hot.
+	paths_ok(t, conn, "INSERT INTO file.f VALUES (9)", loc = loc)
+	paths_ok(t, conn, "DELETE FROM file.f WHERE v = 9", loc = loc)
+	return counts
+}
+
+// A transaction that writes main, an attached engine database and an
+// attached .sqlite file commits through a super-journal (R2.1, DE-57): each
+// database committed on its own, so a crash between two of them kept one
+// part and lost the other. A crash before the super-journal goes takes every
+// part back; one after it keeps every part; a commit that ends leaves no
+// super-journal, marker or journal behind.
+@(test)
+test_a_transaction_over_several_databases_commits_whole_or_not_at_all :: proc(t: ^testing.T) {
+	sj_clean()
+	defer sj_clean()
+	for crash in db.Super_Crash {
+		sj_clean()
+		conn := sj_open(t, true)
+		if conn == nil do return
+		paths_ok(t, conn, "INSERT INTO m VALUES (0)")
+		conn.store.super_crash = crash
+		paths_ok(t, conn, "BEGIN")
+		paths_ok(t, conn, "INSERT INTO m VALUES (1)")
+		paths_ok(t, conn, "INSERT INTO aux.a VALUES (1)")
+		paths_ok(t, conn, "INSERT INTO file.f VALUES (1)")
+		committed := db.embed_exec(conn, "COMMIT")
+		testing.expectf(t, db.error_ok(committed) == (crash != .Before_Commit_Point), "%v: commit answered %s", crash, committed.message)
+		db.error_free(&committed)
+		if db.embed_in_transaction(conn) do paths_ok(t, conn, "ROLLBACK")
+		left := sj_left()
+		testing.expectf(t, (left == 0) == (crash == .None), "%v: %d super-journals and markers left at the commit", crash, left)
+		db.embed_close(conn)
+		want := crash == .Before_Commit_Point ? [3]i64{1, 0, 0} : [3]i64{2, 1, 1}
+		got := sj_counts(t)
+		testing.expectf(t, got == want, "%v: rows after reopening %v, want %v", crash, got, want)
+		testing.expectf(t, sj_left() == 0, "%v: %d super-journals and markers left after reopening", crash, sj_left())
+		testing.expectf(t, !db.sqlite_journal_hot(nil, SJ_FILE + "-journal"), "%v: the .sqlite journal is left", crash)
 	}
 }

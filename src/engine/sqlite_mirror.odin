@@ -121,6 +121,10 @@ Sqlite_Mirror :: struct {
 	// the header, which is what a process that dies mid-commit leaves behind;
 	// crashed says it did, so nothing after it runs, a rollback included.
 	crash_before_header: bool,
+	// super is the super-journal the commit's journal names, "" outside a
+	// transaction over several databases: the journal ends with its name and
+	// stays when the commit is done (super_journal.odin). Borrowed.
+	super: string,
 	crashed:             bool,
 	// vfs is what the file is written through: the operating system, or a
 	// wrapper that breaks it (D8).
@@ -1029,6 +1033,14 @@ mirror_write_journal :: proc(m: ^Sqlite_Mirror, original_count: int) -> (journal
 		fs.ops.close(file)
 		return nil, error_wrap(write_err, .Io, "cannot write %s: %s", path, write_err.message)
 	}
+	if len(m.super) > 0 {
+		tail := sqlite_journal_super_tail(len(image), m.super, m.page_size, m.alloc)
+		defer delete(tail, m.alloc)
+		if write_err := vfs_write_all(file, tail); write_err.kind != .None {
+			fs.ops.close(file)
+			return nil, error_wrap(write_err, .Io, "cannot write %s: %s", path, write_err.message)
+		}
+	}
 	if !m.sync_off {
 		if sync_err := fs.ops.sync(file); sync_err.kind != .None {
 			fs.ops.close(file)
@@ -1138,6 +1150,10 @@ mirror_commit_pages :: proc(m: ^Sqlite_Mirror) -> Error {
 	delete(m.dirty_original)
 	m.dirty_original = make(map[int][]u8, m.alloc)
 	clear(&m.dirty_order)
+	// Part of a transaction over several databases, the journal stays until
+	// the super-journal goes: it is what takes this commit back if the
+	// transaction never gets there.
+	if len(m.super) > 0 do return ERROR_NONE
 	// The pages are durable, so the journal has done its job: it is truncated,
 	// not deleted (journal_mode=truncate, as SQLite's pager does it), which
 	// spares creating and deleting a file per commit. An empty journal is not

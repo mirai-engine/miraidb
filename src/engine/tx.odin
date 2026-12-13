@@ -2845,8 +2845,16 @@ tx_commit :: proc(tx: ^Tx) -> Error {
 		return errf(.Check_Violation, "constraint failed")
 	}
 	// The attached databases commit next; one that fails is the transaction's
-	// failure.
+	// failure. Two databases or more with files commit through a super-journal
+	// (super_journal.odin): it is written now, and its deletion after the last
+	// part is the commit; a return before that gives the transaction up.
+	sc: Super_Commit
+	defer if sc.active do super_abandon(&sc)
 	if tx.attached_txs != nil {
+		if super_err := super_begin(tx, len(ops) > 0, &sc); super_err.kind != .None {
+			tx_discard(tx)
+			return super_err
+		}
 		if attached_err := tx_attached_commit(tx); attached_err.kind != .None {
 			tx_discard(tx)
 			return attached_err
@@ -2894,10 +2902,27 @@ tx_commit :: proc(tx: ^Tx) -> Error {
 	next_seq := tx.store.commit_seq + 1
 	log_before := tx.store.log.size
 	has_log_record := logged_count > 0
+	// Part of a transaction over several databases, the record goes after a
+	// marker that can take it back, and is synced whatever the mode: the
+	// super-journal goes only once every part is on the disk.
+	in_super := has_log_record && len(tx.store.super_journal) > 0 && store_super_engine(tx.store)
+	if in_super {
+		if marker_err := super_marker_write(tx.store, next_seq); marker_err.kind != .None {
+			tx_discard(tx)
+			return marker_err
+		}
+	}
 	if has_log_record {
 		if log_err := log_append(&tx.store.log, next_seq, payload); log_err.kind != .None {
 			tx_discard(tx)
 			return log_err
+		}
+	}
+	if in_super {
+		if sync_err := log_sync_for_pages(&tx.store.log); sync_err.kind != .None {
+			error_drop(log_rewind(&tx.store.log, log_before))
+			tx_discard(tx)
+			return sync_err
 		}
 	}
 	// Ephemeral-only commits do not advance the sequence, so their versions are
@@ -3019,6 +3044,11 @@ tx_commit :: proc(tx: ^Tx) -> Error {
 			return mirror_err
 		}
 		store_note_error(store, mirror_err)
+	}
+	// Every database of the transaction has its part on the disk: the
+	// super-journal goes, which commits them all.
+	if sc.active {
+		if super_err := super_finish(&sc, store.super_crash); super_err.kind != .None do return super_err
 	}
 	// The deltas go out in commit order: the next commit cannot publish before
 	// this one, though it may begin as soon as the writer is let go
