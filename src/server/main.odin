@@ -68,6 +68,8 @@ Endpoints:
   POST /unsubscribe  wire message: drop a subscription
   POST /wire         any of the above, dispatched by the message kind
   GET  /health       liveness probe
+  GET  /metrics      counters in the Prometheus text format
+  GET  /schema       the user tables with their columns and indexes
 
 Bodies are the binary messages described in src/engine/wire.odin.
 `
