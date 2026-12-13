@@ -363,26 +363,42 @@ Sqlite_Journal_Page :: struct {
 @(private)
 sqlite_journal_parse :: proc(data: []u8) -> (journal: Sqlite_Journal, ok: bool) {
 	if len(data) < 28 || string(data[:8]) != SQLITE_MIRROR_JOURNAL_MAGIC do return {}, false
-	count := sqlite_be32(data, 8)
-	nonce := sqlite_be32(data, 12)
 	page_size := int(sqlite_be32(data, 24))
 	if page_size < 512 || page_size & (page_size - 1) != 0 do return {}, false
 	sector := int(sqlite_be32(data, 20))
 	if sector < 32 || sector & (sector - 1) != 0 do sector = 512
 	journal.page_size = page_size
+	// The first header's size of the database is the one the file goes back
+	// to (SQF-13).
 	journal.original = int(sqlite_be32(data, 16))
 	journal.super = sqlite_journal_super(data, page_size)
 	journal.pages = make([dynamic]Sqlite_Journal_Page, context.temp_allocator)
+	// As SQLite's pager_playback reads it: a header of one sector, then its
+	// records back to back, then the next header at the next sector, one per
+	// time the transaction spilled its cache. The engine read the first header
+	// only, with its records padded to a sector each, so each side restored
+	// one record of the other's journal (SQF-1, SQF-2).
 	record := 4 + page_size + 4
-	stride := (record + sector - 1) / sector * sector
-	for at := sector; at + record <= len(data); at += stride {
-		// Zero and all ones both mean "as many as the file holds" to SQLite.
-		if count != 0 && count != 0xFFFFFFFF && len(journal.pages) >= int(count) do break
-		page_no := int(sqlite_be32(data, at))
-		if page_no == 0 do break
-		image := data[at + 4:at + 4 + page_size]
-		if mirror_page_checksum(image, nonce) != sqlite_be32(data, at + 4 + page_size) do break
-		append(&journal.pages, Sqlite_Journal_Page{page = page_no, image = image})
+	pending_page := int(SQLITE_PENDING_BYTE) / page_size + 1
+	at := 0
+	headers: for at + 28 <= len(data) && string(data[at:at + 8]) == SQLITE_MIRROR_JOURNAL_MAGIC {
+		count := sqlite_be32(data, at + 8)
+		nonce := sqlite_be32(data, at + 12)
+		at += sector
+		// All ones: a journal written without syncing, records to the end. A
+		// hot journal's zero is a part never synced: nothing to play back.
+		if count == 0xFFFFFFFF do count = u32(max(0, len(data) - at) / record)
+		for _ in 0 ..< int(count) {
+			if at + record > len(data) do break headers
+			page_no := int(sqlite_be32(data, at))
+			if page_no == 0 || page_no == pending_page do break headers
+			image := data[at + 4:at + 4 + page_size]
+			// A record that does not verify ends the journal, as SQLite's does.
+			if mirror_page_checksum(image, nonce) != sqlite_be32(data, at + 4 + page_size) do break headers
+			append(&journal.pages, Sqlite_Journal_Page{page = page_no, image = image})
+			at += record
+		}
+		at = (at + sector - 1) / sector * sector
 	}
 	return journal, true
 }
@@ -483,7 +499,9 @@ sqlite_file_write_journaled :: proc(path: string, image: []u8, vfs: ^Vfs = nil, 
 		if page_size >= 512 && page_size & (page_size - 1) == 0 && (len(old) == 0 || len(old) >= page_size) {
 			count := len(old) / page_size
 			sector := 512
-			stride := (4 + page_size + 4 + sector - 1) / sector * sector
+			// Records go back to back after the header, as SQLite writes them
+			// (SQF-1).
+			stride := 4 + page_size + 4
 			journal := make([]u8, sector + count * stride)
 			defer delete(journal)
 			nonce := mirror_journal_nonce()

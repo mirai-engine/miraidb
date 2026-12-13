@@ -1000,7 +1000,10 @@ mirror_write_journal :: proc(m: ^Sqlite_Mirror, original_count: int) -> (journal
 	sector := 512
 	count := len(m.dirty_order)
 	per_record := 4 + m.page_size + 4
-	stride := (per_record + sector - 1) / sector * sector
+	// Records go back to back after the header, as SQLite writes them: one
+	// padded to a sector each was read by SQLite as its first record only
+	// (SQF-1).
+	stride := per_record
 	total := sector + count * stride
 	image := make([]u8, total, m.alloc)
 	defer delete(image, m.alloc)
