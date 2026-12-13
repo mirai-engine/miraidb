@@ -23,6 +23,7 @@ import struct
 import subprocess
 import sys
 import time
+import zlib
 
 from binpath import binary_path
 from broker_smoke import (
@@ -252,6 +253,21 @@ def main() -> int:
         check("an unauthenticated 16 MiB message is cut off at once", closed_within(sock, 3))
         sock.close()
         check("the server is up after the unauthenticated message", healthy(server, port))
+    finally:
+        stop(server)
+
+    # --- A compressed body inflates within the request cap (NET-12). -------
+    server, port, _ = start("zlib")
+    try:
+        bomb = zlib.compress(b"\x00" * 60_000_000, 9)
+        request = (b"POST /query HTTP/1.1\r\nContent-Encoding: zlib\r\nContent-Length: "
+                   + str(len(bomb)).encode() + b"\r\n\r\n" + bomb)
+        before = memory_mib(server.pid)
+        answer = raw(port, request, 10)
+        grown = memory_mib(server.pid) - before
+        check(f"a {len(bomb) // 1024} KB body that inflates to 60 MB is refused", answer.startswith(b"HTTP/1.1 413"), answer[:40])
+        check("the refused body did not grow the server", grown < 24, f"+{grown:.0f} MiB")
+        check("the server is up after the zlib body", healthy(server, port))
     finally:
         stop(server)
 

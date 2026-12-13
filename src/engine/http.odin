@@ -189,9 +189,14 @@ http_handle :: proc(host: ^Host, request: Http_Request) -> []u8 {
 	}
 	effective := request
 	if request.zlib_body && len(request.body) > 0 {
-		if body, ok := zlib_decompress(request.body, context.temp_allocator); ok {
-			effective.body = body
+		// The inflated body is held to the cap a plain one has; a body that does
+		// not inflate within it is refused, not run as the compressed bytes.
+		limit := host != nil ? host.max_request_bytes : 0
+		body, ok := zlib_decompress_within(request.body, context.temp_allocator, limit)
+		if !ok {
+			return http_response(413, "text/plain", transmute([]u8)string("request body does not inflate within the request limit"))
 		}
+		effective.body = body
 	}
 	response := http_dispatch(host, effective)
 	if request.accepts_zlib && len(response) > 0 {

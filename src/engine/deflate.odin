@@ -213,8 +213,49 @@ zlib_compress :: proc(data: []u8, alloc: mem.Allocator) -> []u8 {
 
 // zlib_decompress inflates a zlib stream with the standard library decoder.
 zlib_decompress :: proc(data: []u8, alloc: mem.Allocator) -> ([]u8, bool) {
+	return zlib_decompress_within(data, alloc, 0)
+}
+
+// Inflate_Limit is an allocator that refuses a block past `limit` bytes, so an
+// inflation stops where the caller's cap is instead of where the stream ends.
+@(private)
+Inflate_Limit :: struct {
+	backing: mem.Allocator,
+	limit:   int,
+}
+
+@(private)
+inflate_limit_proc :: proc(
+	data: rawptr,
+	mode: mem.Allocator_Mode,
+	size, alignment: int,
+	old_memory: rawptr,
+	old_size: int,
+	location := #caller_location,
+) -> ([]byte, mem.Allocator_Error) {
+	limit := (^Inflate_Limit)(data)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		if size > limit.limit do return nil, .Out_Of_Memory
+	}
+	return limit.backing.procedure(limit.backing.data, mode, size, alignment, old_memory, old_size, location)
+}
+
+// zlib_decompress_within inflates as zlib_decompress does, and fails once the
+// output would pass `max_bytes` (zero: no cap). A request body of 58 KB
+// inflated to 60 MB with nothing to stop it (AUDIT-16 NET-12).
+zlib_decompress_within :: proc(data: []u8, alloc: mem.Allocator, max_bytes: int) -> ([]u8, bool) {
 	buffer: bytes.Buffer
-	if err := zlib.inflate_from_byte_array(data, &buffer); err != nil do return nil, false
+	limit := Inflate_Limit{context.allocator, max(max_bytes, 1 << 20)}
+	if max_bytes > 0 do buffer.buf = make([dynamic]u8, 0, 0, mem.Allocator{inflate_limit_proc, &limit})
+	if err := zlib.inflate_from_byte_array(data, &buffer); err != nil {
+		delete(buffer.buf)
+		return nil, false
+	}
+	if max_bytes > 0 && len(buffer.buf) > max_bytes {
+		delete(buffer.buf)
+		return nil, false
+	}
 	out := make([]u8, len(buffer.buf), alloc)
 	copy(out, buffer.buf[:])
 	delete(buffer.buf)
