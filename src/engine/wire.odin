@@ -239,7 +239,9 @@ wire_decode_snapshot :: proc(
 	br_init(&r, data[4:])
 	id = br_read_u64(&r)
 	commit_seq = br_read_u64(&r)
-	count := int(br_read_u32(&r))
+	// The count is the sender's: bounded by the bytes that follow, as every
+	// count this decoder reads is.
+	count := wire_read_count(&r)
 	snapshot = make([][][]Value, count, alloc)
 	for i in 0 ..< count do snapshot[i] = wire_read_rows(&r, alloc)
 	if r.bad do return 0, 0, nil, errf(.Invalid_Argument, "truncated snapshot")
@@ -311,9 +313,12 @@ wire_dispatch_owned :: proc(host: ^Host, data: []u8, owner: u64) -> []u8 {
 		defer sql_result_destroy(&result)
 		return wire_encode_result(result)
 	case WIRE_SUBSCRIBE:
-		count := int(br_read_u32(&r))
+		// The count is the client's: read raw, eight bytes asked for 64 GiB, and
+		// the allocation that failed was indexed anyway (AUDIT-16 NET-1).
+		count := wire_read_count(&r)
 		sqls := make([]string, count, context.temp_allocator)
 		for i in 0 ..< count do sqls[i] = br_read_string(&r, context.temp_allocator)
+		if r.bad do return wire_encode_error(errf(.Invalid_Argument, "truncated subscription"))
 		id, snapshot, sub_err := host_subscribe_many_owned(host, sqls, owner)
 		if sub_err.kind != .None do return wire_encode_error(sub_err)
 		// The snapshot is the caller's: once encoded it goes.
