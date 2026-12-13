@@ -44,6 +44,9 @@ Vfs_Ops :: struct {
 	// rename moves a file over another, replacing it: what publishes a file
 	// written beside its final name.
 	rename:   proc(vfs: ^Vfs, from, to: string) -> Error,
+	// sync_dir makes the directory's entries durable: a file created, removed or
+	// renamed in it survives a power loss only once its directory is synced.
+	sync_dir: proc(vfs: ^Vfs, path: string) -> Error,
 }
 
 // --- OS backend ------------------------------------------------------------
@@ -143,6 +146,21 @@ vfs_os_rename :: proc(vfs: ^Vfs, from, to: string) -> Error {
 }
 
 @(private)
+vfs_os_sync_dir :: proc(vfs: ^Vfs, path: string) -> Error {
+	// Windows has no directory fsync: NTFS journals its metadata, and SQLite's
+	// own Windows VFS does not sync a directory either.
+	when ODIN_OS == .Windows {
+		return ERROR_NONE
+	} else {
+		handle, open_err := os.open(len(path) == 0 ? "." : path, {.Read})
+		if open_err != nil do return errf(.Io, "cannot open the directory %s: %v", path, open_err)
+		defer os.close(handle)
+		if err := os.sync(handle); err != nil do return errf(.Io, "cannot sync the directory %s: %v", path, err)
+		return ERROR_NONE
+	}
+}
+
+@(private)
 vfs_os_ops := Vfs_Ops {
 	open     = vfs_os_open,
 	close    = vfs_os_close,
@@ -154,6 +172,7 @@ vfs_os_ops := Vfs_Ops {
 	size     = vfs_os_size,
 	remove   = vfs_os_remove,
 	rename   = vfs_os_rename,
+	sync_dir = vfs_os_sync_dir,
 }
 
 @(private)
@@ -327,6 +346,11 @@ vfs_memory_rename :: proc(vfs: ^Vfs, from, to: string) -> Error {
 }
 
 @(private)
+vfs_memory_sync_dir :: proc(vfs: ^Vfs, path: string) -> Error {
+	return ERROR_NONE
+}
+
+@(private)
 vfs_memory_ops := Vfs_Ops {
 	open     = vfs_memory_open,
 	close    = vfs_memory_close,
@@ -338,6 +362,7 @@ vfs_memory_ops := Vfs_Ops {
 	size     = vfs_memory_size,
 	remove   = vfs_memory_remove,
 	rename   = vfs_memory_rename,
+	sync_dir = vfs_memory_sync_dir,
 }
 
 // vfs_memory_new builds an in-memory file system, useful for tests and
@@ -457,6 +482,12 @@ vfs_quota_rename :: proc(vfs: ^Vfs, from, to: string) -> Error {
 }
 
 @(private)
+vfs_quota_sync_dir :: proc(vfs: ^Vfs, path: string) -> Error {
+	inner := cast(^Quota_Vfs)vfs.data
+	return inner.inner.ops.sync_dir(inner.inner, path)
+}
+
+@(private)
 vfs_quota_ops := Vfs_Ops {
 	open     = vfs_quota_open,
 	close    = vfs_quota_close,
@@ -468,6 +499,7 @@ vfs_quota_ops := Vfs_Ops {
 	size     = vfs_quota_size,
 	remove   = vfs_quota_remove,
 	rename   = vfs_quota_rename,
+	sync_dir = vfs_quota_sync_dir,
 }
 
 // vfs_quota_new wraps another file system with a byte budget.
@@ -488,6 +520,21 @@ vfs_quota_destroy :: proc(vfs: ^Vfs) {
 }
 
 // --- Convenience -----------------------------------------------------------
+
+// vfs_sync_parent syncs the directory that holds `path`, on `vfs` or the OS.
+vfs_sync_parent :: proc(vfs: ^Vfs, path: string) -> Error {
+	fs := vfs == nil ? vfs_os() : vfs
+	return fs.ops.sync_dir(fs, vfs_parent(path))
+}
+
+// vfs_parent is the directory part of a path: what precedes its last
+// separator, or "" for a bare name.
+vfs_parent :: proc(path: string) -> string {
+	for i := len(path) - 1; i >= 0; i -= 1 {
+		if path[i] == '/' || path[i] == '\\' do return path[:i]
+	}
+	return ""
+}
 
 // vfs_write_all writes a whole payload, honouring short writes.
 vfs_write_all :: proc(file: ^Vfs_File, data: []u8) -> Error {
@@ -540,6 +587,7 @@ Fault_Kind :: enum u8 {
 	Sync,
 	Remove,
 	Rename,
+	Sync_Dir,
 }
 
 // Fault_Vfs wraps another file system and fails the nth call of one operation.
@@ -591,6 +639,8 @@ vfs_fault_maybe_fail :: proc(vfs: ^Fault_Vfs, kind: Fault_Kind) -> (bool, Error)
 		name = "remove"
 	case .Rename:
 		name = "rename"
+	case .Sync_Dir:
+		name = "directory sync"
 	case .None:
 	}
 	if kind == .Write && vfs.short > 0 {
@@ -703,6 +753,15 @@ vfs_fault_rename :: proc(vfs: ^Vfs, from, to: string) -> Error {
 }
 
 @(private)
+vfs_fault_sync_dir :: proc(vfs: ^Vfs, path: string) -> Error {
+	wrapper := cast(^Fault_Vfs)vfs.data
+	if fired, fault := vfs_fault_maybe_fail(wrapper, .Sync_Dir); fired {
+		if fault.kind != .None do return fault
+	}
+	return wrapper.inner.ops.sync_dir(wrapper.inner, path)
+}
+
+@(private)
 vfs_fault_ops := Vfs_Ops {
 	open     = vfs_fault_open,
 	close    = vfs_fault_close,
@@ -714,6 +773,7 @@ vfs_fault_ops := Vfs_Ops {
 	size     = vfs_fault_size,
 	remove   = vfs_fault_remove,
 	rename   = vfs_fault_rename,
+	sync_dir = vfs_fault_sync_dir,
 }
 
 // vfs_fault_new wraps another file system. No fault is armed until
