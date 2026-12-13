@@ -526,62 +526,96 @@ json_to_value :: proc(value: Json_Value, alloc: mem.Allocator) -> Value {
 
 // json_path_find resolves a JSON path such as `$.a[0].b` against a value.
 json_path_find :: proc(root: Json_Value, path: string) -> (Json_Value, bool) {
-	trimmed := strings.trim_space(path)
-	if len(trimmed) == 0 do return root, true
-	at := 0
-	if trimmed[0] == '$' do at = 1
+	segments, ok := json_path_segments(path)
+	if !ok do return {}, false
 	current := root
+	for segment in segments {
+		if segment.is_index {
+			if current.kind != .Array do return {}, false
+			slot, slot_ok := json_segment_slot(segment, len(current.items))
+			if !slot_ok || slot >= len(current.items) do return {}, false
+			current = current.items[slot]
+			continue
+		}
+		if current.kind != .Object do return {}, false
+		member := json_member(current, segment.name)
+		if member < 0 do return {}, false
+		current = current.values[member]
+	}
+	return current, true
+}
+
+// json_member is the place of `name` among an object's keys, the last one
+// when a key repeats, as SQLite finds it; -1 when it is not there. Keys
+// compare as they are written: "A" is not "a".
+@(private)
+json_member :: proc(object: Json_Value, name: string) -> int {
+	found := -1
+	for key, i in object.keys do if key == name do found = i
+	return found
+}
+
+// json_path_segments reads a path into its steps: `.key`, `."any key"`,
+// `[N]`, `[#]`, `[#-N]` (and `["key"]`), after an optional `$`. `start` of each
+// is where it begins in the trimmed path.
+json_path_segments :: proc(path: string) -> (segments: []Json_Segment, ok: bool) {
+	trimmed := strings.trim_space(path)
+	out := make([dynamic]Json_Segment, 0, 4, context.temp_allocator)
+	at := 0
+	if len(trimmed) > 0 && trimmed[0] == '$' do at = 1
 	for at < len(trimmed) {
+		start := at
 		switch trimmed[at] {
 		case '.':
 			at += 1
-			start := at
-			for at < len(trimmed) && trimmed[at] != '.' && trimmed[at] != '[' do at += 1
-			name := trimmed[start:at]
-			if current.kind != .Object do return {}, false
-			found := false
-			for key, i in current.keys {
-				if key == name {
-					current = current.values[i]
-					found = true
-					break
-				}
+			if at < len(trimmed) && trimmed[at] == '"' {
+				at += 1
+				name_start := at
+				for at < len(trimmed) && trimmed[at] != '"' do at += 1
+				if at >= len(trimmed) do return nil, false
+				append(&out, Json_Segment{name = trimmed[name_start:at], start = start})
+				at += 1
+				continue
 			}
-			if !found do return {}, false
+			name_start := at
+			for at < len(trimmed) && trimmed[at] != '.' && trimmed[at] != '[' do at += 1
+			if at == name_start do return nil, false
+			append(&out, Json_Segment{name = trimmed[name_start:at], start = start})
 		case '[':
 			at += 1
 			if at < len(trimmed) && trimmed[at] == '"' {
 				at += 1
-				start := at
+				name_start := at
 				for at < len(trimmed) && trimmed[at] != '"' do at += 1
-				name := trimmed[start:at]
-				if at < len(trimmed) do at += 1
-				if at < len(trimmed) && trimmed[at] == ']' do at += 1
-				if current.kind != .Object do return {}, false
-				found := false
-				for key, i in current.keys {
-					if key == name {
-						current = current.values[i]
-						found = true
-						break
-					}
-				}
-				if !found do return {}, false
+				if at + 1 >= len(trimmed) || trimmed[at + 1] != ']' do return nil, false
+				append(&out, Json_Segment{name = trimmed[name_start:at], start = start})
+				at += 2
 				continue
 			}
-			start := at
+			slot_start := at
 			for at < len(trimmed) && trimmed[at] != ']' do at += 1
-			index_text := trimmed[start:at]
-			if at < len(trimmed) && trimmed[at] == ']' do at += 1
-			if current.kind != .Array do return {}, false
-			slot, slot_ok := json_slot(index_text, len(current.items))
-			if !slot_ok || slot >= len(current.items) do return {}, false
-			current = current.items[slot]
+			if at >= len(trimmed) do return nil, false
+			slot := trimmed[slot_start:at]
+			at += 1
+			if strings.has_prefix(slot, "#") {
+				back := 0
+				if len(slot) > 1 {
+					if slot[1] != '-' do return nil, false
+					parsed, parsed_ok := parse_i64_decimal(slot[2:])
+					if !parsed_ok || parsed < 0 do return nil, false
+					back = int(parsed)
+				}
+				append(&out, Json_Segment{is_index = true, index = back, from_end = true, start = start})
+				continue
+			}
+			index, index_ok := parse_i64_decimal(slot)
+			if !index_ok || index < 0 || slot[0] == '+' || slot[0] == '-' do return nil, false
+			append(&out, Json_Segment{is_index = true, index = int(index), start = start})
 		case:
-			return {}, false
+			return nil, false
 		}
 	}
-	return current, true
+	return out[:], true
 }
 
 // --- Functions -------------------------------------------------------------
@@ -793,6 +827,8 @@ Json_Segment :: struct {
 	// from_end is `[#-n]` (index is n) or `[#]` (n is 0): the slot counts back
 	// from the array's length.
 	from_end: bool,
+	// start is where the step begins in its path (json_path_segments).
+	start:    int,
 }
 
 // json_slot reads an array slot of a path against the array's length: `N`,
@@ -823,86 +859,31 @@ json_segment_slot :: proc(segment: Json_Segment, length: int) -> (int, bool) {
 // json_path_split separates the parent path from the last segment: object keys
 // and array slots are the only things a mutator can reach.
 json_path_split :: proc(path: string) -> (parent: string, last: Json_Segment, ok: bool) {
+	segments, segments_ok := json_path_segments(path)
+	if !segments_ok || len(segments) == 0 do return "", {}, false
 	trimmed := strings.trim_space(path)
-	if len(trimmed) < 2 do return "", {}, false
-	depth := 0
-	cut := -1
-	for at in 1 ..< len(trimmed) {
-		switch trimmed[at] {
-		case '[':
-			if depth == 0 do cut = at
-			depth += 1
-		case ']':
-			if depth > 0 do depth -= 1
-		case '.':
-			if depth == 0 do cut = at
-		}
-	}
-	if cut <= 0 do return "", {}, false
-	parent = trimmed[:cut]
-	rest := trimmed[cut:]
-	if rest[0] == '.' {
-		if len(rest) < 2 do return "", {}, false
-		return parent, Json_Segment{name = rest[1:]}, true
-	}
-	if rest[0] == '[' {
-		if !strings.has_suffix(rest, "]") do return "", {}, false
-		index_text := rest[1:len(rest) - 1]
-		if strings.has_prefix(index_text, "#") {
-			back := 0
-			if len(index_text) > 1 {
-				parsed, parsed_ok := strconv.parse_int(index_text[2:], 10)
-				if index_text[1] != '-' || !parsed_ok || parsed < 0 do return "", {}, false
-				back = parsed
-			}
-			return parent, Json_Segment{is_index = true, index = back, from_end = true}, true
-		}
-		index, number_ok := parse_time_number(index_text)
-		if !number_ok || index < 0 do return "", {}, false
-		return parent, Json_Segment{is_index = true, index = int(index)}, true
-	}
-	return "", {}, false
+	last = segments[len(segments) - 1]
+	return trimmed[:last.start], last, true
 }
 
 // json_path_find_ptr resolves a path to a pointer inside the tree, so mutators
 // can change the value in place (the containers are slices).
 json_path_find_ptr :: proc(root: ^Json_Value, path: string) -> (^Json_Value, bool) {
-	trimmed := strings.trim_space(path)
-	if len(trimmed) == 0 do return root, true
-	at := 0
-	if trimmed[0] == '$' do at = 1
+	segments, ok := json_path_segments(path)
+	if !ok do return nil, false
 	current := root
-	for at < len(trimmed) {
-		switch trimmed[at] {
-		case '.':
-			at += 1
-			start := at
-			for at < len(trimmed) && trimmed[at] != '.' && trimmed[at] != '[' do at += 1
-			name := trimmed[start:at]
-			if current.kind != .Object do return nil, false
-			found := -1
-			for key, i in current.keys {
-				if key == name {
-					found = i
-					break
-				}
-			}
-			if found < 0 do return nil, false
-			current = &current.values[found]
-		case '[':
-			at += 1
-			if at < len(trimmed) && trimmed[at] == '"' do return nil, false
-			start := at
-			for at < len(trimmed) && trimmed[at] != ']' do at += 1
-			index_text := trimmed[start:at]
-			if at < len(trimmed) do at += 1
+	for segment in segments {
+		if segment.is_index {
 			if current.kind != .Array do return nil, false
-			slot, slot_ok := json_slot(index_text, len(current.items))
+			slot, slot_ok := json_segment_slot(segment, len(current.items))
 			if !slot_ok || slot >= len(current.items) do return nil, false
 			current = &current.items[slot]
-		case:
-			return nil, false
+			continue
 		}
+		if current.kind != .Object do return nil, false
+		member := json_member(current^, segment.name)
+		if member < 0 do return nil, false
+		current = &current.values[member]
 	}
 	return current, true
 }
@@ -925,49 +906,84 @@ json_set_path :: proc(
 	new_value: Json_Value,
 	mode: Json_Set_Mode,
 	alloc: mem.Allocator,
-) -> bool {
-	parent_path, last, split_ok := json_path_split(path)
-	if !split_ok do return false
-	parent, parent_ok := json_path_find_ptr(root, parent_path)
-	if !parent_ok do return false
-	if last.is_index {
-		if parent.kind != .Array do return false
-		slot, slot_ok := json_segment_slot(last, len(parent.items))
-		if !slot_ok do return false
-		if slot < len(parent.items) {
-			if mode == .Insert_Only do return false
-			json_destroy(parent.items[slot], alloc)
-			parent.items[slot] = new_value
-			return true
+) -> (applied: bool, well_formed: bool) {
+	// As SQLite does it: a missing member (or the slot just past an array's
+	// end) is created, with the objects and arrays the rest of the path needs;
+	// a path that cannot be reached (a slot further out, a step into a scalar)
+	// leaves the document as it is. Only a path that is not one is an error.
+	segments, ok := json_path_segments(path)
+	if !ok do return false, false
+	if len(segments) == 0 {
+		if mode == .Insert_Only do return false, true
+		json_destroy(root^, alloc)
+		root^ = new_value
+		return true, true
+	}
+	// What is created after step `i`: each later array step has to be the
+	// first slot of the empty array made for it.
+	creatable :: proc(segments: []Json_Segment, i: int) -> bool {
+		for segment in segments[i + 1:] {
+			if segment.is_index && segment.index != 0 do return false
 		}
-		if mode == .Replace_Only do return false
-		grown := make([]Json_Value, len(parent.items) + 1, alloc)
-		copy(grown, parent.items)
-		grown[len(parent.items)] = new_value
-		delete(parent.items, alloc)
-		parent.items = grown
 		return true
 	}
-	if parent.kind != .Object do return false
-	for key, i in parent.keys {
-		if !strings.equal_fold(key, last.name) do continue
-		if mode == .Insert_Only do return false
-		json_destroy(parent.values[i], alloc)
-		parent.values[i] = new_value
-		return true
+	container_for :: proc(next: Json_Segment) -> Json_Value {
+		return Json_Value{kind = next.is_index ? .Array : .Object}
 	}
-	if mode == .Replace_Only do return false
-	keys := make([]string, len(parent.keys) + 1, alloc)
-	copy(keys, parent.keys)
-	keys[len(parent.keys)] = strings.clone(last.name, alloc)
-	values := make([]Json_Value, len(parent.values) + 1, alloc)
-	copy(values, parent.values)
-	values[len(parent.values)] = new_value
-	delete(parent.keys, alloc)
-	delete(parent.values, alloc)
-	parent.keys = keys
-	parent.values = values
-	return true
+	current := root
+	for segment, i in segments {
+		last := i == len(segments) - 1
+		if segment.is_index {
+			if current.kind != .Array do return false, true
+			slot, slot_ok := json_segment_slot(segment, len(current.items))
+			if !slot_ok do return false, true
+			if slot < len(current.items) {
+				if !last {
+					current = &current.items[slot]
+					continue
+				}
+				if mode == .Insert_Only do return false, true
+				json_destroy(current.items[slot], alloc)
+				current.items[slot] = new_value
+				return true, true
+			}
+			if slot > len(current.items) || mode == .Replace_Only || !creatable(segments, i) do return false, true
+			grown := make([]Json_Value, len(current.items) + 1, alloc)
+			copy(grown, current.items)
+			grown[len(current.items)] = last ? new_value : container_for(segments[i + 1])
+			delete(current.items, alloc)
+			current.items = grown
+			if last do return true, true
+			current = &current.items[len(current.items) - 1]
+			continue
+		}
+		if current.kind != .Object do return false, true
+		member := json_member(current^, segment.name)
+		if member >= 0 {
+			if !last {
+				current = &current.values[member]
+				continue
+			}
+			if mode == .Insert_Only do return false, true
+			json_destroy(current.values[member], alloc)
+			current.values[member] = new_value
+			return true, true
+		}
+		if mode == .Replace_Only || !creatable(segments, i) do return false, true
+		keys := make([]string, len(current.keys) + 1, alloc)
+		copy(keys, current.keys)
+		keys[len(current.keys)] = strings.clone(segment.name, alloc)
+		values := make([]Json_Value, len(current.values) + 1, alloc)
+		copy(values, current.values)
+		values[len(current.values)] = last ? new_value : container_for(segments[i + 1])
+		delete(current.keys, alloc)
+		delete(current.values, alloc)
+		current.keys = keys
+		current.values = values
+		if last do return true, true
+		current = &current.values[len(current.values) - 1]
+	}
+	return false, true
 }
 
 // json_remove_path drops the value a path names.
@@ -986,19 +1002,17 @@ json_remove_path :: proc(root: ^Json_Value, path: string, alloc: mem.Allocator) 
 		return true
 	}
 	if parent.kind != .Object do return false
-	for key, i in parent.keys {
-		if !strings.equal_fold(key, last.name) do continue
-		delete(key, alloc)
-		json_destroy(parent.values[i], alloc)
-		for j in i ..< len(parent.values) - 1 {
-			parent.keys[j] = parent.keys[j + 1]
-			parent.values[j] = parent.values[j + 1]
-		}
-		parent.keys = parent.keys[:len(parent.keys) - 1]
-		parent.values = parent.values[:len(parent.values) - 1]
-		return true
+	i := json_member(parent^, last.name)
+	if i < 0 do return false
+	delete(parent.keys[i], alloc)
+	json_destroy(parent.values[i], alloc)
+	for j in i ..< len(parent.values) - 1 {
+		parent.keys[j] = parent.keys[j + 1]
+		parent.values[j] = parent.values[j + 1]
 	}
-	return false
+	parent.keys = parent.keys[:len(parent.keys) - 1]
+	parent.values = parent.values[:len(parent.values) - 1]
+	return true
 }
 
 // json_mutation runs json_set, json_replace and json_remove.
@@ -1024,13 +1038,11 @@ json_mutation :: proc(name: string, args: []Value) -> (Value, bool, Error) {
 			path := args[i]
 			if path.kind != .String do break
 			proposed := json_from_value(args[i + 1], context.allocator)
-			if !json_set_path(&doc, path.s, proposed, mode, context.allocator) {
-				json_destroy(proposed, context.allocator)
-				// Reaching nothing is what replace and insert are for: a path that
-				// is already there (insert) or is not (replace) is left alone.
-				if mode != .Set do continue
+			applied, well_formed := json_set_path(&doc, path.s, proposed, mode, context.allocator)
+			if !applied do json_destroy(proposed, context.allocator)
+			if !well_formed {
 				json_destroy(doc, context.allocator)
-				return {}, true, errf(.Invalid_Argument, "json_set() could not reach the path")
+				return {}, true, errf(.Invalid_Argument, "bad JSON path: '%s'", path.s)
 			}
 		}
 	}

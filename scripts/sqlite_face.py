@@ -239,6 +239,14 @@ BLOCKS: list[list[str]] = [
         "SELECT json_array(9223372036854775807), json_object('b', 1e20), json_array(1.5, 0.1, 1e-5, 100.0), json_array(-0.0), json_quote(1e20), json('1e400'), json_array(1e400)",
         "SELECT json_set('{}', '$.x', 9223372036854775807), json_type('[12345678901234567890]', '$[0]')",
     ],
+    # JSON paths: a quoted key, and json_set creating what is missing and
+    # leaving alone what it cannot reach (S-16).
+    [
+        "SELECT json_extract('{\"a b\":1}', '$.\"a b\"'), json_extract('{\"a.b\":2}', '$.\"a.b\"'), json_extract('{\"a\":{\"b c\":[5]}}', '$.a.\"b c\"[0]')",
+        "SELECT json_set('{\"a\":1}', '$.b.c', 2), json_set('[1,2]', '$[5]', 9), json_set('[1,2]', '$[2]', 9), json_set('[1,2]', '$[#]', 9), json_insert('{}', '$.x[0]', 1)",
+        "SELECT json_set('{\"a\":1}', '$.a.b', 2), json_set('{\"a\":1}', '$[0]', 2), json_set('{}', '$.b[3]', 1), json_replace('{\"a\":1}', '$.b', 2), json_insert('{\"a\":1}', '$.a', 2), json_set('{\"A\":1}', '$.a', 2), json_set('{\"a\":1}', '$', 5)",
+        "SELECT json_remove('{\"a\":1,\"A\":2}', '$.a'), json_remove('[1,2,3]', '$[#-1]'), json_remove('{\"a b\":1}', '$.\"a b\"')",
+    ],
 ]
 
 RUNNER = r'''
