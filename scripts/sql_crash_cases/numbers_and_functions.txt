@@ -76,11 +76,11 @@ select round(-9223372036854775808);
 ----
 select printf('%*d', 2147483647, 1);
 ----
-select printf('%.*f', 2147483647, 1.0);
+select length(printf('%.*f', 2147483647, 1.0));
 ----
-select printf('%999999999d', 1);
+select length(printf('%999999999d', 1));
 ----
-select printf('%.999999999f', 1.0);
+select length(printf('%.999999999f', 1.0));
 ----
 select printf('%-*d', -2147483648, 1);
 ----

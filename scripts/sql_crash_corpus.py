@@ -11,6 +11,10 @@ The gate only asks that the engine answers: every statement gets its prompt
 back and the process ends with code 0, within the time limit. An error message
 is an answer. A missing binary fails the gate; it cannot be skipped.
 
+A statement whose answer is huge asks for its length instead: the gate keeps
+the repl's output, and printf('%999999999d', 1) printed 3 GB of table, which the
+kernel answered by killing the gate under WSL.
+
     python scripts/sql_crash_corpus.py [--binary bin/miraidb.exe]
 """
 
@@ -28,7 +32,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CASES = os.path.join(ROOT, "scripts", "sql_crash_cases")
 CHUNK = 400
 # A chunk takes ~45 s on the slowest file: printf('%999999999d') builds a
-# 1 GB string (27 s) and an unbounded recursive CTE under LIMIT runs to its cap
+# 1 GB string (27 s, its length is what is printed) and an unbounded recursive CTE under LIMIT runs to its cap
 # (~6 s each, DE-65). The limit leaves room for a slower machine.
 TIMEOUT_S = 300
 PROMPT = re.compile(r"miraidb\*?> ")
