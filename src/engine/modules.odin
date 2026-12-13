@@ -214,7 +214,8 @@ module_scan_end :: proc(scan: ^Module_Scan) {
 
 // module_insert commits one row and returns its id.
 module_insert :: proc(host: ^Host, table: string, values: []Value) -> (Row_Id, Error) {
-	tx := tx_begin_write_in(host_session(host))
+	tx, locked := tx_begin_write_checked(host_session(host))
+	if locked.kind != .None do return 0, locked
 	id, insert_err := tx_insert(tx, table, values)
 	if insert_err.kind != .None {
 		tx_rollback(tx)
@@ -225,7 +226,8 @@ module_insert :: proc(host: ^Host, table: string, values: []Value) -> (Row_Id, E
 }
 
 module_update :: proc(host: ^Host, table: string, id: Row_Id, values: []Value) -> Error {
-	tx := tx_begin_write_in(host_session(host))
+	tx, locked := tx_begin_write_checked(host_session(host))
+	if locked.kind != .None do return locked
 	if update_err := tx_update(tx, table, id, values); update_err.kind != .None {
 		tx_rollback(tx)
 		return update_err
@@ -234,7 +236,8 @@ module_update :: proc(host: ^Host, table: string, id: Row_Id, values: []Value) -
 }
 
 module_delete :: proc(host: ^Host, table: string, id: Row_Id) -> Error {
-	tx := tx_begin_write_in(host_session(host))
+	tx, locked := tx_begin_write_checked(host_session(host))
+	if locked.kind != .None do return locked
 	if delete_err := tx_delete(tx, table, id); delete_err.kind != .None {
 		tx_rollback(tx)
 		return delete_err
@@ -244,7 +247,8 @@ module_delete :: proc(host: ^Host, table: string, id: Row_Id) -> Error {
 
 // module_delete_range removes the visible rows whose id is in [from, to].
 module_delete_range :: proc(host: ^Host, table: string, from_id, to_id: Row_Id) -> (int, Error) {
-	tx := tx_begin_write_in(host_session(host))
+	tx, locked := tx_begin_write_checked(host_session(host))
+	if locked.kind != .None do return 0, locked
 	rows: [dynamic]Row
 	if collect_err := tx_collect(tx, table, &rows); collect_err.kind != .None {
 		delete(rows)

@@ -484,7 +484,15 @@ pg_copy_message :: proc(host: ^Host, session: ^Pg_Session, data: []u8) -> []u8 {
 		return out[:]
 	case 'c':
 		out := make([dynamic]u8, 0, 128)
-		tx, own := pg_copy_tx(host, session)
+		tx, own, locked := pg_copy_tx(host, session)
+		if locked.kind != .None {
+			pg_copy_destroy(session.copy)
+			session.copy = nil
+			pg_append(&out, pg_error_from(locked))
+			error_free(&locked)
+			pg_append(&out, pg_ready_for_query(pg_session_status(session)))
+			return out[:]
+		}
 		count, insert_err := copy_insert(tx, session.copy.stmt, string(session.copy.buffer[:]))
 		pg_copy_destroy(session.copy)
 		session.copy = nil
@@ -514,9 +522,12 @@ pg_copy_message :: proc(host: ^Host, session: ^Pg_Session, data: []u8) -> []u8 {
 // pg_copy_tx is the transaction a COPY runs in: the session's own, or one opened
 // for the statement (the second answer says it belongs to COPY and must commit).
 @(private)
-pg_copy_tx :: proc(host: ^Host, session: ^Pg_Session) -> (^Tx, bool) {
-	if session != nil && session.tx != nil do return session.tx, false
-	return tx_begin_write_in(host_session(host)), true
+pg_copy_tx :: proc(host: ^Host, session: ^Pg_Session) -> (^Tx, bool, Error) {
+	if session != nil && session.tx != nil do return session.tx, false, ERROR_NONE
+	// Another connection's transaction may hold the writer: the wait is the
+	// session's, and giving up is an error the client reads (AUDIT-14 C-4).
+	tx, locked := tx_begin_write_checked(host_session(host))
+	return tx, true, locked
 }
 
 // pg_copy_parse parses a statement and keeps its query alive when it is a COPY:
@@ -555,7 +566,13 @@ pg_copy_start :: proc(host: ^Host, session: ^Pg_Session, out: ^[dynamic]u8, sql:
 			pg_append(out, pg_error_response(PG_ABORTED, "25P02"))
 			return true
 		}
-		tx, own := pg_copy_tx(host, session)
+		tx, own, locked := pg_copy_tx(host, session)
+		if locked.kind != .None {
+			query_destroy(&query)
+			pg_append(out, pg_error_from(locked))
+			error_free(&locked)
+			return true
+		}
 		columns := copy_column_count(tx, stmt)
 		if own do tx_end(tx)
 		pg_append(out, pg_copy_response('G', columns))
@@ -565,7 +582,13 @@ pg_copy_start :: proc(host: ^Host, session: ^Pg_Session, out: ^[dynamic]u8, sql:
 		return true
 	}
 	// COPY ... TO STDOUT: the rows go out as CopyData.
-	tx, own := pg_copy_tx(host, session)
+	tx, own, locked := pg_copy_tx(host, session)
+	if locked.kind != .None {
+		query_destroy(&query)
+		pg_append(out, pg_error_from(locked))
+		error_free(&locked)
+		return true
+	}
 	text, count, copy_err := copy_rows_to_text(tx, stmt, context.temp_allocator)
 	columns := copy_column_count(tx, stmt)
 	if own do tx_end(tx)
@@ -1055,6 +1078,7 @@ pg_handle_session_message :: proc(
 	if session.connection.store != host.store {
 		session_init(&session.connection, host.store)
 		session.connection.owner = session.owner
+		session.connection.writer_wait, session.connection.writer_wait_ctx = host.writer_wait, host.writer_wait_ctx
 	}
 	outer := host.session
 	host.session = &session.connection
@@ -1467,7 +1491,13 @@ pg_transaction_control :: proc(host: ^Host, session: ^Pg_Session, sql: string, o
 	case "BEGIN", "START":
 		if first == "START" && second != "TRANSACTION" do return false
 		if session.tx == nil {
-			session.tx = tx_begin_write_in(host_session(host))
+			tx, locked := tx_begin_write_checked(host_session(host))
+			if locked.kind != .None {
+				pg_append(out, pg_error_from(locked))
+				error_free(&locked)
+				return true
+			}
+			session.tx = tx
 			session.failed = false
 		}
 		// PostgreSQL warns about a nested BEGIN and keeps the open transaction.

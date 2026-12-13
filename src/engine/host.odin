@@ -218,6 +218,12 @@ Host :: struct {
 	// sets it around a request, under the statement lock it already takes, and
 	// host_session answers it, or the store's own when no request runs.
 	session:              ^Session,
+	// writer_wait is what each connection's session waits with while another
+	// connection's transaction holds the store's writer (Session.writer_wait):
+	// the server's gives up after a while, so a connection idle in a
+	// transaction holds up the other writers, never the server (AUDIT-14 C-4).
+	writer_wait:          proc(ctx: rawptr, count: int, started: time.Tick) -> bool,
+	writer_wait_ctx:      rawptr,
 	reducers:             map[string]Reducer_Def,
 	modules:              map[string]Module,
 	// remote_modules are the modules that run in another process, keyed by name.
@@ -453,7 +459,10 @@ host_call :: proc(host: ^Host, name: string, args: []Value) -> Error {
 		if coerce_err.kind != .None do return coerce_err
 		coerced[i] = value
 	}
-	tx := tx_begin_write_in(host_session(host))
+	// A connection of the server waits for another one's transaction as long
+	// as its session says, and then the call fails (AUDIT-14 C-4).
+	tx, locked := tx_begin_write_checked(host_session(host))
+	if locked.kind != .None do return locked
 	ctx := Reducer_Ctx {
 		tx     = tx,
 		host   = host,
@@ -2786,7 +2795,12 @@ host_tick :: proc(host: ^Host, now_us: i64) -> (ran: int, first_error: Error) {
 			continue
 		}
 
-		tx := tx_begin_write_in(host_session(host))
+		tx, locked := tx_begin_write_checked(host_session(host))
+		if locked.kind != .None {
+			// The rows stay due: the next round runs them.
+			first_error = locked
+			break
+		}
 		move_err: Error
 		if interval_us > 0 {
 			// Move the row before calling: the reducer must not see its own call
@@ -2854,7 +2868,11 @@ reschedule_schedule_row :: proc(tx: ^Tx, id, at_us: i64) -> Error {
 
 @(private)
 host_drop_schedule_row :: proc(host: ^Host, id: i64) {
-	tx := tx_begin_write_in(host_session(host))
+	tx, locked := tx_begin_write_checked(host_session(host))
+	if locked.kind != .None {
+		error_free(&locked)
+		return
+	}
 	if err := delete_schedule_row(tx, id); err.kind != .None {
 		tx_rollback(tx)
 		return
@@ -2872,7 +2890,11 @@ host_reschedule_or_drop :: proc(host: ^Host, id: i64, at_us, interval_us, now_us
 		host_drop_schedule_row(host, id)
 		return
 	}
-	tx := tx_begin_write_in(host_session(host))
+	tx, locked := tx_begin_write_checked(host_session(host))
+	if locked.kind != .None {
+		error_free(&locked)
+		return
+	}
 	if err := reschedule_schedule_row(tx, id, next_schedule_time(at_us, interval_us, now_us)); err.kind != .None {
 		tx_rollback(tx)
 		return
@@ -2993,7 +3015,8 @@ host_call_at :: proc(
 		coerced[i] = value
 	}
 
-	tx := tx_begin_write_in(host_session(host))
+	tx, locked := tx_begin_write_checked(host_session(host))
+	if locked.kind != .None do return nil, locked
 	seen, seen_err := sql_execute_in_tx_params(
 		tx,
 		"SELECT response FROM _request WHERE id = ?",
@@ -3089,6 +3112,7 @@ host_client_connect :: proc(host: ^Host, owner: u64) -> bool {
 	session := new(Session)
 	session_init(session, host.store)
 	session.owner = owner
+	session.writer_wait, session.writer_wait_ctx = host.writer_wait, host.writer_wait_ctx
 	host.clients[owner] = Client{owner = owner, connected_us = host.now_us, session = session}
 	return true
 }
