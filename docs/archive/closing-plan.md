@@ -1,11 +1,15 @@
 # The closing plan, and what closed after it
 
+> **Archived (2026-12-13).** This plan is closed and nothing in it changes any
+> more: its totals are frozen as they were when it closed, and the script that
+> recomputed them (`scripts/roadmap.py`) and its CI gate were retired with it
+> (AUDIT-16 QA-22). The live list of open work is [roadmap.md](../roadmap.md).
+
 This is the plan that closed the work *after* parity, and it is **closed**: the
 parity matrix is complete (94/94, every row tested, 100%), and every row of this
-plan is `done` with a test. It totals **100 points** and `scripts/roadmap.py`
-regenerates the numbers.
+plan is `done` with a test. It totals **100 points**.
 
-[roadmap.md](roadmap.md) is the live list of what is left; this file is the
+[roadmap.md](../roadmap.md) is the live list of what is left; this file is the
 record of what the closing plan contained, how each row was closed, and (at the
 end) the depth items closed after it.
 
@@ -76,7 +80,7 @@ check).
 The optional harnesses (`python3 scripts/fuzz.py --statements 1000 --seed 1`,
 `python3 scripts/soak.py --seconds 30`) must be run before claiming anything in
 P5; the soak harness checks the log and a reopen but not the working set, which is
-the diagnostics gap in [backlog.md](backlog.md).
+the diagnostics gap in [backlog.md](../backlog.md).
 
 Measured baselines to keep or beat (Windows, warm cache, `bin/miraidb.exe`):
 

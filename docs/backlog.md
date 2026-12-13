@@ -3,7 +3,7 @@
 [roadmap.md](roadmap.md) orders the open work; this file holds the detail of each
 item: what the engine does today, what it costs, what "done" means and how big
 the work is. Items that are closed leave this file. Their evidence is recorded
-in [closing-plan.md](closing-plan.md), and their full write-ups are in the git
+in [closing-plan.md](archive/closing-plan.md), and their full write-ups are in the git
 history of this file.
 
 Item names say which goal an item serves:

@@ -87,7 +87,7 @@ miraidb/
 │   ├── features.md        the parity matrix (closed, 101 rows)
 │   ├── roadmap.md         the one list of open work, in priority order
 │   ├── backlog.md         the detail of each open item: today, cost, done when
-│   ├── closing-plan.md    the record of what was closed, with its evidence
+│   ├── archive/           closing-plan.md: the record of what was closed, with its evidence
 │   ├── sqlite.md          SQLite compatibility, with claims CI executes
 │   ├── sqlite-roadmap.md  SQLite's surface: measured, missing, incompatible
 │   ├── security.md        what the server trusts, refuses and does not defend
@@ -287,7 +287,7 @@ Status and planning:
 [features.md](docs/features.md) (the parity matrix, 101 rows),
 [roadmap.md](docs/roadmap.md) (the one list of open work, in priority order),
 [backlog.md](docs/backlog.md) (the detail and cost of each open item) and
-[closing-plan.md](docs/closing-plan.md) (what was closed, with its evidence).
+[closing-plan.md](docs/archive/closing-plan.md) (what was closed, with its evidence).
 [versioning-plan.md](docs/versioning-plan.md) is the proposal for what comes
 after the roadmap: commits with an identity, branches, row-level merge, and
 peer-to-peer sync between users, an office peer and a VPS.

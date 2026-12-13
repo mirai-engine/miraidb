@@ -2,7 +2,7 @@
 
 This is the one list of open work. [backlog.md](backlog.md) carries the detail of
 each item (today, cost, done when), [status.md](status.md) the measurements, and
-[closing-plan.md](closing-plan.md) the record of everything already closed.
+[closing-plan.md](archive/closing-plan.md) the record of everything already closed.
 
 The project has two goals, and the open work is split by them, plus the
 hardening a release needs:
@@ -96,4 +96,4 @@ Every row of this table is met today. `scripts/bench.py` gates bytes per row and
 the commit with a read open; its timings fail past three times the baseline,
 and past 10% with `--strict-time`. The read and commit numbers come from `bench-read`, and the subscription row by
 `test_join_subscription_probes_the_join_key`. The engineering gates are listed in
-`docs/status.md` and run by `scripts/ci.py` (48 gates).
+`docs/status.md` and run by `scripts/ci.py` (47 gates).

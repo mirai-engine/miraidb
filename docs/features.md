@@ -5,7 +5,7 @@ with its status in this tree, the evidence that closed it, and the test or gate
 that covers it. IDs are stable. The matrix is closed: 101 rows, all `done`, and
 every row names its test; `scripts/docs_check.py` fails if a name stops existing,
 so "each with a test" is a claim the gate checks rather than a sentence.
-[closing-plan.md](closing-plan.md)
+[closing-plan.md](archive/closing-plan.md)
 records how each row was closed, [roadmap.md](roadmap.md) is the list of what is
 left and [backlog.md](backlog.md) its detail. Parity of interface is closed;
 parity of speed is not (roadmap track A).
