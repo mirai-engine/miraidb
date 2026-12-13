@@ -259,6 +259,25 @@ BLOCKS: list[list[str]] = [
         "INSERT INTO ro(f) VALUES (1)",
         "SELECT count(*) FROM ro",
     ],
+    # A subquery that reads nothing of the row runs once for the statement;
+    # a correlated one sees the rows the statement already changed, and a
+    # trigger's statement runs its own each time (DE-29).
+    [
+        "CREATE TABLE n(id INTEGER PRIMARY KEY, a INTEGER)",
+        "INSERT INTO n(a) VALUES (1), (2), (3)",
+        "UPDATE n SET a = (SELECT max(a) FROM n) + a",
+        "SELECT a FROM n ORDER BY id",
+        "UPDATE n SET a = (SELECT sum(a) FROM n AS m WHERE m.id <= n.id)",
+        "SELECT a FROM n ORDER BY id",
+        "UPDATE n SET a = a + (SELECT count(*) FROM n WHERE a > 10)",
+        "SELECT a FROM n ORDER BY id",
+        "CREATE TABLE log(v)",
+        "CREATE TRIGGER tg AFTER UPDATE ON n BEGIN INSERT INTO log VALUES ((SELECT max(a) FROM n)); END",
+        "UPDATE n SET a = (SELECT min(a) FROM n) - 1",
+        "SELECT a FROM n ORDER BY id",
+        "SELECT v FROM log ORDER BY rowid",
+        "DELETE FROM n WHERE a IN (SELECT a FROM n LIMIT 1) RETURNING a",
+    ],
 ]
 
 RUNNER = r'''

@@ -511,6 +511,14 @@ sql_run_statement_in_tx :: proc(tx: ^Tx, statement: Statement, params: []Value, 
 	// adds to what is held (A6).
 	memory_settle(tx.store)
 	if refusal := store_refusal(tx.store); refusal.kind != .None do return {}, refusal
+	// The subqueries this statement answers once are its own: a trigger's
+	// statement keeps its own, and gives the firing one's back.
+	saved_results := tx.subquery_results
+	tx.subquery_results = nil
+	defer {
+		subquery_results_drop(tx)
+		tx.subquery_results = saved_results
+	}
 	// A statement a trigger runs leaves the failure to the one that fired it,
 	// and keeps its time; any other has its own, and gives the time of the one
 	// it ran inside back to it.

@@ -90,6 +90,10 @@ SETUP = [
     "INSERT INTO sq_m VALUES (2), (2), (3), (4)",
     "CREATE TABLE sq_n (a INTEGER)",
     "INSERT INTO sq_n VALUES (1), (2), (3)",
+    # A subquery that reads nothing of the row runs once for the statement
+    # (DE-29).
+    "CREATE TABLE sq_o (id INTEGER PRIMARY KEY, a INTEGER)",
+    "INSERT INTO sq_o (a) VALUES (1), (2), (3)",
 ]
 
 QUERIES = [
@@ -433,6 +437,11 @@ QUERIES = [
     "SELECT a FROM sq_m ORDER BY a",
     "UPDATE sq_n SET a = a + 10 WHERE a < (SELECT max(a) FROM sq_n) RETURNING a",
     "SELECT a FROM sq_n ORDER BY a",
+    # An uncorrelated subquery in SET answers once, a correlated one for each
+    # row, reading the rows the statement already changed (DE-29).
+    "UPDATE sq_o SET a = (SELECT max(a) FROM sq_o) + a RETURNING a",
+    "UPDATE sq_o SET a = (SELECT sum(a) FROM sq_o AS m WHERE m.id <= sq_o.id) RETURNING a",
+    "SELECT a FROM sq_o ORDER BY id",
 ]
 
 # The engine refuses these and says why; SQLite answers them. A refusal that

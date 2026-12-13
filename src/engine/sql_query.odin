@@ -249,6 +249,13 @@ sql_run_query :: proc(tx: ^Tx, statement: Statement, params: []Value, query: ^Qu
 	statement := statement
 	outer_bindings := tx.bindings
 	defer tx.bindings = outer_bindings
+	// The subqueries a query answers once are its own (Tx.subquery_results).
+	saved_results := tx.subquery_results
+	tx.subquery_results = nil
+	defer {
+		subquery_results_drop(tx)
+		tx.subquery_results = saved_results
+	}
 	if resolve_err := statement_resolve(tx, &statement, query); resolve_err.kind != .None do return {}, resolve_err
 	if select_stmt, ok := statement.(Select_Stmt); ok {
 		return sql_exec_select(tx, select_stmt, params)

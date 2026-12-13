@@ -196,6 +196,7 @@ column_bound :: #force_inline proc(ctx: ^Eval_Ctx, id: Node_Id) -> (source: ^Sou
 		for frame != nil && frame.scope != binding.scope do frame = frame.next
 		if frame == nil do return nil, -1, false
 		sources, positions = frame.sources, frame.positions
+		if ctx.tx != nil do ctx.tx.outer_reads += 1
 	}
 	at := int(binding.from)
 	if positions != nil {

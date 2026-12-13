@@ -2069,7 +2069,10 @@ outer_column :: proc(ctx: ^Eval_Ctx, name, table: string) -> (Value, bool) {
 				// `alias.rowid` of an enclosing query is that row's rowid, as it
 				// is in the query itself.
 				if len(table) > 0 && rowid_alias_name(name) {
-					if rowid, has_rowid := rowid_value(source); has_rowid do return rowid, true
+					if rowid, has_rowid := rowid_value(source); has_rowid {
+						if ctx.tx != nil do ctx.tx.outer_reads += 1
+						return rowid, true
+					}
 				}
 				continue
 			}
@@ -2084,7 +2087,10 @@ outer_column :: proc(ctx: ^Eval_Ctx, name, table: string) -> (Value, bool) {
 				found_value = value_null()
 			}
 		}
-		if found do return found_value, true
+		if found {
+			if ctx.tx != nil do ctx.tx.outer_reads += 1
+			return found_value, true
+		}
 		frame = frame.next
 	}
 	return {}, false
@@ -2092,8 +2098,14 @@ outer_column :: proc(ctx: ^Eval_Ctx, name, table: string) -> (Value, bool) {
 
 // subquery_run runs a subquery with the caller's row as an outer frame.
 @(private)
-subquery_run :: proc(ctx: ^Eval_Ctx, stmt: Select_Stmt) -> (Sql_Result, Error) {
+subquery_run :: proc(ctx: ^Eval_Ctx, stmt: Select_Stmt, key: rawptr = nil) -> (Sql_Result, Error) {
 	if ctx.tx == nil do return {}, errf(.Sql_Unsupported, "subqueries need a transaction")
+	// A subquery that read nothing of the row around it answers once for the
+	// statement (Tx.subquery_results).
+	if key != nil {
+		if cached, hit := ctx.tx.subquery_results[key]; hit do return sql_result_clone(cached), ERROR_NONE
+	}
+	reads := ctx.tx.outer_reads
 	frame := Outer_Frame{sources = ctx.sources, next = ctx.outer, scope = ctx.scope, positions = ctx.positions}
 	saved := ctx.tx.outer
 	ctx.tx.outer = &frame
@@ -2101,6 +2113,35 @@ subquery_run :: proc(ctx: ^Eval_Ctx, stmt: Select_Stmt) -> (Sql_Result, Error) {
 	// The common shape, one table read through an index by a value of this
 	// row, is planned once per statement (DE-09).
 	stmt := stmt
-	if fast, handled, fast_err := subquery_fast(ctx, &stmt); handled do return fast, fast_err
-	return sql_exec_select(ctx.tx, stmt, ctx.params)
+	result: Sql_Result
+	err: Error
+	handled: bool
+	result, handled, err = subquery_fast(ctx, &stmt)
+	if !handled do result, err = sql_exec_select(ctx.tx, stmt, ctx.params)
+	if key != nil && err.kind == .None && ctx.tx.outer_reads == reads {
+		if ctx.tx.subquery_results == nil do ctx.tx.subquery_results = make(map[rawptr]Sql_Result)
+		ctx.tx.subquery_results[key] = sql_result_clone(result)
+	}
+	return result, err
+}
+
+// sql_result_clone copies a result's columns and rows onto the heap.
+@(private)
+sql_result_clone :: proc(result: Sql_Result) -> Sql_Result {
+	out := result
+	out.columns = make([]string, len(result.columns))
+	for column, i in result.columns do out.columns[i] = strings.clone(column)
+	out.rows = make([][]Value, len(result.rows))
+	for row, i in result.rows do out.rows[i] = clone_row_values(row, context.allocator)
+	out.row_ids = nil
+	out.message = strings.clone(result.message)
+	return out
+}
+
+// subquery_results_drop frees the answers a statement kept.
+@(private)
+subquery_results_drop :: proc(tx: ^Tx) {
+	for _, &result in tx.subquery_results do sql_result_destroy(&result)
+	delete(tx.subquery_results)
+	tx.subquery_results = nil
 }

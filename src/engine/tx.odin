@@ -153,6 +153,14 @@ Tx :: struct {
 	// subquery_plans are what the correlated subqueries of the statement
 	// decided at their first run (subquery_fast.odin).
 	subquery_plans:      map[Node_Id]Subquery_Plan,
+	// outer_reads counts the values read from an enclosing query's row (or a
+	// trigger's NEW and OLD): a subquery whose run left it unchanged read none,
+	// so it answers the same for every row, and subquery_results keeps that
+	// answer, by the subquery's node, for the rest of the statement, as SQLite
+	// runs such a subquery once. An UPDATE's SET then sees the table as it was
+	// (DE-29). Each statement has its own (sql_run_statement_in_tx).
+	outer_reads:         u64,
+	subquery_results:    map[rawptr]Sql_Result,
 	// catalog_seen is the catalog generation (store_catalog_generation) the
 	// transaction began at, read under the store's lock with its view of the
 	// catalog: a tree resolved in it holds for another transaction that began
@@ -800,6 +808,8 @@ tx_discard :: proc(tx: ^Tx) {
 	for _, documents in tx.fts_new_docs do delete(documents)
 	delete(tx.fts_new_docs)
 	delete(tx.cte_tables)
+	// A statement run outside the dispatcher leaves its answers to the end.
+	subquery_results_drop(tx)
 	delete(tx.read_tables)
 	delete(tx.state.index_ops)
 	delete(tx.state.writes)

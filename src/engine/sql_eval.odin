@@ -62,6 +62,8 @@ eval_expr :: proc(ctx: ^Eval_Ctx, expr: ^Expr) -> (Value, Error) {
 			if ctx.tx != nil && ctx.tx.trigger_active {
 				// The column its resolution linked it to (res_bind_trigger_column).
 				if index, linked_new, linked := trigger_column_bound(ctx, e.id); linked {
+					// NEW and OLD change from row to row like an enclosing row does.
+					ctx.tx.outer_reads += 1
 					present := linked_new ? ctx.tx.trigger_new_present : ctx.tx.trigger_old_present
 					if !present do return value_null(), ERROR_NONE
 					row := linked_new ? ctx.tx.trigger_new : ctx.tx.trigger_old
@@ -70,6 +72,7 @@ eval_expr :: proc(ctx: ^Eval_Ctx, expr: ^Expr) -> (Value, Error) {
 				}
 				is_new := strings.equal_fold(e.table, "new")
 				if is_new || strings.equal_fold(e.table, "old") {
+					ctx.tx.outer_reads += 1
 					index, found := schema_column_index(&ctx.tx.trigger_schema, e.name)
 					// NEW.rowid, _rowid_ and oid name the row itself, unless the
 					// table declares a column with that name, as for a source.
@@ -278,7 +281,7 @@ eval_expr :: proc(ctx: ^Eval_Ctx, expr: ^Expr) -> (Value, Error) {
 	case Subquery_Expr:
 		if ctx.tx == nil do return {}, errf(.Sql_Unsupported, "subqueries need a transaction")
 		if e.select == nil do return value_null(), ERROR_NONE
-		sub, sub_err := subquery_run(ctx, e.select^)
+		sub, sub_err := subquery_run(ctx, e.select^, e.select)
 		if sub_err.kind != .None do return {}, sub_err
 		defer sql_result_destroy(&sub)
 		if e.exists do return value_bool(len(sub.rows) > 0), ERROR_NONE
@@ -318,7 +321,7 @@ eval_expr :: proc(ctx: ^Eval_Ctx, expr: ^Expr) -> (Value, Error) {
 		}
 		if e.subquery != nil {
 			if ctx.tx == nil do return {}, errf(.Sql_Unsupported, "subqueries need a transaction")
-			sub, sub_err := subquery_run(ctx, e.subquery^)
+			sub, sub_err := subquery_run(ctx, e.subquery^, e.subquery)
 			if sub_err.kind != .None do return {}, sub_err
 			defer sql_result_destroy(&sub)
 			if operand.kind == .Null {
