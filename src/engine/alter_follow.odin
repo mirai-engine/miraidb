@@ -138,6 +138,7 @@ sql_rename_column_refs :: proc(tx: ^Tx, text, table, from, to: string, own: bool
 // alter_follow_rename_table moves the triggers of a renamed table and
 // rewrites the views and trigger bodies that read it.
 alter_follow_rename_table :: proc(tx: ^Tx, from, to: string) -> Error {
+	catalog_scope()
 	saved_last, saved_total := tx_session(tx).last_changes, tx_session(tx).total_changes
 	defer tx_session(tx).last_changes, tx_session(tx).total_changes = saved_last, saved_total
 	for trigger in tx_triggers(tx, context.temp_allocator) {
@@ -166,6 +167,7 @@ alter_follow_rename_table :: proc(tx: ^Tx, from, to: string) -> Error {
 // alter_follow_rename_column rewrites the trigger bodies, UPDATE OF lists and
 // views that name a renamed column.
 alter_follow_rename_column :: proc(tx: ^Tx, table, from, to: string) -> Error {
+	catalog_scope()
 	saved_last, saved_total := tx_session(tx).last_changes, tx_session(tx).total_changes
 	defer tx_session(tx).last_changes, tx_session(tx).total_changes = saved_last, saved_total
 	// A trigger catalog from before UPDATE OF gains its column first.

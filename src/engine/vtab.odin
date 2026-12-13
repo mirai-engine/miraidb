@@ -305,7 +305,7 @@ vtab_create :: proc(tx: ^Tx, stmt: Create_Virtual_Table_Stmt) -> (bool, Error) {
 		value_string(strings.clone(stmt.module, tx.alloc)),
 		value_string(strings.join(stmt.arguments, "\x1f", tx.alloc)),
 	}
-	_, insert_err := tx_insert(tx, VIRTUAL_TABLE, values)
+	_, insert_err := catalog_row(tx, VIRTUAL_TABLE, values)
 	return true, insert_err
 }
 

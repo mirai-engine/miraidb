@@ -5,6 +5,7 @@ import "core:strings"
 
 @(private)
 types_ensure_table :: proc(tx: ^Tx) -> Error {
+	catalog_scope()
 	if _, table_err := tx_table(tx, TYPE_TABLE); table_err.kind == .None {
 		return ERROR_NONE
 	} else {
@@ -51,7 +52,7 @@ sql_exec_create_type :: proc(tx: ^Tx, stmt: Create_Type_Stmt) -> (Sql_Result, Er
 		return {}, errf(.Table_Exists, "type %s already exists", stmt.name)
 	}
 	base_text := column_type_name(stmt.base)
-	discarded_20, insert_err := sql_execute_in_tx_params(
+	discarded_20, insert_err := catalog_sql(
 		tx,
 		"INSERT INTO _type (name, base) VALUES (?, ?)",
 		[]Value{value_string(stmt.name), value_string(base_text)},

@@ -32,7 +32,7 @@ sql_exec_create_view :: proc(tx: ^Tx, stmt: Create_View_Stmt) -> (Sql_Result, Er
 	if exists {
 		if stmt.if_not_exists do return Sql_Result{kind = .Ack, commit_seq = tx.store.commit_seq}, ERROR_NONE
 		if !stmt.or_replace do return {}, errf(.Table_Exists, "view %s already exists", stmt.name)
-		update, update_err := sql_execute_in_tx_params(
+		update, update_err := catalog_sql(
 			tx,
 			"UPDATE _view SET sql = ? WHERE name = ?",
 			[]Value{value_string(stmt.sql), value_string(stmt.name)},
@@ -42,7 +42,7 @@ sql_exec_create_view :: proc(tx: ^Tx, stmt: Create_View_Stmt) -> (Sql_Result, Er
 		return Sql_Result{kind = .Ack, commit_seq = tx.store.commit_seq}, ERROR_NONE
 	}
 	insert_params := []Value{value_string(stmt.name), value_string(stmt.sql)}
-	discarded_28, insert_err := sql_execute_in_tx_params(
+	discarded_28, insert_err := catalog_sql(
 		tx,
 		"INSERT INTO _view (name, sql) VALUES (?, ?)",
 		insert_params,
@@ -59,7 +59,7 @@ sql_exec_drop_view :: proc(tx: ^Tx, stmt: Drop_View_Stmt) -> (Sql_Result, Error)
 		return {}, errf(.Table_Not_Found, "view %s does not exist", stmt.name)
 	}
 	params := []Value{value_string(stmt.name)}
-	result, delete_err := sql_execute_in_tx_params(tx, "DELETE FROM _view WHERE name = ?", params)
+	result, delete_err := catalog_sql(tx, "DELETE FROM _view WHERE name = ?", params)
 	if delete_err.kind != .None do return {}, delete_err
 	affected := result.affected
 	sql_result_destroy(&result)
@@ -75,6 +75,7 @@ sql_exec_drop_view :: proc(tx: ^Tx, stmt: Drop_View_Stmt) -> (Sql_Result, Error)
 
 @(private)
 views_ensure_table :: proc(tx: ^Tx) -> Error {
+	catalog_scope()
 	if _, err := tx_table(tx, VIEW_TABLE); err.kind == .None {
 		return ERROR_NONE
 	} else {

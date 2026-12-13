@@ -57,6 +57,7 @@ sql_text_of :: proc(tx: ^Tx, name: string) -> (string, bool) {
 
 // sql_text_set stores (or replaces) one object's text.
 sql_text_set :: proc(tx: ^Tx, name, text: string) -> Error {
+	catalog_scope()
 	// The engine's own rows are not the program's changes: changes() and
 	// total_changes() do not count them.
 	saved_last, saved_total := tx_session(tx).last_changes, tx_session(tx).total_changes
@@ -78,6 +79,7 @@ sql_text_set :: proc(tx: ^Tx, name, text: string) -> Error {
 
 // sql_text_forget drops one object's text.
 sql_text_forget :: proc(tx: ^Tx, name: string) -> Error {
+	catalog_scope()
 	// The engine's own rows are not the program's changes: changes() and
 	// total_changes() do not count them.
 	saved_last, saved_total := tx_session(tx).last_changes, tx_session(tx).total_changes

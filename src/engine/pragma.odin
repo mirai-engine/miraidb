@@ -367,6 +367,9 @@ sql_exec_pragma :: proc(store: ^Store, body: string, locked: bool, tx: ^Tx = nil
 		return pragma_header_value(store, tx, name, argument, has_argument, session)
 	}
 	if name == "page_size" && has_argument {
+		// The page size is the whole database's, so only the host sets it
+		// (AUDIT-16 NET-6), as it alone sets synchronous and history_retention.
+		if client_untrusted(store) do return {}, client_authority_refusal("PRAGMA page_size")
 		return pragma_page_size_set(store, tx, argument, session)
 	}
 	if !locked {
@@ -572,6 +575,7 @@ sql_exec_pragma :: proc(store: ^Store, body: string, locked: bool, tx: ^Tx = nil
 		return pragma_single("locking_mode", pragma_text("normal"), store.commit_seq), ERROR_NONE
 	case "synchronous":
 		if has_argument {
+			if client_untrusted(store) do return {}, client_authority_refusal("PRAGMA synchronous")
 			level, known := pragma_sync_level(argument)
 			if !known {
 				return {}, errf(.Invalid_Argument, "unknown synchronous level %s", argument)
@@ -612,6 +616,7 @@ sql_exec_pragma :: proc(store: ^Store, body: string, locked: bool, tx: ^Tx = nil
 		// How much row history AS OF can read (D3): everything, readers,
 		// commits=N or seconds=N.
 		if has_argument {
+			if client_untrusted(store) do return {}, client_authority_refusal("PRAGMA history_retention")
 			retention, ok := retention_parse(argument)
 			if !ok do return {}, errf(.Invalid_Argument, "history_retention takes everything, readers, commits=N or seconds=N")
 			if locked do store.retention = retention
@@ -1032,6 +1037,7 @@ header_value :: proc(tx: ^Tx, name: string) -> i64 {
 
 // header_set writes one header integer in the transaction.
 header_set :: proc(tx: ^Tx, name: string, value: i64) -> Error {
+	catalog_scope()
 	// The engine's own rows are not the program's changes: changes() and
 	// total_changes() do not count them.
 	saved_last, saved_total := tx_session(tx).last_changes, tx_session(tx).total_changes

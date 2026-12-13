@@ -98,6 +98,7 @@ sequence_largest :: proc(tx: ^Tx, name: string, table: ^Table) -> i64 {
 // of `seq` and the largest value the column holds.
 @(private)
 sequence_set :: proc(tx: ^Tx, name: string, seq: i64, deleted := false) -> Error {
+	catalog_scope()
 	table := tx_table_probe(tx, name)
 	if table == nil || table.schema.auto_increment_column < 0 do return ERROR_NONE
 	writes := tx_writes(tx, name, table)

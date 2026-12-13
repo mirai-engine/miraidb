@@ -1058,6 +1058,9 @@ sql_exec_mutation :: proc(tx: ^Tx, statement: Statement, params: []Value, query:
 	case Grant_Stmt:
 		return sql_exec_grant(tx, stmt)
 	case Create_Virtual_Table_Stmt:
+		// The table's name is the client's choice; what the engine builds
+		// around it (the `_fts_` tables, the `_virtual` row) is not.
+		if refusal := client_authority_check(tx.store, stmt.name); refusal.kind != .None do return {}, refusal
 		if handled, vtab_err := vtab_create(tx, stmt); handled {
 			if vtab_err.kind != .None do return {}, vtab_err
 			return Sql_Result{kind = .Ack, commit_seq = tx.store.commit_seq}, ERROR_NONE

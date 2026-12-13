@@ -15,6 +15,7 @@ VAR_SCHEMA_SQL :: `
 
 @(private)
 variables_ensure_table :: proc(host: ^Host) -> Error {
+	catalog_scope()
 	result, create_err := sql_execute(host.store, VAR_SCHEMA_SQL)
 	if create_err.kind != .None do return create_err
 	sql_result_destroy(&result)
@@ -23,6 +24,7 @@ variables_ensure_table :: proc(host: ^Host) -> Error {
 
 // host_set_module_variable stores or replaces one module variable.
 host_set_module_variable :: proc(host: ^Host, key, value: string) -> Error {
+	catalog_scope()
 	if len(key) == 0 do return errf(.Invalid_Argument, "a module variable needs a key")
 	if err := variables_ensure_table(host); err.kind != .None do return err
 	existing, select_err := sql_execute_params(

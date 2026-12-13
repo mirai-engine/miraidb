@@ -14,6 +14,7 @@ CLIENT_SCHEMA_SQL :: `
 
 @(private)
 clients_ensure_table :: proc(host: ^Host) -> Error {
+	catalog_scope()
 	if _, exists := host.store.tables[CLIENT_TABLE]; exists do return ERROR_NONE
 	result, create_err := sql_execute(host.store, CLIENT_SCHEMA_SQL)
 	if create_err.kind != .None do return create_err
@@ -23,6 +24,7 @@ clients_ensure_table :: proc(host: ^Host) -> Error {
 
 // host_register_client records or renames a client.
 host_register_client :: proc(host: ^Host, identity: Identity, name: string) -> Error {
+	catalog_scope()
 	if len(name) == 0 do return errf(.Invalid_Argument, "a client needs a name")
 	if err := clients_ensure_table(host); err.kind != .None do return err
 	existing, select_err := sql_execute_params(

@@ -54,12 +54,18 @@ fts_is_spatial :: proc(table: Fts_Table) -> bool {
 }
 
 fts_ensure :: proc(tx: ^Tx) -> Error {
+	catalog_scope()
 	return fts_run(tx, VIRTUAL_SCHEMA_SQL)
 }
 
 // fts_run executes one statement inside the transaction and keeps only the error.
 @(private)
+// Every statement it runs is one the engine wrote for a full-text or spatial
+// table: its `_fts_` tables and `_virtual` row are the engine's, which a client
+// may not write itself (AUDIT-16 NET-2), and the table's own name was checked
+// when it was created.
 fts_run :: proc(tx: ^Tx, sql: string, params: []Value = nil) -> Error {
+	catalog_scope()
 	result, err := sql_execute_in_tx_params(tx, sql, params)
 	sql_result_destroy(&result)
 	return err
@@ -171,7 +177,7 @@ fts_create :: proc(tx: ^Tx, name: string, module: string, columns: []string) -> 
 		value_string(strings.clone(module, tx.alloc)),
 		value_string(strings.clone(settings, tx.alloc)),
 	}
-	row_id, insert_err := tx_insert(tx, VIRTUAL_TABLE, values)
+	row_id, insert_err := catalog_row(tx, VIRTUAL_TABLE, values)
 	if insert_err.kind != .None do return insert_err
 	_ = row_id
 	return ERROR_NONE
@@ -285,6 +291,7 @@ fts_shadow_remove :: proc(tx: ^Tx, table: Fts_Table, doc: Row_Id) -> Error {
 }
 
 fts_drop :: proc(tx: ^Tx, name: string, if_exists: bool) -> Error {
+	catalog_scope()
 	if err := fts_ensure(tx); err.kind != .None do return err
 	table, found := fts_virtual_lookup(tx, name)
 	if !found {
@@ -1127,6 +1134,6 @@ rtree_create :: proc(tx: ^Tx, name: string, module: string, columns: []string) -
 		value_string(strings.clone(module, tx.alloc)),
 		value_string(strings.join(columns, ",", tx.alloc)),
 	}
-	if _, insert_err := tx_insert(tx, VIRTUAL_TABLE, values); insert_err.kind != .None do return insert_err
+	if _, insert_err := catalog_row(tx, VIRTUAL_TABLE, values); insert_err.kind != .None do return insert_err
 	return ERROR_NONE
 }

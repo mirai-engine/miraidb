@@ -43,6 +43,7 @@ trigger_timing_name :: proc(timing: Trigger_Timing) -> string {
 
 // trigger_ensure creates the catalog on first use.
 trigger_ensure :: proc(tx: ^Tx) -> Error {
+	catalog_scope()
 	if table := tx_table_probe(tx, TRIGGER_TABLE); table != nil {
 		// A catalog written before WHEN existed gets the column on first use, so
 		// an older database keeps its triggers instead of failing to open them.
@@ -124,7 +125,7 @@ trigger_create :: proc(tx: ^Tx, stmt: Create_Trigger_Stmt) -> Error {
 		value_string(stmt.when_text),
 		value_string(strings.join(stmt.columns, ",", tx.alloc)),
 	}
-	_, insert_err := tx_insert(tx, TRIGGER_TABLE, values)
+	_, insert_err := catalog_row(tx, TRIGGER_TABLE, values)
 	return insert_err
 }
 
@@ -333,7 +334,7 @@ trigger_drop :: proc(tx: ^Tx, name: string, if_exists: bool) -> Error {
 		if if_exists do return ERROR_NONE
 		return errf(.Table_Not_Found, "trigger %s does not exist", name)
 	}
-	discarded_25, delete_err := sql_execute_in_tx_params(
+	discarded_25, delete_err := catalog_sql(
 		tx,
 		"DELETE FROM _triggers WHERE name = ?",
 		[]Value{value_string(name)},

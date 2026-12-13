@@ -23,6 +23,7 @@ EXTENSION_SCHEMA_SQL :: `
 `
 
 extension_ensure :: proc(tx: ^Tx) -> Error {
+	catalog_scope()
 	discarded_6, err := sql_execute_in_tx(tx, EXTENSION_SCHEMA_SQL)
 	sql_result_destroy(&discarded_6)
 	return err
@@ -50,6 +51,7 @@ remote_parse_address :: proc(address: string) -> (host: string, port: int, err: 
 }
 
 extension_load :: proc(tx: ^Tx, name: string, address: string, reducers: []string) -> Error {
+	catalog_scope()
 	if len(name) == 0 do return errf(.Invalid_Argument, "an extension needs a name")
 	if err := extension_ensure(tx); err.kind != .None do return err
 	host, port, parse_err := remote_parse_address(address)
@@ -77,6 +79,7 @@ extension_load :: proc(tx: ^Tx, name: string, address: string, reducers: []strin
 }
 
 extension_unload :: proc(tx: ^Tx, name: string, if_exists: bool) -> Error {
+	catalog_scope()
 	if err := extension_ensure(tx); err.kind != .None do return err
 	if found, find_err := extension_find(tx, name); find_err.kind != .None {
 		return find_err

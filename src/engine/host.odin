@@ -366,6 +366,7 @@ host_register :: proc(
 	params: []Column_Type,
 	handler: proc(ctx: ^Reducer_Ctx, args: []Value) -> Error,
 ) -> Error {
+	catalog_scope()
 	if len(name) == 0 {
 		return errf(.Invalid_Argument, "a reducer needs a name")
 	}
@@ -398,6 +399,7 @@ host_catalog_record :: proc(
 	name, kind: string,
 	params: []Column_Type,
 ) -> Error {
+	catalog_scope()
 	result, create_err := sql_execute(host.store, REDUCER_SCHEMA_SQL)
 	if create_err.kind != .None do return create_err
 	sql_result_destroy(&result)
@@ -2642,6 +2644,7 @@ host_reducer_names :: proc(host: ^Host, alloc: mem.Allocator) -> []string {
 SCHEDULE_TABLE :: "_schedule"
 
 host_ensure_schedule :: proc(host: ^Host) -> Error {
+	catalog_scope()
 	exists := false
 	has_interval := false
 	tx := tx_begin_read_in(host_session(host))
@@ -2711,6 +2714,7 @@ host_schedule_at :: proc(
 	interval_us: i64,
 	args: []Value,
 ) -> (Row_Id, Error) {
+	catalog_scope()
 	if _, registered := host.reducers[reducer]; !registered {
 		return 0, errf(.Invalid_Argument, "no reducer named %s", reducer)
 	}
@@ -2850,6 +2854,7 @@ next_schedule_time :: proc(at_us, interval_us, now_us: i64) -> i64 {
 
 @(private)
 delete_schedule_row :: proc(tx: ^Tx, id: i64) -> Error {
+	catalog_scope()
 	discarded_13, err := sql_execute_in_tx_params(tx, "DELETE FROM _schedule WHERE id = ?", []Value{value_int(id)})
 	sql_result_destroy(&discarded_13)
 	return err
@@ -2857,6 +2862,7 @@ delete_schedule_row :: proc(tx: ^Tx, id: i64) -> Error {
 
 @(private)
 reschedule_schedule_row :: proc(tx: ^Tx, id, at_us: i64) -> Error {
+	catalog_scope()
 	discarded_14, err := sql_execute_in_tx_params(
 		tx,
 		"UPDATE _schedule SET at_us = ? WHERE id = ?",
@@ -2923,6 +2929,7 @@ host_work_units_last :: proc(host: ^Host) -> u64 {
 REQUEST_TABLE :: "_request"
 
 host_ensure_request_table :: proc(host: ^Host) -> Error {
+	catalog_scope()
 	if _, exists := host.store.tables[REQUEST_TABLE]; exists do return ERROR_NONE
 	discarded_15, create_err := sql_execute(host.store, `
 		CREATE TABLE IF NOT EXISTS _request (
@@ -3079,7 +3086,7 @@ host_call_at :: proc(
 	copy(payload, w.data[:])
 	defer delete(payload)
 	insert := []Value{value_bytes(request_id), value_bytes(payload)}
-	if _, insert_err := sql_execute_in_tx_params(
+	if _, insert_err := catalog_sql(
 		tx,
 		"INSERT INTO _request (id, response) VALUES (?, ?)",
 		insert,

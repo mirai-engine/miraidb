@@ -60,11 +60,30 @@ credential_table :: proc(name: string) -> bool {
 	return strings.equal_fold(name, TOKEN_TABLE) || strings.equal_fold(name, META_TABLE)
 }
 
-// authority_table names a table a client may not create, write or drop.
+// authority_table names a table a client may not create, write or drop: every
+// table whose name starts with `_` is the engine's. The grants and the owners
+// were the only ones listed, and a client wrote `_triggers` to run its own SQL
+// as another identity, rewrote `_view` and dropped `_triggers` (AUDIT-16 NET-2).
+// The engine keeps these catalogs in step with a statement through
+// catalog_sql and catalog_row, which are not the client's writes.
 @(private)
 authority_table :: proc(name: string) -> bool {
-	if credential_table(name) do return true
-	return strings.equal_fold(name, ROLE_TABLE) || strings.equal_fold(name, GRANT_TABLE) || strings.equal_fold(name, POLICY_TABLE) || strings.equal_fold(name, OWNER_TABLE)
+	return len(name) > 0 && name[0] == '_'
+}
+
+// catalog_sql runs SQL the engine wrote to keep one of its `_` catalogs in
+// step with a statement the caller was allowed to run.
+@(private)
+catalog_sql :: proc(tx: ^Tx, sql: string, params: []Value = nil) -> (Sql_Result, Error) {
+	catalog_scope()
+	return sql_execute_in_tx_params(tx, sql, params)
+}
+
+// catalog_row is catalog_sql for one row.
+@(private)
+catalog_row :: proc(tx: ^Tx, table: string, values: []Value) -> (Row_Id, Error) {
+	catalog_scope()
+	return tx_insert(tx, table, values)
 }
 
 // client_authority_refusal is the one answer a client gets for reaching the
@@ -73,7 +92,7 @@ authority_table :: proc(name: string) -> bool {
 client_authority_refusal :: proc(what: string) -> Error {
 	return errf(
 		.Permission_Denied,
-		"%s is the host's: a client may not change who it is or what it may do (start the server with --allow-host to trust every client)",
+		"%s is the host's: a client may not change it (start the server with --allow-host to trust every client)",
 		what,
 	)
 }

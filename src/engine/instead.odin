@@ -27,6 +27,7 @@ trigger_exists :: proc(tx: ^Tx, table_name: string, event: string, timing: strin
 // the view (or table) they belong to.
 @(private)
 triggers_drop_on :: proc(tx: ^Tx, table_name: string) -> Error {
+	catalog_scope()
 	if !tx_system_table_exists(tx, TRIGGER_TABLE, &tx.trigger_probe) do return ERROR_NONE
 	// A name is matched as SQLite matches it, without regard to case.
 	result, err := sql_execute_in_tx_params(tx, "DELETE FROM _triggers WHERE lower(table_name) = lower(?)", []Value{value_string(table_name)})
