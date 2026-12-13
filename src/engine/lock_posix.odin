@@ -52,6 +52,16 @@ lock_os_close :: proc(handle: uintptr) {
 	_ = posix.close(posix.FD(handle))
 }
 
+// RANGE_SETLK is the command the range locks of a shared SQLite file use. On
+// Linux it is F_OFD_SETLK: an open file description lock belongs to the
+// descriptor that took it, so closing another descriptor of the same file (a
+// read of the whole file, a journal rollback, a connection's mirror closing)
+// no longer drops it, which a traditional lock, owned by the process, did
+// (AUDIT-14 D-8). The two kinds still conflict across processes, so a real
+// SQLite sees these locks. Elsewhere it stays the traditional F_SETLK.
+@(private = "file")
+RANGE_SETLK :: posix.FCNTL_Cmd(37) when ODIN_OS == .Linux else posix.FCNTL_Cmd.SETLK
+
 // lock_os_acquire_range locks `length` bytes from `offset`, shared or exclusive,
 // without waiting: SQLite's file locks are ranges (its SHARED range is 510
 // bytes), and a lock another process holds fails at once.
@@ -62,7 +72,7 @@ lock_os_acquire_range :: proc(handle: uintptr, offset: u64, length: u32, exclusi
 		l_start  = posix.off_t(offset),
 		l_len    = posix.off_t(length),
 	}
-	return posix.fcntl(posix.FD(handle), .SETLK, &request) == 0
+	return posix.fcntl(posix.FD(handle), RANGE_SETLK, &request) == 0
 }
 
 lock_os_release_range :: proc(handle: uintptr, offset: u64, length: u32) {
@@ -72,7 +82,7 @@ lock_os_release_range :: proc(handle: uintptr, offset: u64, length: u32) {
 		l_start  = posix.off_t(offset),
 		l_len    = posix.off_t(length),
 	}
-	_ = posix.fcntl(posix.FD(handle), .SETLK, &request)
+	_ = posix.fcntl(posix.FD(handle), RANGE_SETLK, &request)
 }
 
 // lock_os_read_at reads from `offset` through the locking descriptor: closing
