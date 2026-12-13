@@ -1555,11 +1555,15 @@ column_collation :: proc(ctx: ^Eval_Ctx, expr: ^Expr) -> (string, bool) {
 }
 
 // Column_Affinity is what SQLite's comparison reads from an operand: a column
-// of a numeric or a text type has that affinity, anything else has none.
+// of a numeric or a text type has that affinity, a column declared BLOB or
+// without a type has BLOB's, and anything else has none. BLOB is an affinity
+// of its own: a TEXT column compared with it converts nothing, where it turns
+// an expression without one into text.
 Column_Affinity :: enum u8 {
 	None,
 	Numeric,
 	Text,
+	Blob,
 }
 
 // column_affinity is the affinity of an operand that names a column.
@@ -1629,7 +1633,7 @@ declared_affinity :: proc(declared: Column_Type) -> Column_Affinity {
 	case .String:
 		return .Text
 	case .Any:
-		return declared.width == SQLITE_NUMERIC_WIDTH ? .Numeric : .None
+		return declared.width == SQLITE_NUMERIC_WIDTH ? .Numeric : .Blob
 	}
 	return .None
 }
@@ -1647,7 +1651,7 @@ comparison_affinity :: proc(ctx: ^Eval_Ctx, left_expr, right_expr: ^Expr, left, 
 @(private)
 affinity_apply :: proc(left_affinity, right_affinity: Column_Affinity, left, right: Value) -> (Value, Value) {
 	if left.kind == right.kind || left.kind == .Null || right.kind == .Null do return left, right
-	if left_affinity == .None && right_affinity == .None do return left, right
+	if left_affinity != .Numeric && left_affinity != .Text && right_affinity != .Numeric && right_affinity != .Text do return left, right
 	convert :: proc(v: Value, affinity: Column_Affinity) -> Value {
 		switch affinity {
 		case .Numeric:
@@ -1656,7 +1660,7 @@ affinity_apply :: proc(left_affinity, right_affinity: Column_Affinity, left, rig
 			}
 		case .Text:
 			if sqlite_class(v) == 1 && v.kind != .Bool do return value_string(sqlite_value_text(v, context.temp_allocator))
-		case .None:
+		case .None, .Blob:
 		}
 		return v
 	}

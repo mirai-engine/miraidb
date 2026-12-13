@@ -416,6 +416,19 @@ join_probe_rows :: proc(
 		error_free(&coerce_err)
 		return nil, false
 	}
+	// The key finds the rows whose stored value equals the probe; the
+	// comparison may convert the stored values first, and then the key misses
+	// rows it keeps. A numeric outer side makes a text or a BLOB column's values
+	// numbers ('2' and '2.0' both equal 2.0), and a number compared with a text
+	// or a BLOB column is not made text unless it has no affinity: those scan.
+	inner_affinity := declared_affinity(table.schema.columns[probe.column].type)
+	if inner_affinity == .Text || inner_affinity == .Blob {
+		outer_affinity := column_affinity(ctx, probe.value)
+		if outer_affinity == .Numeric do return nil, false
+		if inner_affinity == .Blob || outer_affinity != .None {
+			if value.kind != .String && value.kind != .Bytes do return nil, false
+		}
+	}
 	if column_host_collated(tx.store, table.schema.columns[probe.column]) do return nil, false
 	if len(table.schema.columns[probe.column].collation) > 0 {
 		coerced = collate_ordered_value(coerced, table.schema.columns[probe.column].collation)

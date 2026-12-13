@@ -112,6 +112,46 @@ BLOCKS: list[list[str]] = [
         "SELECT b.rowid, b.rowid IS NULL, c.rowid, c.id, c.oid FROM a LEFT JOIN b ON 0 LEFT JOIN c ON 0",
         "SELECT count(*) FROM a LEFT JOIN b ON 0 WHERE b.rowid IS NULL",
     ],
+    # A join keeps the same rows with an index as without: a column without a
+    # type has BLOB's affinity, which a TEXT column does not convert, and an
+    # index is probed only where its key finds every row (S-8).
+    [
+        "CREATE TABLE x(d)",
+        "CREATE TABLE y(a INTEGER, e TEXT)",
+        "INSERT INTO x VALUES ('1'), (1)",
+        "INSERT INTO y VALUES (1, '1')",
+        "SELECT x.rowid FROM x JOIN y ON x.d = y.a ORDER BY 1",
+        "SELECT x.rowid FROM x JOIN y ON y.e = x.d ORDER BY 1",
+        "CREATE INDEX y_a ON y(a)",
+        "CREATE INDEX y_e ON y(e)",
+        "SELECT x.rowid FROM x JOIN y ON x.d = y.a ORDER BY 1",
+        "SELECT x.rowid FROM x JOIN y ON y.e = x.d ORDER BY 1",
+    ],
+    [
+        "CREATE TABLE x(b TEXT)",
+        "CREATE TABLE y(c REAL)",
+        "INSERT INTO x VALUES ('2'), ('2.0'), ('a')",
+        "INSERT INTO y VALUES (2.0)",
+        "SELECT x.rowid, y.rowid FROM x JOIN y ON x.b = y.c ORDER BY 1",
+        "SELECT x.rowid, y.rowid FROM x LEFT JOIN y ON x.b = y.c ORDER BY 1",
+        "CREATE INDEX x_b ON x(b)",
+        "CREATE INDEX y_c ON y(c)",
+        "SELECT x.rowid, y.rowid FROM x JOIN y ON x.b = y.c ORDER BY 1",
+        "SELECT x.rowid, y.rowid FROM x LEFT JOIN y ON x.b = y.c ORDER BY 1",
+        "SELECT y.rowid, x.rowid FROM y LEFT JOIN x ON x.b = y.c ORDER BY 1, 2",
+        "SELECT count(*) FROM x WHERE b IN (SELECT c FROM y)",
+    ],
+    [
+        "CREATE TABLE ix(id INTEGER PRIMARY KEY, d)",
+        "CREATE TABLE iy(id INTEGER PRIMARY KEY, a INTEGER)",
+        "INSERT INTO ix VALUES (1, 1), (2, '1'), (3, 1.0)",
+        "INSERT INTO iy VALUES (1, 1)",
+        "SELECT ix.id FROM ix JOIN iy ON ix.d = iy.a ORDER BY 1",
+        "CREATE INDEX ix_d ON ix(d)",
+        "SELECT ix.id FROM ix JOIN iy ON ix.d = iy.a ORDER BY 1",
+        "SELECT ix.id FROM ix WHERE d = 1 ORDER BY 1",
+        "SELECT ix.id FROM ix WHERE d IN (SELECT a FROM iy) ORDER BY 1",
+    ],
 ]
 
 RUNNER = r'''

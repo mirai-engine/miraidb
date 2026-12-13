@@ -309,7 +309,7 @@ affinity_convert_side :: proc(affinity: Column_Affinity, value: Value) -> (Value
 		if sqlite_class(value) == 1 && value.kind != .Bool {
 			return value_string(sqlite_value_text(value, context.temp_allocator)), true
 		}
-	case .None:
+	case .None, .Blob:
 	}
 	return value, false
 }
