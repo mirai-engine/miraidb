@@ -361,6 +361,12 @@ log_create_segment :: proc(vfs: ^Vfs, path: string, checksum: Checksum, base: u6
 		error_drop(fs.ops.remove(fs, temp))
 		return nil, error_wrap(rename_err, .Io, "cannot publish %s: %v", path, rename_err.message)
 	}
+	// The new name lasts only once its directory is synced (AUDIT-14 D-4).
+	if durability != .None {
+		if dir_err := vfs_sync_parent(vfs, path); dir_err.kind != .None {
+			return nil, error_wrap(dir_err, .Io, "cannot sync the directory of %s: %v", path, dir_err.message)
+		}
+	}
 	reopened, reopen_err := log_file_open(vfs, path, {.Read, .Write})
 	if reopen_err.kind != .None {
 		return nil, error_wrap(reopen_err, .Io, "cannot open %s: %v", path, reopen_err.message)

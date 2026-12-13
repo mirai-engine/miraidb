@@ -1857,6 +1857,14 @@ store_compact :: proc(store: ^Store) -> Error {
 		reopen_after_failure(store, durability)
 		return error_wrap(rename_err, .Io, "cannot replace the log with the snapshot: %s", rename_err.message)
 	}
+	// The commits after this go to the new log: its name must be on disk
+	// before the first of them is confirmed (AUDIT-14 D-4).
+	if durability != .None {
+		if dir_err := fs.ops.sync_dir(fs, store.path); dir_err.kind != .None {
+			reopen_after_failure(store, durability)
+			return error_wrap(dir_err, .Io, "cannot sync the directory of the compacted log: %s", dir_err.message)
+		}
+	}
 	// The rewrite invalidated every offset in the sidecar; log_open rebuilds it.
 	index_path := strings.concatenate({log_path, ".index"})
 	if log_file_exists(store.vfs, index_path) do error_drop(fs.ops.remove(fs, index_path))

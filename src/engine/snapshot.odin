@@ -104,6 +104,11 @@ store_write_snapshot_payload :: proc(store: ^Store, payload: []u8) -> Error {
 	if rename_err := fs.ops.rename(fs, temp_path, path); rename_err.kind != .None {
 		return error_wrap(rename_err, .Io, "cannot publish the snapshot: %s", rename_err.message)
 	}
+	// Compaction removes the segments the snapshot replaces right after this:
+	// the snapshot's name must be on disk first (AUDIT-14 D-4).
+	if dir_err := fs.ops.sync_dir(fs, store.path); dir_err.kind != .None {
+		return error_wrap(dir_err, .Io, "cannot sync the directory of the snapshot: %s", dir_err.message)
+	}
 	return ERROR_NONE
 }
 
