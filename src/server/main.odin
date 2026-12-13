@@ -341,6 +341,14 @@ Connection :: struct {
 	// postgres marks a connection that speaks the PostgreSQL protocol: the only
 	// one a NOTIFY can be written to.
 	postgres:     bool,
+	// credential is what a WebSocket proved itself with, and expires_us when it
+	// stops being valid (zero: never). A live connection kept its identity after
+	// its token expired or was revoked (AUDIT-16 NET-17): it is checked again,
+	// at most once a second, before a message is served, and a delta is not sent
+	// past the expiry.
+	credential:   string,
+	expires_us:   i64,
+	checked:      time.Tick,
 }
 
 // recv_bounded reads as net.recv does, except that before the client has proved
@@ -379,6 +387,7 @@ serve_connection :: proc(data: rawptr) {
 	server := connection.port
 	defer sync.atomic_sub(&server.threads, 1)
 	defer free(connection)
+	defer delete(connection.credential)
 	serve(connection)
 }
 
@@ -411,6 +420,11 @@ server_on_update :: proc(ctx: rawptr, update: ^db.Subscription_Update) {
 	connection, exists := server.connections[owner]
 	sync.mutex_unlock(&server.registry)
 	if !exists || sync.atomic_load(&connection.dead) do return
+	if expires := sync.atomic_load(&connection.expires_us); expires != 0 && db.host_now(server.host) > expires {
+		sync.atomic_store(&connection.dead, true)
+		_ = net.shutdown(connection.socket, .Both)
+		return
+	}
 	message := db.wire_encode_delta(update)
 	defer delete(message)
 	framed := db.ws_frame(message)
@@ -525,6 +539,8 @@ serve :: proc(connection: ^Connection) {
 			// A connection that proved a token runs as its identity (A5).
 			if proved {
 				if session := db.host_client_session(host, owner); session != nil do db.session_set_identity(session, identity)
+				token, _ := db.http_bearer_token(data[:])
+				connection_remember(connection, token)
 			}
 			// A subscriber may listen in silence for as long as it likes, once it
 			// has nothing left to prove: on a closed server, its AUTH ends the
@@ -933,6 +949,15 @@ serve_message :: proc(connection: ^Connection, proved: ^bool, payload: []u8) -> 
 	host := connection.port.host
 	response: []u8
 	is_auth := len(payload) >= 4 && u32(payload[0]) | u32(payload[1]) << 8 | u32(payload[2]) << 16 | u32(payload[3]) << 24 == db.WIRE_AUTH
+	if !is_auth && !connection_still_valid(connection) {
+		refusal := db.wire_encode_error(db.errf(.Permission_Denied, "the token this connection proved itself with has expired or was revoked"))
+		framed := db.ws_frame(refusal)
+		_ = send(connection, framed)
+		delete(framed)
+		delete(refusal)
+		ws_close(connection, 1008)
+		return false
+	}
 	if connection.port.closed && !proved^ && !is_auth {
 		response = db.wire_encode_error(db.errf(.Permission_Denied, "this server needs a token: send AUTH first"))
 	} else {
@@ -942,6 +967,11 @@ serve_message :: proc(connection: ^Connection, proved: ^bool, payload: []u8) -> 
 		if is_auth && len(response) >= 4 && response[0] == u8(db.WIRE_RESULT) {
 			proved^ = true
 			connection_proved(connection)
+			// The AUTH message is a kind and a string: the token, kept to check again.
+			if len(payload) >= 8 {
+				length := int(u32(payload[4]) | u32(payload[5]) << 8 | u32(payload[6]) << 16 | u32(payload[7]) << 24)
+				if length >= 0 && 8 + length <= len(payload) do connection_remember(connection, string(payload[8:8 + length]))
+			}
 		}
 	}
 	framed := db.ws_frame(response)
@@ -949,6 +979,37 @@ serve_message :: proc(connection: ^Connection, proved: ^bool, payload: []u8) -> 
 	delete(framed)
 	delete(response)
 	return sent
+}
+
+// connection_remember keeps the credential a connection proved itself with, and
+// when it expires. It runs the check, so it takes the statement lock.
+@(private)
+connection_remember :: proc(connection: ^Connection, token: string) {
+	statement_begin(connection.port)
+	_, expires, valid := db.host_authenticate_until(connection.port.host, token)
+	statement_end(connection.port)
+	if !valid do return
+	delete(connection.credential)
+	connection.credential = strings.clone(token)
+	sync.atomic_store(&connection.expires_us, expires)
+	connection.checked = time.tick_now()
+}
+
+// connection_still_valid says whether the credential a connection proved itself
+// with still holds: not past its expiry, and, checked again once a second, not
+// revoked. A connection that proved nothing has nothing to lose.
+@(private)
+connection_still_valid :: proc(connection: ^Connection) -> bool {
+	if len(connection.credential) == 0 do return true
+	host := connection.port.host
+	expires := sync.atomic_load(&connection.expires_us)
+	if expires != 0 && db.host_now(host) > expires do return false
+	if time.tick_since(connection.checked) < time.Second do return true
+	statement_begin(connection.port)
+	_, _, valid := db.host_authenticate_until(host, connection.credential)
+	statement_end(connection.port)
+	connection.checked = time.tick_now()
+	return valid
 }
 
 // ws_close sends a close frame with its status code; the caller then closes.

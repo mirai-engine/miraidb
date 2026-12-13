@@ -38,7 +38,7 @@ from broker_smoke import (
     ws_read_frames,
     ws_send,
 )
-from auth_smoke import closed_within, pg_query, pg_startup, pg_until_ready
+from auth_smoke import auth_message, closed_within, pg_query, pg_startup, pg_until_ready
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SERVER = binary_path("miraidb-server")
@@ -453,6 +453,27 @@ def main() -> int:
     banner = server.stdout.readline()
     check("a database whose only token expired still has its key, and starts closed", "closed)" in banner, banner.strip())
     stop(server)
+
+    # --- A live WebSocket loses its identity with its token (NET-17). ------
+    server, port, database = start("expiry")
+    stop(server)
+    token = subprocess.run([SERVER, database, "--issue-token=" + "e5" * 32, "--token-ttl-seconds=3"],
+                           cwd=ROOT, capture_output=True, text=True, timeout=30).stdout.strip()
+    server, port, _ = start("expiry", fresh=False)
+    try:
+        connection, pending = ws_open(port)
+        ws_send(connection, auth_message(token))
+        check("AUTH with a token of three seconds", is_result(ws_answer(connection, pending)))
+        ws_send(connection, query_message("SELECT 1"))
+        check("the connection is served while its token holds", is_result(ws_answer(connection, b"")))
+        time.sleep(4.5)
+        ws_send(connection, query_message("SELECT 1"))
+        answer = ws_answer(connection, b"")
+        check("past its token's expiry the connection is refused", answer is not None and not is_result(answer), answer)
+        check("and closed", closed_within(connection, 3))
+        connection.close()
+    finally:
+        stop(server)
 
     shutil.rmtree(WORK, ignore_errors=True)
     if failures:

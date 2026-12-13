@@ -191,17 +191,25 @@ host_authenticate :: proc(host: ^Host, token: string) -> (Identity, bool) {
 // (the C ABI) has no reducer catalog to build a Host for, so the lookup is written
 // against the store and the host wrapper passes its own clock.
 store_authenticate :: proc(store: ^Store, token: string, now_us: i64) -> (Identity, bool) {
-	if len(token) == 0 do return Identity{}, false
+	identity, _, valid := store_authenticate_until(store, token, now_us)
+	return identity, valid
+}
+
+// host_authenticate_until is host_authenticate plus when the credential stops
+// being valid (microseconds, zero for never): a connection that proved itself
+// is cut off then, instead of keeping the identity for as long as it stays.
+host_authenticate_until :: proc(host: ^Host, token: string) -> (Identity, i64, bool) {
+	return store_authenticate_until(host.store, token, host_now(host))
+}
+
+// store_authenticate_until is store_authenticate plus the credential's expiry.
+store_authenticate_until :: proc(store: ^Store, token: string, now_us: i64) -> (Identity, i64, bool) {
+	if len(token) == 0 do return Identity{}, 0, false
 	catalog_scope()
-	if store_token_key_existing(store) == nil do return Identity{}, false
+	if store_token_key_existing(store) == nil do return Identity{}, 0, false
 	// A JWT header is the base64url of `{"alg":...}`, always starting with eyJ.
-	if strings.has_prefix(token, "eyJ") {
-		if identity, valid := jwt_identity_store(store, token, now_us); valid {
-			return identity, true
-		}
-		return Identity{}, false
-	}
-	if _, exists := store.tables[TOKEN_TABLE]; !exists do return Identity{}, false
+	if strings.has_prefix(token, "eyJ") do return jwt_identity_until(store, token, now_us)
+	if _, exists := store.tables[TOKEN_TABLE]; !exists do return Identity{}, 0, false
 	digest := store_token_digest(store, token)
 	result, query_err := sql_execute_params(
 		store,
@@ -210,15 +218,15 @@ store_authenticate :: proc(store: ^Store, token: string, now_us: i64) -> (Identi
 	)
 	if query_err.kind != .None {
 		error_free(&query_err)
-		return Identity{}, false
+		return Identity{}, 0, false
 	}
 	defer sql_result_destroy(&result)
-	if len(result.rows) == 0 do return Identity{}, false
+	if len(result.rows) == 0 do return Identity{}, 0, false
 	row := result.rows[0]
 	expires := row[1].i
-	if expires != 0 && expires < now_us do return Identity{}, false
-	if row[0].kind != .Identity do return Identity{}, false
-	return value_identity_of(row[0]), true
+	if expires != 0 && expires < now_us do return Identity{}, 0, false
+	if row[0].kind != .Identity do return Identity{}, 0, false
+	return value_identity_of(row[0]), expires, true
 }
 
 // store_has_tokens reports whether the database issued a token that has not

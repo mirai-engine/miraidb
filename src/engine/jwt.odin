@@ -142,51 +142,60 @@ jwt_identity :: proc(host: ^Host, token: string) -> (Identity, bool) {
 // jwt_identity_store verifies a signed token against a database, for a caller
 // that has no host to read the key or the clock from.
 jwt_identity_store :: proc(store: ^Store, token: string, now_us: i64) -> (Identity, bool) {
+	identity, _, valid := jwt_identity_until(store, token, now_us)
+	return identity, valid
+}
+
+// jwt_identity_until is jwt_identity_store plus when the token stops being
+// valid, in microseconds, leeway included.
+@(private)
+jwt_identity_until :: proc(store: ^Store, token: string, now_us: i64) -> (Identity, i64, bool) {
 	// The key first, in the store's own memory; everything the check decodes
 	// after it is temporary (each decoded part used to stay in the heap).
 	key := store_token_key_existing(store)
-	if key == nil do return Identity{}, false
+	if key == nil do return Identity{}, 0, false
 	context.allocator = context.temp_allocator
 	first := strings.index(token, ".")
-	if first < 0 do return Identity{}, false
+	if first < 0 do return Identity{}, 0, false
 	after_first := token[first + 1:]
 	second_offset := strings.index(after_first, ".")
-	if second_offset < 0 do return Identity{}, false
+	if second_offset < 0 do return Identity{}, 0, false
 	second := first + 1 + second_offset
 	signature := token[second + 1:]
-	if strings.index(signature, ".") >= 0 do return Identity{}, false
+	if strings.index(signature, ".") >= 0 do return Identity{}, 0, false
 
 	signing_input := token[:second]
 	expected := make([]u8, 32, context.temp_allocator)
 	hmac.sum(.SHA256, expected, transmute([]u8)signing_input, key)
 	expected_text := b64url_encode(expected)
 	if crypto.compare_constant_time(transmute([]u8)expected_text, transmute([]u8)signature) != 1 {
-		return Identity{}, false
+		return Identity{}, 0, false
 	}
 
 	// The header says how the token was signed: only HS256 is checked here, and
 	// a header that asks for more than this code understands is not trusted.
 	header, header_ok := jwt_object(token[:first])
-	if !header_ok do return Identity{}, false
-	if algorithm, _ := jwt_string_claim(header, "alg"); algorithm != "HS256" do return Identity{}, false
-	if _, critical := header["crit"]; critical do return Identity{}, false
+	if !header_ok do return Identity{}, 0, false
+	if algorithm, _ := jwt_string_claim(header, "alg"); algorithm != "HS256" do return Identity{}, 0, false
+	if _, critical := header["crit"]; critical do return Identity{}, 0, false
 	claims, claims_ok := jwt_object(token[first + 1:second])
-	if !claims_ok do return Identity{}, false
+	if !claims_ok do return Identity{}, 0, false
 	subject, has_subject := jwt_string_claim(claims, "sub")
-	if !has_subject do return Identity{}, false
+	if !has_subject do return Identity{}, 0, false
 	// A token says when it stops being valid, and from when it is: one without
 	// an exp never expired, and nbf, aud and iss went unread (AUDIT-14 Z-6).
 	// A minute of leeway covers clocks that disagree a little.
 	now := now_us / 1_000_000
 	expiry, has_expiry, expiry_ok := jwt_time_claim(claims, "exp")
-	if !has_expiry || !expiry_ok || expiry < now - JWT_LEEWAY_SECONDS do return Identity{}, false
+	if !has_expiry || !expiry_ok || expiry < now - JWT_LEEWAY_SECONDS do return Identity{}, 0, false
 	not_before, _, not_before_ok := jwt_time_claim(claims, "nbf")
-	if !not_before_ok || not_before > now + JWT_LEEWAY_SECONDS do return Identity{}, false
+	if !not_before_ok || not_before > now + JWT_LEEWAY_SECONDS do return Identity{}, 0, false
 	if len(store.jwt_issuer) > 0 {
-		if issuer, _ := jwt_string_claim(claims, "iss"); issuer != store.jwt_issuer do return Identity{}, false
+		if issuer, _ := jwt_string_claim(claims, "iss"); issuer != store.jwt_issuer do return Identity{}, 0, false
 	}
-	if len(store.jwt_audience) > 0 && !jwt_audience_names(claims, store.jwt_audience) do return Identity{}, false
-	return identity_from_hex(subject)
+	if len(store.jwt_audience) > 0 && !jwt_audience_names(claims, store.jwt_audience) do return Identity{}, 0, false
+	identity, identity_ok := identity_from_hex(subject)
+	return identity, (expiry + JWT_LEEWAY_SECONDS) * 1_000_000, identity_ok
 }
 
 // JWT_LEEWAY_SECONDS is how far exp and nbf may be off the server's clock.

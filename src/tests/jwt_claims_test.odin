@@ -93,3 +93,31 @@ test_checking_a_credential_makes_no_key :: proc(t: ^testing.T) {
 	defer delete(token)
 	testing.expect(t, db.store_has_token_key(store))
 }
+
+// A credential's check says when it stops holding, so a connection that proved
+// itself can be cut off then (AUDIT-16 NET-17).
+@(test)
+test_a_credential_says_when_it_expires :: proc(t: ^testing.T) {
+	store, host := fresh_host(t, "jwtuntil")
+	if store == nil do return
+	defer destroy_host(store, host, "jwtuntil")
+	host.now_us = 1_000_000_000_000
+	identity: db.Identity
+	opaque, err := db.host_issue_token(host, identity, 60_000_000)
+	defer delete(opaque)
+	testing.expect(t, db.error_ok(err))
+	_, until, ok := db.host_authenticate_until(host, opaque)
+	testing.expect(t, ok)
+	testing.expect_value(t, until, host.now_us + 60_000_000)
+	forever, forever_err := db.host_issue_token(host, identity, 0)
+	defer delete(forever)
+	testing.expect(t, db.error_ok(forever_err))
+	_, never, forever_ok := db.host_authenticate_until(host, forever)
+	testing.expect(t, forever_ok)
+	testing.expect_value(t, never, i64(0))
+	jwt := db.host_issue_jwt(host, identity, 60_000_000)
+	defer delete(jwt)
+	_, jwt_until, jwt_ok := db.host_authenticate_until(host, jwt)
+	testing.expect(t, jwt_ok)
+	testing.expect_value(t, jwt_until, host.now_us + 120_000_000)
+}
