@@ -137,10 +137,10 @@ vfs_os_remove :: proc(vfs: ^Vfs, path: string) -> Error {
 
 @(private)
 vfs_os_rename :: proc(vfs: ^Vfs, from, to: string) -> Error {
-	// Windows cannot rename over an existing file.
-	if os.exists(to) {
-		if err := os.remove(to); err != nil do return errf(.Io, "cannot replace %s: %v", to, err)
-	}
+	// os.rename replaces the target in one step on every system (MoveFileExW
+	// with MOVEFILE_REPLACE_EXISTING on Windows). Removing the target first
+	// left a moment with neither file: a crash there lost the log a
+	// compaction was replacing (AUDIT-14 D-9).
 	if err := os.rename(from, to); err != nil do return errf(.Io, "cannot rename %s to %s: %v", from, to, err)
 	return ERROR_NONE
 }
