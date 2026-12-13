@@ -422,6 +422,18 @@ log_segment_path_temp :: proc(path: string) -> string {
 	return strings.concatenate({path, "/log"}, context.temp_allocator)
 }
 
+// store_discard_unopened frees a store whose open stopped before its log was
+// open: the maps and the session it starts with went with a bare free, and
+// leaked (AUDIT-16 DUR-15).
+@(private)
+store_discard_unopened :: proc(store: ^Store) {
+	session_destroy(&store.default_session)
+	delete(store.tables)
+	registry_destroy(&store.registry)
+	delete(store.pinned_reads)
+	free(store)
+}
+
 store_open :: proc(path: string, options: Store_Options) -> (^Store, Error) {
 	// The ballast an allocation the system refuses is answered from (D23).
 	oom_hold()
@@ -456,7 +468,7 @@ store_open :: proc(path: string, options: Store_Options) -> (^Store, Error) {
 	store.host_access = true
 	if store.read_only {
 		if settings.create {
-			free(store)
+			store_discard_unopened(store)
 			return nil, errf(.Invalid_Argument, "a read-only open cannot create the database")
 		}
 		// The page files belong to the writer: a reader replays into memory.
@@ -474,24 +486,24 @@ store_open :: proc(path: string, options: Store_Options) -> (^Store, Error) {
 		return store, ERROR_NONE
 	}
 	if len(open_path) == 0 {
-		free(store)
+		store_discard_unopened(store)
 		return nil, errf(.Invalid_Argument, "a persistent database needs a path")
 	}
 	// A virtual file system has no directories: the log path names the file.
 	if settings.vfs == nil && !os.exists(open_path) {
 		if !settings.create {
-			free(store)
+			store_discard_unopened(store)
 			return nil, errf(.Io, "database %s does not exist", open_path)
 		}
 		if mkdir_err := os.make_directory_all(open_path); mkdir_err != nil {
-			free(store)
+			store_discard_unopened(store)
 			return nil, errf(.Io, "cannot create %s: %v", open_path, mkdir_err)
 		}
 		// The new directory is a name in its parent, durable once the parent is
 		// synced (AUDIT-14 D-4); the log inside syncs the directory itself.
 		if settings.durable {
 			if dir_err := vfs_sync_parent(nil, open_path); dir_err.kind != .None {
-				free(store)
+				store_discard_unopened(store)
 				return nil, dir_err
 			}
 		}
@@ -502,7 +514,7 @@ store_open :: proc(path: string, options: Store_Options) -> (^Store, Error) {
 		role := store.read_only ? Db_Lock_Role.Reader : Db_Lock_Role.Writer
 		lock, lock_err := db_lock_acquire(open_path, role)
 		if lock_err.kind != .None {
-			free(store)
+			store_discard_unopened(store)
 			return nil, lock_err
 		}
 		store.lock = lock
@@ -516,7 +528,7 @@ store_open :: proc(path: string, options: Store_Options) -> (^Store, Error) {
 		// What the open got as far as (its path, at least) goes with it.
 		log_close(&log)
 		db_lock_release(&store.lock)
-		free(store)
+		store_discard_unopened(store)
 		return nil, log_err
 	}
 	store.log = log
@@ -530,24 +542,27 @@ store_open :: proc(path: string, options: Store_Options) -> (^Store, Error) {
 	if store.paged_tables && store.vfs == nil && !store.read_only {
 		trusted_ok, trusted_err := store_open_trusted(store)
 		if trusted_err.kind != .None {
-			log_close(&store.log)
-			db_lock_release(&store.lock)
-			free(store)
+			// Through store_close, as a failed replay goes: what the open
+			// loaded is freed and nothing is written (AUDIT-16 DUR-15).
+			store.damaged = errf(.Io, "the open failed")
+			store_close(store)
 			return nil, trusted_err
 		}
 		trusted = trusted_ok
 	}
 	if !trusted {
 		if discard_err := store_discard_pages(store); discard_err.kind != .None {
-			log_close(&store.log)
-			db_lock_release(&store.lock)
-			free(store)
+			// Through store_close, as a failed replay goes: what the open
+			// loaded is freed and nothing is written (AUDIT-16 DUR-15).
+			store.damaged = errf(.Io, "the open failed")
+			store_close(store)
 			return nil, discard_err
 		}
 		if snapshot_err := store_load_snapshot(store); snapshot_err.kind != .None {
-			log_close(&store.log)
-			db_lock_release(&store.lock)
-			free(store)
+			// Through store_close, as a failed replay goes: what the open
+			// loaded is freed and nothing is written (AUDIT-16 DUR-15).
+			store.damaged = errf(.Io, "the open failed")
+			store_close(store)
 			return nil, snapshot_err
 		}
 		if replay_err := store_replay(store); replay_err.kind != .None {

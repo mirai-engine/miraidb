@@ -83,3 +83,41 @@ test_a_page_with_a_false_slot_is_corrupt :: proc(t: ^testing.T) {
 	testing.expectf(t, open_err.kind == .Corrupt_Log, "open answered %v: %s", open_err.kind, open_err.message)
 	db.error_free(&open_err)
 }
+
+// An open that fails frees what it had made: each early return freed the
+// store and left its maps, its session and its lists behind (AUDIT-16
+// DUR-15). The test's allocator reports anything left.
+@(test)
+test_a_failed_open_leaves_nothing :: proc(t: ^testing.T) {
+	PATH :: "_test_failed_open"
+	os.remove_all(PATH)
+	defer os.remove_all(PATH)
+	missing, missing_err := db.store_open(PATH, {persistent = true, create = false})
+	testing.expect(t, missing == nil && missing_err.kind == .Io)
+	db.error_free(&missing_err)
+	reader, reader_err := db.store_open(PATH, {persistent = true, create = true, read_only = true})
+	testing.expect(t, reader == nil && reader_err.kind == .Invalid_Argument)
+	db.error_free(&reader_err)
+
+	owner, owner_err := db.store_open(PATH, {persistent = true, create = true, durable = false})
+	if !testing.expectf(t, db.error_ok(owner_err), "open: %s", owner_err.message) do return
+	run_done(t, owner, "CREATE TABLE t (a INTEGER)")
+	second, second_err := db.store_open(PATH, {persistent = true, create = true, durable = false})
+	testing.expect(t, second == nil && second_err.kind == .Locked)
+	db.error_free(&second_err)
+	db.store_close(owner)
+
+	// A log damaged before a committed record refuses to open (R0.5), and the
+	// refused open leaves nothing.
+	segments, _ := os.read_directory_by_path(PATH, -1, context.temp_allocator)
+	for entry in segments {
+		if !strings.has_prefix(entry.name, "log") do continue
+		bytes, read_err := os.read_entire_file(entry.fullpath, context.temp_allocator)
+		if read_err != nil || len(bytes) < 64 do continue
+		bytes[40] ~= 0xff
+		_ = os.write_entire_file(entry.fullpath, bytes)
+	}
+	damaged, damaged_err := db.store_open(PATH, {persistent = true, create = false, durable = false})
+	if damaged != nil do db.store_close(damaged)
+	db.error_free(&damaged_err)
+}
