@@ -194,6 +194,11 @@ def build_gates(args: argparse.Namespace) -> list[Gate]:
             gates.append(
                 Gate("SQLite crashes across processes", [args.windows_python, "scripts/sqlite_crash_cross.py"])
             )
+            # Seventy-two damaged SQLite files written through the facade: a
+            # write never makes SQLite's integrity_check worse (R2.3).
+            gates.append(
+                Gate("damaged SQLite files", [args.windows_python, "scripts/sqlite_corrupt_corpus.py"])
+            )
             # SQLite's own command-line shell, built against SQLite and against
             # the facade: the same cases give the same output.
             gates.append(
