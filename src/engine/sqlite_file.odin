@@ -1247,7 +1247,7 @@ sqlite_schema_check :: proc(file: ^Sqlite_File) -> (bad: string, detail: string)
 		upper := strings.to_upper(strings.trim_space(table.sql), context.temp_allocator)
 		if strings.has_prefix(upper, "CREATE VIRTUAL") do continue
 		if !claim(&roots, table.root_page, pages) do return table.name, ""
-		if detail := sqlite_table_sql_problem(table.sql); len(detail) > 0 do return table.name, detail
+		if problem := sqlite_table_sql_problem(table.sql); len(problem) > 0 do return table.name, problem
 	}
 	for tree in file.index_trees {
 		if !claim(&roots, tree.root, pages) do return tree.name, ""

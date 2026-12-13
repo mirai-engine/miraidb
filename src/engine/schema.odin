@@ -4,7 +4,6 @@ import "core:mem"
 import "core:strings"
 import "core:sync"
 import "core:slice"
-import "core:strconv"
 
 // Type_Kind is the static type of a column. The engine keeps a small, fixed set
 // so rows stay cheap and comparisons are unambiguous.

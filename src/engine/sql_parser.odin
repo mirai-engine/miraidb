@@ -3479,7 +3479,7 @@ parse_primary_node :: proc(p: ^Parser) -> ^Expr {
 				d, _ := hex_digit_value(c)
 				bits = bits << 4 | u64(d)
 			}
-			return expr_literal(p, value_int(transmute(i64)bits))
+			return expr_literal(p, value_int(i64(bits)))
 		}
 		value, ok := value_parse_number(token.text)
 		if !ok {
