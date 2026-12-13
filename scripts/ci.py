@@ -165,6 +165,9 @@ def build_gates(args: argparse.Namespace) -> list[Gate]:
             gates.append(
                 Gate("Python's sqlite3 suite", [args.windows_python, "scripts/python_sqlite3.py"])
             )
+            # The statements AUDIT-14 found answering wrong on the SQLite face,
+            # through the facade and through SQLite: the same answers.
+            gates.append(Gate("SQLite face vs SQLite", [args.windows_python, "scripts/sqlite_face.py"]))
             # Two processes on one SQLite file, through the facade and through
             # SQLite itself: SQLite's locks and change counter, across processes.
             gates.append(

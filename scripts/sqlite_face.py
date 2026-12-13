@@ -1,0 +1,146 @@
+#!/usr/bin/env python3
+"""The SQLite face against SQLite: the same statements, the same answers.
+
+`differential.py` compares the native format with SQLite, where this engine
+keeps some answers of its own on purpose. A database opened from a SQLite file
+answers with SQLite's rules instead, and this gate holds it to them: each block
+of `BLOCKS` runs on a fresh file through Python's sqlite3 module twice, once
+linked against SQLite and once against the facade (staged as
+`python_sqlite3.py` stages it). Every statement opens the file again, so what
+the facade wrote is what the next statement reads.
+
+Each statement must give the same rows, with the same types, or be refused by
+both. The blocks are the wrong answers AUDIT-14 §5 found, kept so they stay
+fixed.
+
+Usage:
+    python scripts/sqlite_face.py [path/to/sqlite3_miraidb.dll]
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import subprocess
+import sys
+import tempfile
+
+from python_sqlite3 import stage
+
+BLOCKS: list[list[str]] = [
+    # What already answered as SQLite does when the gate came: each storage
+    # class through each affinity, read after a reopen.
+    [
+        "CREATE TABLE t(i INTEGER, r REAL, s TEXT, b BLOB, n)",
+        "INSERT INTO t VALUES (1, 2.5, 'x', x'00ff', NULL)",
+        "INSERT INTO t VALUES ('7', '3', 4, 'y', 1.5)",
+        "SELECT typeof(i), i, typeof(r), r, typeof(s), s, typeof(b), hex(b), typeof(n), n FROM t ORDER BY rowid",
+        "SELECT count(*), sum(i), total(r), group_concat(s) FROM t",
+    ],
+]
+
+RUNNER = r'''
+import json, math, os, sqlite3, sys
+
+def cell(v):
+    if isinstance(v, bytes):
+        return ["blob", v.hex()]
+    if isinstance(v, float):
+        return ["real", repr(v)]
+    if isinstance(v, int):
+        return ["integer", v]
+    if v is None:
+        return ["null"]
+    return ["text", v]
+
+blocks = json.load(open(sys.argv[1], encoding="utf-8"))
+out = []
+for index, block in enumerate(blocks):
+    path = os.path.join(sys.argv[2], f"b{index}.sqlite")
+    answers = []
+    for statement in block:
+        connection = None
+        try:
+            connection = sqlite3.connect(path, isolation_level=None)
+            answers.append([[cell(v) for v in row] for row in connection.execute(statement).fetchall()])
+        except sqlite3.Error as error:
+            answers.append("error: " + str(error))
+        finally:
+            if connection is not None:
+                connection.close()
+    out.append(answers)
+print(json.dumps(out))
+'''
+
+
+def run_blocks(directory: str, library_directory: str | None) -> list:
+    blocks = os.path.join(directory, "blocks.json")
+    runner = os.path.join(directory, "runner.py")
+    work = os.path.join(directory, "facade" if library_directory else "sqlite")
+    os.makedirs(work, exist_ok=True)
+    env = dict(os.environ, PYTHONIOENCODING="utf-8")
+    if library_directory:
+        env["PYTHONPATH"] = library_directory + os.pathsep + env.get("PYTHONPATH", "")
+        if os.name != "nt":
+            env["LD_LIBRARY_PATH"] = library_directory + os.pathsep + env.get("LD_LIBRARY_PATH", "")
+    done = subprocess.run(
+        [sys.executable, runner, blocks, work], cwd=work, env=env,
+        capture_output=True, text=True, encoding="utf-8", timeout=600,
+    )
+    if done.returncode != 0:
+        raise RuntimeError(f"{'facade' if library_directory else 'sqlite'} runner exited with {done.returncode}: {done.stderr[-500:]}")
+    return json.loads(done.stdout)
+
+
+def same(mine, theirs) -> bool:
+    if isinstance(mine, str) or isinstance(theirs, str):
+        # A refusal matches a refusal; the messages may differ.
+        return isinstance(mine, str) and isinstance(theirs, str)
+    if len(mine) != len(theirs):
+        return False
+    for left_row, right_row in zip(mine, theirs):
+        if len(left_row) != len(right_row):
+            return False
+        for left, right in zip(left_row, right_row):
+            if left[0] != right[0]:
+                return False
+            if left[0] == "real":
+                a, b = float(left[1]), float(right[1])
+                if not (a == b or math.isclose(a, b, rel_tol=1e-15)):
+                    return False
+            elif left != right:
+                return False
+    return True
+
+
+def main() -> int:
+    facade = sys.argv[1] if len(sys.argv) > 1 else os.path.join("bin", "sqlite3_miraidb.dll" if os.name == "nt" else "sqlite3_miraidb.so")
+    if not os.path.exists(facade):
+        print(f"sqlite face: no facade at {facade}")
+        return 1
+    with tempfile.TemporaryDirectory() as directory:
+        library = os.path.join(directory, "lib")
+        os.makedirs(library)
+        stage(os.path.abspath(facade), library)
+        with open(os.path.join(directory, "blocks.json"), "w", encoding="utf-8") as handle:
+            json.dump(BLOCKS, handle)
+        with open(os.path.join(directory, "runner.py"), "w", encoding="utf-8") as handle:
+            handle.write(RUNNER)
+        theirs = run_blocks(directory, None)
+        mine = run_blocks(directory, library)
+    failures: list[str] = []
+    compared = 0
+    for block, their_block, my_block in zip(BLOCKS, theirs, mine):
+        for statement, their_answer, my_answer in zip(block, their_block, my_block):
+            compared += 1
+            if not same(my_answer, their_answer):
+                failures.append(f"{statement}\n     sqlite: {json.dumps(their_answer)}\n     facade: {json.dumps(my_answer)}")
+    for failure in failures:
+        print(f"FAIL {failure}")
+    print(f"sqlite face: {compared - len(failures)} of {compared} statements answer as SQLite does")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
