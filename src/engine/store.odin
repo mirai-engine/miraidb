@@ -44,6 +44,11 @@ Store_Options :: struct {
 	// lock, so it can run beside a writer, and it refuses to write. A reader
 	// replays the log into memory, so it never touches the writer's page files.
 	read_only: bool,
+	// repair_log opens a database whose log is damaged with committed records
+	// after the damage: the log is cut at the damage, and those records are
+	// lost. Without it such an open is refused and the log left as it is
+	// (AUDIT-16 DUR-3); `miraidb repair` is the explicit way to cut it.
+	repair_log: bool,
 	// page_frames is how many 4 KiB pages of each table file stay in the buffer
 	// pool. Zero means the default.
 	page_frames: int,
@@ -338,6 +343,11 @@ Store :: struct {
 	// the largest record it had to hold. They are diagnostics a test reads to
 	// prove the log is not loaded whole.
 	replay_records:      u64,
+	// repair_log is the open's Store_Options.repair_log; log_cut_bytes is how
+	// many bytes the replay cut off the end of the log, a torn tail or, when
+	// repairing, the damage and what followed it.
+	repair_log:          bool,
+	log_cut_bytes:       i64,
 	replay_buffer_bytes: int,
 	// stats holds what ANALYZE measured, keyed by table name, and stats_seq the
 	// sequence it was measured at. It is a planner cache: see stats.odin.
@@ -442,6 +452,7 @@ store_open :: proc(path: string, options: Store_Options) -> (^Store, Error) {
 	store.path = open_path
 	store.paged_tables = settings.paged_tables
 	store.read_only = settings.read_only
+	store.repair_log = settings.repair_log
 	store.host_access = true
 	if store.read_only {
 		if settings.create {
@@ -1249,6 +1260,7 @@ store_replay :: proc(store: ^Store) -> Error {
 		&ctx,
 		replay_visit,
 		&stats,
+		store.repair_log,
 	)
 	defer if len(last_path) > 0 do delete(last_path)
 	if read_err.kind != .None do return read_err
@@ -1259,12 +1271,17 @@ store_replay :: proc(store: ^Store) -> Error {
 	// reader never truncates: the log belongs to the writer.
 	if len(last_path) > 0 && store.log.file != nil && !store.read_only {
 		if log_file_size(store.log.file) != valid_len {
+			store.log_cut_bytes = log_file_size(store.log.file) - valid_len
 			if trunc_err := log_truncate(last_path, valid_len, store.vfs); trunc_err.kind != .None {
 				return trunc_err
 			}
 			if _, seek_err := log_file_seek_end(store.log.file); seek_err.kind != .None {
 				return error_wrap(seek_err, .Io, "cannot seek to the end of the log: %v", seek_err.message)
 			}
+			// The next append, and the undo of one that fails, start here: the
+			// size still counted the cut tail, so a failed commit's undo kept it
+			// whole and the next open replayed it (AUDIT-16 DUR-2).
+			store.log.size = valid_len
 		}
 	}
 	// The pages were rebuilt from the log, so they may now claim the sequence the
@@ -1895,15 +1912,15 @@ store_compact :: proc(store: ^Store, waiter: ^Session = nil) -> Error {
 	// The live handle must be closed before replacing the file: Windows cannot
 	// rename over an open file.
 	log_close(&store.log)
-	// The later segments and every sidecar go; segment 0 is replaced below. A
-	// segment left behind holds records the snapshot already has, which replay
-	// skips.
-	for index := 1; ; index += 1 {
+	// The later segments and every sidecar go, the last one first; segment 0 is
+	// replaced below. Removed from the first up, a crash left a hole after
+	// segment 0, the open stopped there, and the commits after it went behind a
+	// gap the next replay cut (AUDIT-16 DUR-1). From the last down, a crash
+	// leaves a run of segments the snapshot already holds, and replay accepts
+	// the jump to the first commit after it.
+	last_segment := log_last_segment_index(store.path, store.vfs)
+	for index := last_segment; index >= 1; index -= 1 {
 		segment := log_segment_path(store.path, index)
-		if !log_file_exists(store.vfs, segment) {
-			delete(segment)
-			break
-		}
 		error_drop(fs.ops.remove(fs, segment))
 		index_path := log_index_path(segment)
 		if log_file_exists(store.vfs, index_path) do error_drop(fs.ops.remove(fs, index_path))

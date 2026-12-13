@@ -467,7 +467,17 @@ log_records :: proc(log: ^Commit_Log) -> bool {
 	return log.memory_mode || log.file != nil || len(log.directory) > 0
 }
 
+// log_record_fits refuses a payload whose length the record's 32-bit field
+// cannot hold. The length was cut to its low 32 bits: replay read the record as
+// a torn tail and cut it, and a compaction that wrote one deleted the snapshot
+// after it (AUDIT-16 DUR-5).
+log_record_fits :: proc(payload: []u8) -> Error {
+	if i64(len(payload)) <= i64(max(u32)) do return ERROR_NONE
+	return errf(.Quota_Exceeded, "a commit record of %d bytes is larger than the log's 4 GiB limit", len(payload))
+}
+
 log_append :: proc(log: ^Commit_Log, commit_seq: u64, payload: []u8) -> Error {
+	if refusal := log_record_fits(payload); refusal.kind != .None do return refusal
 	record := make([]u8, LOG_RECORD_HEADER_LEN + len(payload))
 	defer delete(record)
 	put_u32_le(record[0:4], u32(len(payload)))
@@ -835,6 +845,11 @@ Log_Walk_End :: struct {
 	short:     bool,
 	first_seq: u64,
 	last_seq:  u64,
+	// damaged is a walk that stopped at a record it could not trust with a
+	// record it can trust after it: not a torn tail but damage, and cutting
+	// there would drop committed records (AUDIT-16 DUR-3).
+	damaged:   bool,
+	damage_at: i64,
 }
 
 // log_stream_at replays one log file from `start`, record by record. It holds one
@@ -849,6 +864,9 @@ log_stream_at :: proc(
 	visit: Log_Stream_Visitor,
 	stats: ^Log_Stream_Stats = nil,
 	walk: ^Log_Walk_End = nil,
+	// resume_after is the last commit a snapshot already holds: records up to it
+	// may be missing from this log, so the first one after it may follow a gap.
+	resume_after: u64 = 0,
 ) -> (valid_len: i64, base_seq: u64, err: Error) {
 	file, open_err := log_file_open(vfs, path, {.Read})
 	if open_err.kind != .None {
@@ -922,6 +940,14 @@ log_stream_at :: proc(
 			expected_seq = seq
 			first = false
 		}
+		// A compaction that stopped half way leaves the log before its snapshot,
+		// and the commits after it are appended there: the first of them follows
+		// the old records with a gap the snapshot covers. That gap was read as a
+		// torn tail, and a confirmed commit was cut at the next open
+		// (AUDIT-16 DUR-1).
+		if seq != expected_seq && resume_after > 0 && seq == resume_after + 1 && expected_seq < seq {
+			expected_seq = seq
+		}
 		if seq != expected_seq {
 			end.short = true
 			break
@@ -941,7 +967,50 @@ log_stream_at :: proc(
 	// Bytes after the last record too short to hold a record header are a
 	// torn tail as well.
 	if !end.short && valid_len < size && pos + LOG_RECORD_HEADER_LEN > size do end.short = true
+	// A torn tail is the end of the file: a crash leaves its last append half
+	// written. A record the walk can trust after the one it stopped at means the
+	// stop is damage, which the caller refuses instead of cutting.
+	if end.short && checksum_id == u32(Checksum.CRC32C) && valid_len < size {
+		if found := log_trusted_record_after(file, valid_len, size, end.last_seq != 0 ? end.last_seq : base_seq); found {
+			end.damaged = true
+			end.damage_at = valid_len
+		}
+	}
 	return valid_len, base_seq, ERROR_NONE
+}
+
+// log_trusted_record_after looks for a record past `from` that the walk would
+// have trusted: a length that fits, a later sequence than `after_seq` and a
+// matching CRC32C. It reads the rest of the file once, and runs only when a walk
+// stopped short.
+@(private)
+log_trusted_record_after :: proc(file: ^Log_File, from, size: i64, after_seq: u64) -> bool {
+	if size - from <= LOG_RECORD_HEADER_LEN do return false
+	if _, seek_err := log_file_seek(file, from); seek_err.kind != .None {
+		error_free(&seek_err)
+		return false
+	}
+	rest := make([]u8, int(size - from))
+	defer delete(rest)
+	got, read_err := log_stream_read(file, rest)
+	if read_err.kind != .None {
+		error_free(&read_err)
+		return false
+	}
+	rest = rest[:got]
+	// The record the walk stopped at starts at 0; a trusted one starts after it.
+	// Every record carries a payload, and the CRC32C of an empty one is 0: the
+	// zeros of a half written record read as one. Its sequence is close after the
+	// last trusted one, as the damage covers at most a few commits.
+	for at := 1; at + LOG_RECORD_HEADER_LEN <= len(rest); at += 1 {
+		length := int(get_u32_le(rest[at:at + 4]))
+		if length == 0 || length > len(rest) - at - LOG_RECORD_HEADER_LEN do continue
+		seq := get_u64_le(rest[at + 8:at + 16])
+		if seq <= after_seq || seq - after_seq > 1 << 20 do continue
+		payload := rest[at + LOG_RECORD_HEADER_LEN:at + LOG_RECORD_HEADER_LEN + length]
+		if crc32c(payload) == get_u32_le(rest[at + 4:at + 8]) do return true
+	}
+	return false
 }
 
 // Log_Read_Ctx collects the whole log, for the callers that need the records
@@ -970,6 +1039,8 @@ log_stream_segments :: proc(
 	ctx: rawptr,
 	visit: Log_Stream_Visitor,
 	stats: ^Log_Stream_Stats = nil,
+	// repair cuts the last segment at damage instead of refusing it.
+	repair := false,
 ) -> (valid_len: i64, last_path: string, err: Error) {
 	count := log_last_segment_index(db_path, vfs) + 1
 	paths := make([]string, count)
@@ -998,8 +1069,14 @@ log_stream_segments :: proc(
 			}
 		}
 		walk: Log_Walk_End
-		segment_valid, segment_base, segment_err := log_stream_at(vfs, paths[i], start, ctx, visit, stats, &walk)
+		segment_valid, segment_base, segment_err := log_stream_at(vfs, paths[i], start, ctx, visit, stats, &walk, min_seq)
 		if segment_err.kind != .None do return 0, "", segment_err
+		// Damage with committed records after it is refused, and the file left
+		// as it is: truncating there dropped every later commit without a word.
+		// Repairing it is a decision for whoever opens it (AUDIT-16 DUR-3).
+		if walk.damaged && !(repair && i == count - 1) {
+			return 0, "", errf(.Corrupt_Log, "%s is damaged at offset %d, and committed records follow it: the log was left as it is", paths[i], walk.damage_at)
+		}
 		// Only the last segment may end at a record it cannot trust: that is
 		// where a crash left a commit half written. Anywhere else the records
 		// after the damage were committed, and applying the next segment on top
@@ -1060,6 +1137,7 @@ log_truncate :: proc(path: string, size: i64, vfs: ^Vfs = nil) -> Error {
 // log_write_snapshot replaces a log with a single compacted record. The caller
 // renames the result over the live file once it is durable.
 log_write_snapshot :: proc(path: string, base_seq: u64, seq: u64, payload: []u8, vfs: ^Vfs = nil) -> Error {
+	if refusal := log_record_fits(payload); refusal.kind != .None do return refusal
 	file, open_err := log_file_open(vfs, path, {.Read, .Write, .Create, .Trunc})
 	if open_err.kind != .None {
 		return error_wrap(open_err, .Io, "cannot create %s: %v", path, open_err.message)

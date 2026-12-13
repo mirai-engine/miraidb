@@ -36,6 +36,7 @@ Usage:
   miraidb check <database>                  replay the commit log and report
   miraidb compact <database>                snapshot and rewrite the log as one record
   miraidb snapshot <database>               write <database>/snapshot
+  miraidb repair <database>                 cut a damaged log at the damage (loses what follows)
 
 Options:
   --no-sync                                 do not fsync every commit (faster, less safe)
@@ -486,6 +487,19 @@ main :: proc() {
 		defer db.store_close(store)
 		if compact_err := db.store_compact(store); !db.error_ok(compact_err) do fail(compact_err)
 		fmt.printfln("compacted %s (commit sequence %d)", arguments[0], store.commit_seq)
+	case "repair":
+		// A log damaged with committed records after the damage is refused at
+		// open, and left as it is (AUDIT-16 DUR-3). Repairing cuts it at the
+		// damage: the records after it are lost, which is why it is asked for.
+		if len(arguments) < 1 do usage_error("repair needs a database path")
+		store, err := db.store_open(arguments[0], {persistent = true, create = false, durable = true, durability = durability, repair_log = true})
+		if !db.error_ok(err) do fail(err)
+		defer db.store_close(store)
+		if store.log_cut_bytes > 0 {
+			fmt.printfln("repaired %s: cut %d bytes off the end of its log (commit sequence %d)", arguments[0], store.log_cut_bytes, store.commit_seq)
+		} else {
+			fmt.printfln("%s needed no repair (commit sequence %d)", arguments[0], store.commit_seq)
+		}
 	case "snapshot":
 		if len(arguments) < 1 do usage_error("snapshot needs a database path")
 		store, err := open_database(arguments[0], persistent, durable, durability)
