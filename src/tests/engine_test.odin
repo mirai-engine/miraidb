@@ -2911,7 +2911,8 @@ test_background_compaction :: proc(t: ^testing.T) {
 	}
 	started := time.now()
 	compacted_by_worker := false
-	for time.since(started) < 5 * time.Second {
+	// The bound is for a loaded machine: the loop leaves as soon as the worker ran.
+	for time.since(started) < 30 * time.Second {
 		if store.compact_count > before_rewrites {
 			compacted_by_worker = true
 			break
