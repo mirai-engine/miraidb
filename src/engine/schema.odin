@@ -896,7 +896,7 @@ sqlite_text_number :: proc(text: string) -> (Value, bool) {
 		}
 	}
 	if integer {
-		if i, ok := strconv.parse_i64(trimmed); ok do return value_int(i), true
+		if i, ok := parse_i64_decimal(trimmed); ok do return value_int(i), true
 	}
 	// A real needs a digit, and nothing that is not part of a number.
 	has_digit := false
@@ -910,9 +910,11 @@ sqlite_text_number :: proc(text: string) -> (Value, bool) {
 		}
 	}
 	if !has_digit do return {}, false
-	f, ok := strconv.parse_f64(trimmed)
-	if !ok do return {}, false
-	return value_float(f), true
+	// The whole text must be one number; past the range of a double it is
+	// infinity, as SQLite reads '1e400'.
+	number, _ := sqlite_numeric_prefix(trimmed)
+	if len(number) != len(trimmed) do return {}, false
+	return value_float(sqlite_text_to_real(number)), true
 }
 
 // affinity_integral turns a real that is exactly an integer into one.

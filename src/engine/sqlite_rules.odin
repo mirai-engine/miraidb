@@ -118,6 +118,33 @@ sqlite_numeric_prefix :: proc(text: string) -> (number: string, integer: bool) {
 	return text[start:at], integer
 }
 
+// parse_i64_decimal reads a whole text as a decimal integer: an optional sign
+// and digits, nothing else, and false when it does not fit in 64 bits.
+// strconv.parse_i64 takes `0x` and `_` and wraps past the range.
+parse_i64_decimal :: proc(text: string) -> (i64, bool) {
+	at := 0
+	negative := false
+	if at < len(text) && (text[at] == '+' || text[at] == '-') {
+		negative = text[at] == '-'
+		at += 1
+	}
+	if at == len(text) do return 0, false
+	magnitude: u64 = 0
+	for ; at < len(text); at += 1 {
+		c := text[at]
+		if c < '0' || c > '9' do return 0, false
+		digit := u64(c - '0')
+		if magnitude > (max(u64) - digit) / 10 do return 0, false
+		magnitude = magnitude * 10 + digit
+	}
+	if negative {
+		if magnitude > u64(max(i64)) + 1 do return 0, false
+		return i64(0 - magnitude), true
+	}
+	if magnitude > u64(max(i64)) do return 0, false
+	return i64(magnitude), true
+}
+
 // sqlite_text_to_int is CAST(text AS INTEGER): the longest integer prefix,
 // clamped; a text without one is 0.
 sqlite_text_to_int :: proc(text: string) -> i64 {
@@ -239,7 +266,7 @@ sqlite_cast :: proc(v: Value, type_name: string) -> Value {
 	number, integer := sqlite_numeric_prefix(text_of(v))
 	if len(number) == 0 do return value_int(0)
 	if integer {
-		if parsed, ok := strconv.parse_i64(number); ok do return value_int(parsed)
+		if parsed, ok := parse_i64_decimal(number); ok do return value_int(parsed)
 	}
 	real := sqlite_text_to_real(number)
 	if real == math.trunc(real) && math.abs(real) < 9.2e18 do return value_int(i64(real))

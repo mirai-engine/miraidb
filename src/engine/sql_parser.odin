@@ -3375,7 +3375,15 @@ parse_unary_node :: proc(p: ^Parser) -> ^Expr {
 		p_advance(p)
 		if !p_nest(p) do return nil
 		defer p_unnest(p)
-		return expr_unary(p, op, parse_unary(p))
+		operand := parse_unary(p)
+		// -9223372036854775808 is the smallest integer, not the negation of a
+		// number past the largest one (which SQLite reads as a real).
+		if op == .Neg && operand != nil {
+			if literal, is_literal := operand^.(Literal_Expr); is_literal && literal.value.kind == .Uint && literal.value.u == u64(max(i64)) + 1 {
+				return expr_literal(p, value_int(min(i64)))
+			}
+		}
+		return expr_unary(p, op, operand)
 	}
 	expr := parse_primary(p)
 	// `x[i]` is PostgreSQL's array element, one-based as in PostgreSQL. It binds

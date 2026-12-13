@@ -33,6 +33,11 @@ eval_expr :: proc(ctx: ^Eval_Ctx, expr: ^Expr) -> (Value, Error) {
 	// below writes through it.
 	switch &e in expr^ {
 	case Literal_Expr:
+		// SQLite has no integer past 64 bits: such a literal is a real.
+		if (e.value.kind == .Uint || e.value.kind == .Uint128 || e.value.kind == .Int128) && sqlite_rules_on() {
+			f, _ := value_to_f64(e.value)
+			return value_float(f), ERROR_NONE
+		}
 		return e.value, ERROR_NONE
 	case Column_Expr:
 		// A column the grouping set leaves out is NULL in its row, which is what
