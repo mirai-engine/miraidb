@@ -201,8 +201,18 @@ window_fill :: proc(
 				if parsed, ok := value_to_i64(value); ok && parsed > 0 do buckets = parsed
 			}
 		}
+		// Each bucket holds n / buckets rows and the first n % buckets one more,
+		// as SQL says: two rows in four buckets are 1 and 2, not 1 and 3.
+		size := i64(len(indexes)) / buckets
+		larger := i64(len(indexes)) % buckets
 		for index, j in indexes {
-			bucket := i64(j) * buckets / i64(len(indexes)) + 1
+			row := i64(j)
+			bucket: i64
+			if row < larger * (size + 1) {
+				bucket = row / (size + 1) + 1
+			} else {
+				bucket = larger + (row - larger * (size + 1)) / size + 1
+			}
 			assign(rows, index, position, value_int(bucket))
 		}
 		return ERROR_NONE
@@ -246,7 +256,13 @@ window_fill :: proc(
 				if value := arg_of(cells, index, cell_index, 1); value.kind != .Null {
 					if parsed, ok := value_to_i64(value); ok do wanted = parsed
 				}
-				if wanted < 1 || wanted > i64(len(indexes)) do continue
+				// The default frame ends at the current row's last peer when the
+				// window is ordered: the second row is not there yet for the first.
+				last := running ? peer_end(order_keys, j) : len(indexes) - 1
+				if wanted < 1 || wanted > i64(last + 1) {
+					assign(rows, index, position, value_null())
+					continue
+				}
 				target = int(wanted - 1)
 			}
 			assign(rows, index, position, arg_of(cells, indexes[target], cell_index, 0))

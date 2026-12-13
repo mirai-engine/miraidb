@@ -170,6 +170,19 @@ BLOCKS: list[list[str]] = [
     [
         "SELECT round(1234.5678, -2), round(9.95, 1), round(2.5), round(-2.5), round(0.125, 2), round(1.005, 2), round('2.5'), round(5, 1), typeof(round(5)), round(1e300, 2), round(3.14159, 40), round(2.675, 2), round(-0.4)",
     ],
+    # ntile's buckets and nth_value's default frame (S-12).
+    [
+        "CREATE TABLE w(id INTEGER PRIMARY KEY, g TEXT, v INTEGER)",
+        "INSERT INTO w(g, v) VALUES ('a', 1), ('a', 2), ('b', 2), ('b', 3), ('b', NULL)",
+        "SELECT id, ntile(4) OVER (PARTITION BY g ORDER BY id) FROM w ORDER BY id",
+        "SELECT id, ntile(2) OVER (ORDER BY id) FROM w ORDER BY id",
+        "SELECT id, ntile(3) OVER (ORDER BY id) FROM w ORDER BY id",
+        "SELECT id, ntile(7) OVER () FROM w ORDER BY id",
+        "SELECT id, nth_value(v, 2) OVER (PARTITION BY g ORDER BY id) FROM w ORDER BY id",
+        "SELECT id, nth_value(v, 2) OVER (ORDER BY id) FROM w ORDER BY id",
+        "SELECT id, nth_value(v, 2) OVER (ORDER BY v) FROM w ORDER BY id",
+        "SELECT id, nth_value(v, 2) OVER (PARTITION BY g) FROM w ORDER BY id",
+    ],
 ]
 
 RUNNER = r'''
