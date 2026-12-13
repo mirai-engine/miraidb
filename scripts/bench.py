@@ -235,16 +235,20 @@ def compare(payload: dict, current: dict, strict_time: bool) -> int:
     print(f"machine: {payload.get('machine', {}).get('platform', 'unknown')}")
     # Bytes per row is a property of the format, so it is a promise and a gate.
     check("bytes per row", current["bytes_per_row"], baseline["bytes_per_row"], True, BYTES_TOLERANCE, True)
+    # Time is a gate too: by TIME_TOLERANCE when asked to be strict, else only
+    # past TIME_CATASTROPHE, which a loaded machine does not reach. It only ever
+    # warned, so a time could fall any distance and the gate passed (AUDIT-16
+    # QA-7).
     time_factor = TIME_TOLERANCE if strict_time else TIME_CATASTROPHE
-    check("insert per second", current["insert_per_s"], baseline["insert_per_s"], False, time_factor, strict_time)
-    check("read us per tx", current["read_us_per_tx"], baseline["read_us_per_tx"], True, time_factor, strict_time)
+    check("insert per second", current["insert_per_s"], baseline["insert_per_s"], False, time_factor, True)
+    check("read us per tx", current["read_us_per_tx"], baseline["read_us_per_tx"], True, time_factor, True)
     check(
         "first read us",
         current.get("first_read_us", 0),
         baseline.get("first_read_us", 0),
         True,
         time_factor,
-        strict_time,
+        True,
     )
     check(
         "commit w/ reader us",
@@ -252,9 +256,9 @@ def compare(payload: dict, current: dict, strict_time: bool) -> int:
         baseline.get("commit_with_reader_us", 0),
         True,
         time_factor,
-        strict_time,
+        True,
     )
-    check("compact seconds", current["compact_seconds"], baseline["compact_seconds"], True, time_factor, strict_time)
+    check("compact seconds", current["compact_seconds"], baseline["compact_seconds"], True, time_factor, True)
     return failures
 
 

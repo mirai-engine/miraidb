@@ -158,6 +158,7 @@ def main() -> int:
     parser.add_argument("--odin", default=os.environ.get("ODIN", "odin"))
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--record", action="store_true", help="write today's numbers as the baseline")
+    parser.add_argument("--accept-slower", action="store_true", help="with --record, also record workloads measured slower")
     parser.add_argument("--require-target", action="store_true", help="fail while a workload is slower than the reference")
     parser.add_argument("--self-test", action="store_true", help="check the rules on made-up numbers and exit")
     args = parser.parse_args()
@@ -222,7 +223,18 @@ def main() -> int:
           f"{len(fell_back)} fell back behind the reference")
     if args.record:
         baseline["reached"] = reached_after_record(now, baseline)
-        baseline["engine_ns"] = {name: round(value) for name, value in sorted(now.items())}
+        # A record only tightens: a workload measured slower keeps the figure it
+        # had, unless the run says the slower one is meant (--accept-slower). A
+        # record taken on a slow afternoon loosened every workload at once
+        # (AUDIT-16 QA-8).
+        recorded = {}
+        for name, value in sorted(now.items()):
+            before = engine.get(name)
+            recorded[name] = round(value) if before is None or value < before or args.accept_slower else round(before)
+        loosened = [name for name in now if engine.get(name) and now[name] > engine[name]]
+        if loosened and not args.accept_slower:
+            print(f"parity: kept the baseline of {len(loosened)} workload(s) measured slower (pass --accept-slower to record them)")
+        baseline["engine_ns"] = recorded
         with open(BASELINE, "w", encoding="utf-8", newline="\n") as out:
             json.dump(baseline, out, indent=2)
             out.write("\n")
