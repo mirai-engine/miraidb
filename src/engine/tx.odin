@@ -3326,6 +3326,17 @@ tx_prepare :: proc(tx: ^Tx) -> (^Prepared_Tx, Error) {
 		if temp[i] do continue
 		append(&logged, op)
 	}
+	// The next transaction stages its new rows after this one's: it begins
+	// once this one lets the writer go, before the group applies these rows,
+	// and took the same row ids, which the group then refused as taken
+	// (DE-46). The ids a group never commits are skipped, as a rolled-back
+	// insert's are.
+	for name, writes in tx.state.writes {
+		table := tx.store.tables[name] or_else nil
+		if table == nil do continue
+		table.next_row_id = max(table.next_row_id, writes.next_row_id)
+		table.next_sequence = max(table.next_sequence, writes.next_sequence)
+	}
 	stable := commit_changes_make(ops, temp)
 	payload := tx_encode_ops(logged[:])
 	delete(logged)

@@ -79,3 +79,53 @@ test_a_transaction_with_an_attached_write_is_not_prepared :: proc(t: ^testing.T)
 	testing.expect_value(t, prepare_err.kind, db.Error_Kind.Sql_Unsupported)
 	db.error_free(&prepare_err)
 }
+
+// paths_prepare stages `sql` in a write transaction of its own and prepares it.
+@(private = "file")
+paths_prepare :: proc(t: ^testing.T, store: ^db.Store, sql: string, loc := #caller_location) -> ^db.Prepared_Tx {
+	tx := db.tx_begin_write(store)
+	result, err := db.sql_execute_in_tx(tx, sql)
+	db.sql_result_destroy(&result)
+	if !testing.expectf(t, db.error_ok(err), "%s: %s", sql, err.message, loc = loc) {
+		db.error_free(&err)
+		db.tx_rollback(tx)
+		return nil
+	}
+	prepared, prepare_err := db.tx_prepare(tx)
+	testing.expectf(t, db.error_ok(prepare_err), "prepare %s: %s", sql, prepare_err.message, loc = loc)
+	db.error_free(&prepare_err)
+	return prepared
+}
+
+@(private = "file")
+paths_store_count :: proc(store: ^db.Store, sql: string) -> i64 {
+	result, err := db.sql_execute(store, sql)
+	defer db.error_free(&err)
+	defer db.sql_result_destroy(&result)
+	if !db.error_ok(err) || len(result.rows) == 0 do return -1
+	return result.rows[0][0].i
+}
+
+// Two prepared transactions that insert into the same table commit together:
+// the second staged its rows under the row ids the first took, and the group
+// refused them as taken (DE-46).
+@(test)
+test_a_group_of_two_inserts_into_one_table_commits :: proc(t: ^testing.T) {
+	store, err := db.store_open("", {persistent = false})
+	if !testing.expectf(t, db.error_ok(err), "open: %s", err.message) do return
+	defer db.store_close(store)
+	run_done(t, store, "CREATE TABLE t (v INT)")
+	run_done(t, store, "CREATE TABLE s (id INTEGER PRIMARY KEY AUTOINCREMENT, v INT)")
+	first := paths_prepare(t, store, "INSERT INTO t VALUES (1), (2)")
+	second := paths_prepare(t, store, "INSERT INTO t VALUES (3)")
+	third := paths_prepare(t, store, "INSERT INTO s (v) VALUES (1)")
+	fourth := paths_prepare(t, store, "INSERT INTO s (v) VALUES (2)")
+	defer for prepared in ([]^db.Prepared_Tx{first, second, third, fourth}) do db.prepared_destroy(prepared)
+	if first == nil || second == nil || third == nil || fourth == nil do return
+	written, commit_err := db.store_commit_prepared(store, []^db.Prepared_Tx{first, second, third, fourth})
+	defer db.error_free(&commit_err)
+	testing.expectf(t, db.error_ok(commit_err), "group commit: %s", commit_err.message)
+	testing.expect_value(t, written, 4)
+	testing.expect_value(t, paths_store_count(store, "SELECT count(DISTINCT rowid) FROM t"), i64(3))
+	testing.expect_value(t, paths_store_count(store, "SELECT count(DISTINCT id) FROM s"), i64(2))
+}
