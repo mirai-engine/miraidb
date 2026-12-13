@@ -42,6 +42,11 @@ Subscription_Update :: struct {
 	table:           string,
 	inserts:         [][]Value,
 	deletes:         [][]Value,
+	// closed says the subscription ended, for `reason`: its subscriber may no
+	// longer read one of its tables, or a row policy on one changed (DE-54).
+	// It carries no rows, and no update for the subscription follows.
+	closed:          bool,
+	reason:          string,
 }
 
 Subscription_Query :: struct {
@@ -2486,6 +2491,65 @@ host_table_changes :: proc(tables: []Table_Changes, name: string) -> (Table_Chan
 	return {}, false
 }
 
+// Host_Closing is a subscription a commit closes, and why.
+@(private)
+Host_Closing :: struct {
+	id:     u64,
+	reason: string,
+}
+
+// host_access_changes says whether a commit changed the grants, the roles or
+// the owners, and lists the tables whose row policies it changed (a policy's
+// table before and after the change).
+@(private)
+host_access_changes :: proc(tables: []Table_Changes) -> (grants: bool, policy_tables: [dynamic]string) {
+	policy_tables = make([dynamic]string)
+	for table in tables {
+		if strings.equal_fold(table.name, GRANT_TABLE) || strings.equal_fold(table.name, ROLE_TABLE) || strings.equal_fold(table.name, OWNER_TABLE) {
+			grants = true
+			continue
+		}
+		if !strings.equal_fold(table.name, POLICY_TABLE) do continue
+		for op, k in table.ops {
+			// _policy is (name, table_name, using_sql, check_sql).
+			if len(op.values) > 1 && op.values[1].kind == .String do append(&policy_tables, op.values[1].s)
+			if k < len(table.old) && len(table.old[k]) > 1 && table.old[k][1].kind == .String do append(&policy_tables, table.old[k][1].s)
+		}
+	}
+	return
+}
+
+// host_subscription_lost says whether a subscription may no longer be served
+// as it was: its subscriber (the session host_session answers, a client when
+// the subscription has an owner) may not select
+// one of the tables it reads, or a row policy on one of them changed. The
+// reason is the caller's to delete.
+@(private)
+host_subscription_lost :: proc(host: ^Host, subscription: ^Subscription, grants_changed: bool, policy_tables: []string) -> (reason: string, lost: bool) {
+	check :: proc(host: ^Host, client: bool, name: string, grants_changed: bool, policy_tables: []string) -> (string, bool) {
+		for changed in policy_tables {
+			if strings.equal_fold(changed, name) do return strings.concatenate({"the row policy of ", name, " changed"}), true
+		}
+		if !grants_changed do return "", false
+		tx := tx_begin_read_in(host_session(host))
+		defer tx_rollback(tx)
+		allowed, err := permission_allows_as(tx, name, "select", client)
+		if err.kind != .None {
+			error_free(&err)
+			allowed = false
+		}
+		if allowed do return "", false
+		return strings.concatenate({"the current identity may not select ", name}), true
+	}
+	for entry in subscription.queries {
+		if why, gone := check(host, subscription.owner != 0, entry.table, grants_changed, policy_tables); gone do return why, true
+		for joined in entry.join_tables {
+			if why, gone := check(host, subscription.owner != 0, joined, grants_changed, policy_tables); gone do return why, true
+		}
+	}
+	return "", false
+}
+
 // host_on_commit refreshes every query whose tables changed and publishes one
 // delta per query.
 host_on_commit :: proc(ctx: rawptr, store: ^Store, changes: ^Commit_Changes) {
@@ -2501,6 +2565,14 @@ host_on_commit :: proc(ctx: rawptr, store: ^Store, changes: ^Commit_Changes) {
 	// subscriber's connection may hold a transaction of its own.
 	committer := host.session
 	defer host.session = committer
+	// A commit that changed who may read what is checked against every
+	// subscription first: one whose subscriber lost a table, or whose table's
+	// row policy changed, is closed instead of updated. It kept receiving the
+	// rows its grant no longer allowed (AUDIT-16 DE-54).
+	grants_changed, policy_tables := host_access_changes(tables)
+	defer delete(policy_tables)
+	closing := make([dynamic]Host_Closing)
+	defer delete(closing)
 	for subscription in host.subscriptions {
 		reader: Session
 		session_init(&reader, store)
@@ -2516,6 +2588,12 @@ host_on_commit :: proc(ctx: rawptr, store: ^Store, changes: ^Commit_Changes) {
 		reader.identity = subscriber.identity
 		reader.owner = subscriber.owner
 		host.session = &reader
+		if grants_changed || len(policy_tables) > 0 {
+			if reason, lost := host_subscription_lost(host, subscription, grants_changed, policy_tables[:]); lost {
+				append(&closing, Host_Closing{id = subscription.id, reason = reason})
+				continue
+			}
+		}
 		for &entry, i in subscription.queries {
 			own, changed := host_table_changes(tables, entry.table)
 			for joined in entry.join_tables {
@@ -2605,6 +2683,15 @@ host_on_commit :: proc(ctx: rawptr, store: ^Store, changes: ^Commit_Changes) {
 			delete(inserts)
 			delete(deletes)
 		}
+	}
+	host.session = committer
+	for closed in closing {
+		if host.on_update != nil {
+			update := Subscription_Update{subscription_id = closed.id, closed = true, reason = closed.reason}
+			host.on_update(host.on_update_ctx, &update)
+		}
+		host_unsubscribe(host, closed.id)
+		delete(closed.reason)
 	}
 }
 

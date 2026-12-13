@@ -425,7 +425,7 @@ server_on_update :: proc(ctx: rawptr, update: ^db.Subscription_Update) {
 		_ = net.shutdown(connection.socket, .Both)
 		return
 	}
-	message := db.wire_encode_delta(update)
+	message := update.closed ? db.wire_encode_subscription_closed(update) : db.wire_encode_delta(update)
 	defer delete(message)
 	framed := db.ws_frame(message)
 	defer delete(framed)

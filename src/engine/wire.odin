@@ -11,6 +11,7 @@ import "core:mem"
 //   QUERY              SNAPSHOT (subscription id and one row list per query)
 //   SUBSCRIBE          DELTA (pushed per changed query)
 //   UNSUBSCRIBE        ERROR
+//                      SUBSCRIPTION_CLOSED (pushed when a subscription ends)
 //
 // Every result carries the store's commit sequence, so a client can confirm the
 // read (F10).
@@ -25,6 +26,12 @@ WIRE_RESULT :: u32(10)
 WIRE_SNAPSHOT :: u32(11)
 WIRE_DELTA :: u32(12)
 WIRE_ERROR :: u32(13)
+// WIRE_SUBSCRIPTION_CLOSED is pushed when the server ends a subscription: its
+// subscriber may no longer read one of its tables, or a row policy on one
+// changed (DE-54). Fields: the subscription id (u64) and the reason (string).
+// No delta for that subscription follows; the connection and its other
+// subscriptions stay.
+WIRE_SUBSCRIPTION_CLOSED :: u32(14)
 
 // --- Encoding --------------------------------------------------------------
 
@@ -139,6 +146,16 @@ wire_encode_delta :: proc(update: ^Subscription_Update) -> []u8 {
 	bw_write_string(&w, update.table)
 	wire_write_rows(&w, update.inserts)
 	wire_write_rows(&w, update.deletes)
+	return wire_finish(&w)
+}
+
+// wire_encode_subscription_closed tells a subscriber its subscription ended.
+wire_encode_subscription_closed :: proc(update: ^Subscription_Update) -> []u8 {
+	w: Byte_Writer
+	bw_init(&w)
+	bw_write_u32(&w, WIRE_SUBSCRIPTION_CLOSED)
+	bw_write_u64(&w, update.subscription_id)
+	bw_write_string(&w, update.reason)
 	return wire_finish(&w)
 }
 

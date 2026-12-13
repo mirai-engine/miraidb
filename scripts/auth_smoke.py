@@ -35,8 +35,10 @@ import time
 
 from binpath import binary_path
 from broker_smoke import (
+    WIRE_DELTA,
     WIRE_ERROR,
     WIRE_RESULT,
+    WIRE_SNAPSHOT,
     decode,
     encode_string,
     free_port,
@@ -44,6 +46,7 @@ from broker_smoke import (
     read_pg_message,
     scram_login,
     send_pg_message,
+    subscribe_message,
     wait_healthy,
     ws_read_frames,
     ws_send,
@@ -52,6 +55,7 @@ from broker_smoke import (
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SERVER = binary_path("miraidb-server")
 WIRE_AUTH = 5
+WIRE_SUBSCRIPTION_CLOSED = 14
 ANA = "a1" * 32
 
 
@@ -465,6 +469,45 @@ def main() -> int:
                 break
         drip.close()
         check("HTTP: a client that drips its request is cut off at the deadline", cut_after is not None and cut_after < 2.0, cut_after)
+    finally:
+        stop(server)
+
+    # --- A revoked grant closes an open subscription (AUDIT-16 DE-54). ------
+    # It kept receiving the rows its grant no longer allowed. The server ends
+    # that subscription with SUBSCRIPTION_CLOSED; the connection and its other
+    # subscription stay. --allow-host lets a connection REVOKE, as the host.
+    database = "_auth_tmp/revoke"
+    shutil.rmtree(os.path.join(work, "revoke"), ignore_errors=True)
+    port = free_port()
+    server = start(database, port, "--allow-host")
+    try:
+        check("the revoke server starts", wait_healthy(port, server))
+        for statement in ("CREATE TABLE board (v TEXT)", "CREATE TABLE open_board (v TEXT)",
+                          "GRANT member TO '*'", "GRANT all ON board TO member", "GRANT all ON open_board TO member"):
+            status, result = http_query(port, statement)
+            check(f"revoke setup: {statement}", status == 200 and isinstance(result, dict), result)
+        connection, status_line, pending = ws_connect(port)
+        check("revoke: the subscriber's WebSocket opens", b"101" in status_line, status_line)
+        kind, data, pending = ws_ask(connection, pending, subscribe_message("SELECT v FROM board"))
+        board_id = struct.unpack_from("<Q", data, 4)[0] if kind == WIRE_SNAPSHOT else None
+        kind, data, pending = ws_ask(connection, pending, subscribe_message("SELECT v FROM open_board"))
+        open_id = struct.unpack_from("<Q", data, 4)[0] if kind == WIRE_SNAPSHOT else None
+        check("revoke: both subscriptions open", board_id is not None and open_id is not None, kind)
+        status, result = http_query(port, "REVOKE all ON board FROM member")
+        check("revoke: the grant is revoked", status == 200 and isinstance(result, dict), result)
+        frames, pending = ws_read_frames(connection, pending, 1)
+        data = frames[0][1]
+        kind = struct.unpack_from("<I", data, 0)[0]
+        closed_id = struct.unpack_from("<Q", data, 4)[0] if kind == WIRE_SUBSCRIPTION_CLOSED else None
+        check("revoke: the subscription over the revoked table is closed",
+              kind == WIRE_SUBSCRIPTION_CLOSED and closed_id == board_id and b"board" in data, (kind, closed_id, board_id))
+        status, result = http_query(port, "INSERT INTO open_board VALUES ('still served')")
+        frames, pending = ws_read_frames(connection, pending, 1)
+        data = frames[0][1]
+        kind = struct.unpack_from("<I", data, 0)[0]
+        check("revoke: the other subscription still receives its delta",
+              kind == WIRE_DELTA and struct.unpack_from("<Q", data, 4)[0] == open_id, kind)
+        connection.close()
     finally:
         stop(server)
 

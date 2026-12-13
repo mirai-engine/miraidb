@@ -123,6 +123,13 @@ of its own (AUDIT-14 Z-2 to Z-4).
 **A subscription reads as its subscriber.** A change is re-read for each
 subscription with the identity that made the subscription, whoever committed
 it, so a row policy filters every delta as it filters the snapshot (Z-1).
+A commit that changes who may read what (a grant, a role, a table's owner or
+its row policy) ends the subscriptions it affects: one whose subscriber may no
+longer select a table it reads, or one over a table whose row policy changed,
+receives `SUBSCRIPTION_CLOSED` (message 14, with its id and the reason) and no
+more deltas; the connection and its other subscriptions stay. Before, an open
+subscription kept receiving the rows a revoked grant no longer allowed
+(AUDIT-16 DE-54). A client that may still read subscribes again.
 
 ## What is not defended
 

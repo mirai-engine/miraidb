@@ -255,3 +255,84 @@ test_select_is_granted :: proc(t: ^testing.T) {
 	c.store.host_access = false
 	testing.expect_value(t, count_in(t, c.luis, "SELECT count(*) FROM secret"), i64(1))
 }
+
+@(private = "file")
+Closures :: struct {
+	ids:     [dynamic]u64,
+	reasons: [dynamic]string,
+	deltas:  int,
+}
+
+@(private = "file")
+capture_closures :: proc(ctx: rawptr, update: ^db.Subscription_Update) {
+	closures := (^Closures)(ctx)
+	if update.closed {
+		append(&closures.ids, update.subscription_id)
+		append(&closures.reasons, strings.clone(update.reason))
+	} else {
+		closures.deltas += 1
+	}
+}
+
+// DE-54: a subscription whose subscriber loses a table it reads, by a revoked
+// grant or a changed row policy, is closed instead of updated; it kept
+// receiving the rows the grant no longer allowed. A subscription the change
+// does not touch stays and keeps its deltas.
+@(test)
+test_a_revoked_grant_closes_an_open_subscription :: proc(t: ^testing.T) {
+	c, ok := two_clients(t)
+	if !ok do return
+	defer two_clients_close(&c)
+	host := &c.store.default_session
+	c.store.host_access = true
+	run_in(t, host, "CREATE TABLE open_board (id INTEGER PRIMARY KEY, body TEXT)")
+	run_in(t, host, "GRANT member TO '*'")
+	run_in(t, host, "GRANT select ON note TO member")
+	run_in(t, host, "GRANT select ON open_board TO member")
+	// The host's own writes ask the grants too.
+	run_in(t, host, "GRANT insert ON note TO member")
+	run_in(t, host, "GRANT insert ON open_board TO member")
+	c.store.host_access = false
+	closures: Closures
+	defer {
+		for reason in closures.reasons do delete(reason)
+		delete(closures.reasons)
+		delete(closures.ids)
+	}
+	c.host.on_update = capture_closures
+	c.host.on_update_ctx = &closures
+
+	c.host.session = c.ana
+	note_id, note_snapshot, note_err := db.host_subscribe_many_owned(c.host, []string{"SELECT body FROM note"}, 1)
+	defer db.host_snapshot_destroy(note_snapshot)
+	board_id, board_snapshot, board_err := db.host_subscribe_many_owned(c.host, []string{"SELECT body FROM open_board"}, 1)
+	defer db.host_snapshot_destroy(board_snapshot)
+	c.host.session = nil
+	if !testing.expectf(t, note_err.kind == .None && board_err.kind == .None, "subscribe: %s %s", note_err.message, board_err.message) do return
+
+	// The grant on note goes: Ana's subscription to it ends, the other stays.
+	c.store.host_access = true
+	run_in(t, host, "REVOKE select ON note FROM member")
+	run_in(t, host, fmt.tprintf("INSERT INTO note (owner, body) VALUES ('%s', 'after the revoke')", ANA))
+	run_in(t, host, "INSERT INTO open_board (body) VALUES ('still served')")
+	c.store.host_access = false
+	testing.expect_value(t, len(closures.ids), 1)
+	if len(closures.ids) == 1 {
+		testing.expect_value(t, closures.ids[0], note_id)
+		testing.expectf(t, strings.contains(closures.reasons[0], "note"), "the reason names the table: %s", closures.reasons[0])
+	}
+	testing.expect_value(t, db.host_subscription_owner(c.host, note_id), u64(0))
+	testing.expect_value(t, db.host_subscription_owner(c.host, board_id), u64(1))
+	testing.expect(t, closures.deltas >= 1, "the subscription the revoke did not touch still gets its delta")
+
+	// A changed row policy closes the subscriptions over its table too.
+	c.host.session = c.ana
+	_, again_snapshot, again_err := db.host_subscribe_many_owned(c.host, []string{"SELECT body FROM open_board"}, 1)
+	defer db.host_snapshot_destroy(again_snapshot)
+	c.host.session = nil
+	testing.expectf(t, again_err.kind == .None, "subscribe: %s", again_err.message)
+	c.store.host_access = true
+	run_in(t, host, "CREATE POLICY board_none ON open_board USING (false)")
+	c.store.host_access = false
+	testing.expect_value(t, len(closures.ids), 3)
+}

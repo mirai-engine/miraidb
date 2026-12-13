@@ -274,16 +274,23 @@ grants_active :: proc(tx: ^Tx) -> bool {
 // Without a grant catalog every write is allowed, which keeps databases that
 // never asked for roles exactly as open as before.
 permission_allows :: proc(tx: ^Tx, table_name, action: string) -> (bool, Error) {
+	return permission_allows_as(tx, table_name, action, tx != nil && client_untrusted(tx.store))
+}
+
+// permission_allows_as is permission_allows for a reader the caller names: a
+// client (`untrusted`) or the host. A subscription a client made is checked as
+// that client even while the host commits (DE-54).
+permission_allows_as :: proc(tx: ^Tx, table_name, action: string, untrusted: bool) -> (bool, Error) {
 	if tx == nil do return true, ERROR_NONE
 	if len(table_name) == 0 || table_name[0] == '_' do return true, ERROR_NONE
 	if !grants_active(tx) do return true, ERROR_NONE
 	// The host reads everything, as PostgreSQL's superuser does; its writes
 	// keep asking the grants, as they always have.
-	if action == "select" && !client_untrusted(tx.store) do return true, ERROR_NONE
+	if action == "select" && !untrusted do return true, ERROR_NONE
 	identity := identity_text(tx_session(tx).identity)
 	defer delete(identity)
 	// A table's owner has every right on it, as in PostgreSQL.
-	if client_untrusted(tx.store) && table_owned_by(tx, table_name, identity) do return true, ERROR_NONE
+	if untrusted && table_owned_by(tx, table_name, identity) do return true, ERROR_NONE
 	result, err := sql_execute_in_tx_params(
 		tx,
 		`
