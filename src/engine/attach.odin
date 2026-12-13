@@ -223,7 +223,7 @@ attach_open :: proc(parent: ^Store, path: string) -> (^Store, Error) {
 		defer sqlite_file_destroy(&file)
 		memory, memory_err := store_open("", {persistent = false})
 		if memory_err.kind != .None do return nil, memory_err
-		if _, _, import_err := sqlite_import(&file, memory); import_err.kind != .None {
+		if _, _, import_err := sqlite_import(&file, memory, sqlite_face = true); import_err.kind != .None {
 			store_close(memory)
 			return nil, import_err
 		}

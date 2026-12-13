@@ -166,7 +166,7 @@ embed_open_sqlite :: proc(conn: ^Embed_Conn, path: string) -> (^Embed_Conn, Erro
 	defer sqlite_file_destroy(&file)
 	opened, open_err := store_open("", {persistent = false})
 	if open_err.kind != .None do return nil, open_err
-	if _, _, import_err := sqlite_import(&file, opened); import_err.kind != .None {
+	if _, _, import_err := sqlite_import(&file, opened, sqlite_face = true); import_err.kind != .None {
 		store_close(opened)
 		return nil, import_err
 	}

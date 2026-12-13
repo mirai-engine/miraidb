@@ -55,6 +55,24 @@ BLOCKS: list[list[str]] = [
         "SELECT '5.0' / 2, 1 + '1.5', '10.0' + 0, typeof('10.0' + 0), '1e3' * 1, ' 7 ' * 2, '12abc' + 0, x'3132' + 1",
         "SELECT +'3', typeof(+'3'), -'3', -'2.5', -'abc', -x'35'",
     ],
+    # A reopen reads each column with the affinity and the collation it was
+    # declared with, and loads what SQLite stored as it is (S-3, S-4).
+    [
+        "CREATE TABLE a(i INTEGER, n NUMERIC, r REAL, t TEXT)",
+        "INSERT INTO a VALUES ('9223372036854775808', '9223372036854775808', '9223372036854775808', '9223372036854775808')",
+        "INSERT INTO a VALUES (9223372036854775808, '1e400', '-1e400', 1)",
+        "INSERT INTO a VALUES ('10.0', '10.0', '10', '10.0')",
+        "SELECT typeof(i), i, typeof(n), n, typeof(r), r, t, t + 0, t * 1 FROM a ORDER BY rowid",
+    ],
+    [
+        "CREATE TABLE ro(id INTEGER PRIMARY KEY, b TEXT COLLATE NOCASE, r TEXT COLLATE RTRIM)",
+        "CREATE INDEX ro_b ON ro(b)",
+        "INSERT INTO ro(b, r) VALUES ('Abc', 'x  ')",
+        "SELECT id FROM ro WHERE b = 'ABC'",
+        "SELECT id FROM ro WHERE r = 'x'",
+        "SELECT b FROM ro ORDER BY b = 'aBC' DESC",
+        "PRAGMA integrity_check",
+    ],
 ]
 
 RUNNER = r'''

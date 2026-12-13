@@ -862,7 +862,7 @@ sqlite_affinity_type :: proc(declared: string) -> Column_Type {
 @(private)
 affinity_sqlite_mode :: proc() -> bool {
 	store := statement_store()
-	return store != nil && store.sqlite_names
+	return store != nil && (store.sqlite_names || store.sqlite_rules)
 }
 
 // affinity_strict is set while a write to a STRICT table runs: its columns

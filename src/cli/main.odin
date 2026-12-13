@@ -521,7 +521,7 @@ open_database :: proc(
 		defer db.sqlite_file_destroy(&file)
 		store, store_err := db.store_open("", {persistent = false, durable = false})
 		if !db.error_ok(store_err) do return nil, store_err
-		if _, _, import_err := db.sqlite_import(&file, store); !db.error_ok(import_err) {
+		if _, _, import_err := db.sqlite_import(&file, store, sqlite_face = true); !db.error_ok(import_err) {
 			db.store_close(store)
 			return nil, import_err
 		}
@@ -615,7 +615,7 @@ run_sqlite_file :: proc(path: string, statement: string) {
 	store, store_err := db.store_open("", {persistent = false, durable = false})
 	if !db.error_ok(store_err) do fail(store_err)
 	defer db.store_close(store)
-	if _, _, import_err := db.sqlite_import(&file, store); !db.error_ok(import_err) do fail(import_err)
+	if _, _, import_err := db.sqlite_import(&file, store, sqlite_face = true); !db.error_ok(import_err) do fail(import_err)
 	result, exec_err := db.sql_execute(store, statement)
 	if !db.error_ok(exec_err) do fail(exec_err)
 	defer db.sql_result_destroy(&result)

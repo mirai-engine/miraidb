@@ -1397,7 +1397,15 @@ sqlite_import :: proc(
 	file: ^Sqlite_File,
 	store: ^Store,
 	alloc := context.allocator,
+	sqlite_face := false,
 ) -> (tables: int, rows: int, err: Error) {
+	// A store that will answer as the file's SQLite database (it mirrors back to
+	// it) is filled under SQLite's rules and names: a declared type is its
+	// affinity, a real in an INTEGER column or a text in a REAL one loads as it
+	// is, and a reopen reads the tables the facade made as it made them.
+	saved_rules, saved_names := store.sqlite_rules, store.sqlite_names
+	if sqlite_face do store.sqlite_rules, store.sqlite_names = true, true
+	defer store.sqlite_rules, store.sqlite_names = saved_rules, saved_names
 	// One write transaction: import is all-or-nothing and pays a single commit.
 	tx := tx_begin_write(store)
 	tables, rows, err = sqlite_import_tx(file, tx, alloc)
@@ -1459,8 +1467,29 @@ sqlite_import_tx :: proc(
 		for column, i in table.columns {
 			if i > 0 do strings.write_string(&create, ", ")
 			sqlite_write_ident(&create, column.name)
-			strings.write_byte(&create, ' ')
-			strings.write_string(&create, column_type_name(Column_Type{kind = column.inferred}))
+			declared_column: ^Column_Def
+			if declared_ok {
+				for &definition in declared.stmt.columns {
+					if strings.equal_fold(definition.name, column.name) do declared_column = &definition
+				}
+			}
+			// For the SQLite face the type is the declared one, which means its
+			// affinity there (NUMERIC keeps what reads as a number as one), as when
+			// the facade made the table; a native store takes the inferred type.
+			if tx.store.sqlite_names && declared_column != nil {
+				if len(declared_column.declared) > 0 {
+					strings.write_byte(&create, ' ')
+					strings.write_string(&create, declared_column.declared)
+				}
+			} else {
+				strings.write_byte(&create, ' ')
+				strings.write_string(&create, column_type_name(Column_Type{kind = column.inferred}))
+			}
+			// The collation is the column's after the trip, or a reopen loses it.
+			if declared_column != nil && len(declared_column.collation) > 0 {
+				strings.write_string(&create, " COLLATE ")
+				sqlite_write_ident(&create, declared_column.collation)
+			}
 			if column.not_null do strings.write_string(&create, " NOT NULL")
 			if declared_ok {
 				for definition in declared.stmt.columns {
