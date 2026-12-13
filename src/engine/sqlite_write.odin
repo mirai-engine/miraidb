@@ -1290,16 +1290,41 @@ sqlite_file_image :: proc(store: ^Store, alloc := context.allocator) -> (image: 
 		for row in sequence_rows do delete(row.values, alloc)
 		delete(sequence_rows)
 	}
+	// A counter that never handed out a value has no row, as in SQLite, and
+	// as the engine answers SELECT on sqlite_sequence
+	// (tx_materialize_sqlite_sequence): the file got ('t', 0) for every
+	// AUTOINCREMENT table from its CREATE on (SQF-12). What a program wrote
+	// to sqlite_sequence is in _sqlite_sequence.
+	recorded := make(map[string]i64, 4, context.temp_allocator)
+	if written_table, has := store.tables[SEQUENCE_TABLE]; has {
+		written_rows: [dynamic]Row
+		table_collect(written_table, &written_rows, max(u64), context.temp_allocator)
+		for row in written_rows {
+			if len(row.values) >= 2 && row.values[0].kind == .String && row.values[1].kind == .Int {
+				recorded[row.values[0].s] = row.values[1].i
+			}
+		}
+		table_collect_release(written_table, &written_rows)
+	}
+	counts := false
 	for name in names {
 		table := store.tables[name]
 		if table.schema.auto_increment_column < 0 do continue
+		// SQLite creates sqlite_sequence with the first AUTOINCREMENT table,
+		// empty until that table hands out a value.
+		counts = true
+		seq := sequence_last(table.next_sequence)
+		was, written := recorded[table.schema.name]
+		if seq <= 0 && !written do continue
+		// A deleted row stays away until the table hands out a value again.
+		if written && was < 0 && table.next_sequence <= -was do continue
 		// SQLite stores the last rowid given out; the engine keeps the next.
 		values := make([]Value, 2, alloc)
 		values[0] = value_string(table.schema.name)
-		values[1] = value_int(sequence_last(table.next_sequence))
+		values[1] = value_int(max(seq, 0))
 		append(&sequence_rows, Sqlite_Export_Row{rowid = i64(len(sequence_rows) + 1), values = values})
 	}
-	if len(sequence_rows) > 0 {
+	if counts {
 		sequence_cells := make([][]u8, len(sequence_rows), alloc)
 		sequence_keys := make([]i64, len(sequence_rows), alloc)
 		for row, i in sequence_rows {

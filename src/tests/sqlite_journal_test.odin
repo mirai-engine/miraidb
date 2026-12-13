@@ -178,3 +178,44 @@ test_a_commit_waits_out_a_foreign_reader_only_as_long_as_its_busy_timeout :: pro
 	journal_ok(t, conn, "INSERT INTO t VALUES (3)")
 	testing.expect_value(t, journal_count(t, conn, "SELECT count(*) FROM t"), i64(2))
 }
+
+// sqlite_sequence has a row for a table once it handed out a value, as in
+// SQLite: the file got ('t', 0) for every AUTOINCREMENT table from its CREATE
+// on, and a new table made the whole file rewrite with it (SQF-12). The table
+// itself is there, empty, from the first AUTOINCREMENT table on.
+@(test)
+test_sqlite_sequence_has_a_row_only_for_a_counter_that_moved :: proc(t: ^testing.T) {
+	path :: "_test_sequence_rows.sqlite"
+	os.remove(path)
+	os.remove(path + "-journal")
+	defer os.remove(path)
+	defer os.remove(path + "-journal")
+	testing.expect(t, db.sqlite_create_empty_file(path))
+	{
+		conn, err := db.embed_open(path, {persistent = true, create = false, durable = true})
+		if !testing.expectf(t, db.error_ok(err), "open: %s", err.message) do return
+		defer db.embed_close(conn)
+		journal_ok(t, conn, "CREATE TABLE a (id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT)")
+		journal_ok(t, conn, "INSERT INTO a (v) VALUES ('x')")
+		journal_ok(t, conn, "CREATE TABLE b (id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT)")
+	}
+	// The rows the file holds, read as SQLite reads them: opened again, the
+	// engine does not tell a ('b', 0) row from none.
+	file, open_err := db.sqlite_file_open(path)
+	if !testing.expectf(t, db.error_ok(open_err), "read the file: %s", open_err.message) do return
+	defer db.sqlite_file_destroy(&file)
+	if !testing.expect(t, file.sequence_root != 0, "the file has sqlite_sequence") do return
+	sequence := db.Sqlite_Table {
+		name        = "sqlite_sequence",
+		root_page   = file.sequence_root,
+		columns     = db.sqlite_columns_from_sql("CREATE TABLE sqlite_sequence(name,seq)", context.temp_allocator),
+		pk_position = -1,
+	}
+	rows, rows_err := db.sqlite_table_rows(&file, &sequence, context.temp_allocator)
+	if !testing.expectf(t, db.error_ok(rows_err), "read sqlite_sequence: %s", rows_err.message) do return
+	testing.expect_value(t, len(rows), 1)
+	if len(rows) == 1 && len(rows[0]) == 2 {
+		testing.expect_value(t, rows[0][0].s, "a")
+		testing.expect_value(t, rows[0][1].i, i64(1))
+	}
+}
