@@ -6,9 +6,10 @@ the deep audit, AUDIT-16): a bad header, page count, freelist, overflow
 chain, cell, record, interior page, index or schema. Each is read and then
 written by the facade in a child process (CPython's sqlite3 on
 sqlite3_miraidb), and SQLite's integrity_check judges the file before and
-after the write. The rule: the facade neither crashes nor hangs, and the
-check after the write is no worse than before it: a file that was whole
-stays whole, a damaged one stays readable to SQLite.
+after the write. The rules: the facade neither crashes nor hangs; the
+workload SQLite refuses on a copy, the facade refuses too; damage is not reported as a
+constraint; and the check after the write is no worse than before it: a
+file that was whole stays whole, a damaged one stays readable to SQLite.
 
     python scripts/sqlite_corrupt_corpus.py [path/to/sqlite3_miraidb.dll] [case ...]
 """
@@ -54,6 +55,40 @@ print(json.dumps(out))
 """
 
 PS = 1024
+
+# The cases the facade still gets wrong, by the rule they break (DE-60). The
+# gate is a ratchet: one of these that passes fails the gate until it is
+# taken off the list, and any other case that breaks a rule fails it.
+KNOWN = {
+    # The free list is used without checking it (SQF-8): SQLite finds it
+    # damaged when the commit needs a page.
+    "freelist_count_huge": "lax",
+    "freelist_leaf_is_index_root": "lax",
+    "freelist_leaf_is_live_root": "lax",
+    "freelist_leaf_is_page1": "lax",
+    "freelist_trunk_cycle": "lax",
+    "freelist_trunk_page1": "lax",
+    "freelist_trunk_past_end": "lax",
+    # A header page count past the file, which SQLite trusts and refuses.
+    "hdr_pagecount_gt_file": "lax",
+    "hdr_pagecount_huge": "lax",
+    # A page of the wrong type, a right child of 0 (SQF-9).
+    "index_leaf_as_table_leaf": "lax",
+    "interior_right_zero": "lax",
+    # Versions and schema format past what SQLite reads (SQF-10).
+    "format_version_3": "lax",
+    "schema_format_9": "lax",
+    # Schemas SQLite refuses as malformed (SQF-10).
+    "schema_dup_table_name": "lax",
+    "schema_sql_garbage": "lax",
+    "schema_trigger_bad": "lax",
+    "schema_type_null": "lax",
+    "schema_unknown_type_row": "lax",
+    "schema_view_bad": "lax",
+    # Damage reported as a constraint (SQF-11).
+    "duplicate_rowid": "constraint",
+    "interior_child_other_table": "constraint",
+}
 
 
 def generate(C: str) -> dict[str, str]:
@@ -243,6 +278,18 @@ def generate(C: str) -> dict[str, str]:
     return cases
 
 
+def run_child(path: str, env: dict, cwd: str) -> dict:
+    try:
+        done = subprocess.run([sys.executable, "-c", CHILD, path], env=env, cwd=cwd,
+                              capture_output=True, text=True, timeout=60)
+    except subprocess.TimeoutExpired:
+        return {"hang": True}
+    lines = done.stdout.strip().splitlines()
+    if done.returncode != 0 or not lines:
+        return {"crash": done.returncode, "stderr": done.stderr.strip()[-160:]}
+    return json.loads(lines[-1])
+
+
 def check(path: str) -> tuple[int, str]:
     """SQLite's verdict: 0 whole, 1 damaged but readable, 2 unreadable."""
     cx = sqlite3.connect(path)
@@ -265,7 +312,7 @@ def main() -> int:
         print(f"sqlite corrupt corpus: no facade at {facade}")
         return 1
     failures: list[str] = []
-    worse = 0
+    worse = lax = known = 0
     with tempfile.TemporaryDirectory() as staged, tempfile.TemporaryDirectory() as work:
         stage(os.path.abspath(facade), staged)
         env = dict(os.environ)
@@ -280,26 +327,40 @@ def main() -> int:
                 continue
             path = os.path.join(run_dir, name + ".sqlite")
             shutil.copy(source, path)
+            reference = os.path.join(run_dir, name + ".reference.sqlite")
+            shutil.copy(source, reference)
             before, said_before = check(path)
-            try:
-                done = subprocess.run([sys.executable, "-c", CHILD, path], env=env, cwd=staged,
-                                      capture_output=True, text=True, timeout=60)
-                lines = done.stdout.strip().splitlines()
-                result = json.loads(lines[-1]) if done.returncode == 0 and lines else {"crash": done.returncode, "stderr": done.stderr.strip()[-160:]}
-            except subprocess.TimeoutExpired:
-                result = {"hang": True}
+            result = run_child(path, env, staged)
+            # The same workload on SQLite itself, on a copy: what it refuses,
+            # the facade refuses too.
+            sqlite_result = run_child(reference, dict(os.environ), work)
             after, said_after = check(path)
+            rule, problem = "", ""
             if "crash" in result or "hang" in result:
-                failures.append(f"{name}: the facade {'hung' if 'hang' in result else 'crashed'}: {result}")
+                rule, problem = "crash", f"the facade {'hung' if 'hang' in result else 'crashed'}: {result}"
             elif after > before:
                 worse += 1
-                failures.append(f"{name}: before the write {said_before}; after it {said_after}; the facade said {result.get('err', 'ok')}")
-            elif only:
-                print(f"{name}: before {said_before}; after {said_after}; facade {result.get('err', 'ok')}")
+                rule, problem = "worse", f"before the write {said_before}; after it {said_after}; the facade said {result.get('err', 'ok')}"
+            elif "err" in sqlite_result and "err" not in result:
+                lax += 1
+                rule, problem = "lax", f"SQLite refuses the workload ({sqlite_result['err']}) and the facade wrote it; after it {said_after}"
+            elif "err" in result and "constraint" in result["err"].lower():
+                rule, problem = "constraint", f"the facade reported damage as a constraint: {result['err']}"
+            if name in KNOWN:
+                if rule == KNOWN[name]:
+                    known += 1
+                elif rule:
+                    failures.append(f"{name}: known for {KNOWN[name]}, now {rule}: {problem}")
+                else:
+                    failures.append(f"{name}: passes now; take it off KNOWN")
+            elif rule:
+                failures.append(f"{name}: {problem}")
+            if only:
+                print(f"{name}: before {said_before}; after {said_after}; facade {result.get('err', 'ok')}; SQLite {sqlite_result.get('err', 'ok')}")
         count = len(cases) if not only else len(only)
     for line in failures:
         print(line)
-    print(f"sqlite corrupt corpus: {count} damaged files, {worse} made worse by a write, {len(failures)} problem(s)")
+    print(f"sqlite corrupt corpus: {count} damaged files, {worse} made worse by a write, {lax} written though SQLite refuses them, {known} of them known (DE-60), {len(failures)} problem(s)")
     return 1 if failures else 0
 
 
