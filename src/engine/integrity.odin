@@ -69,6 +69,8 @@ store_integrity_check :: proc(store: ^Store, alloc: mem.Allocator, in_tx: ^Tx = 
 				)
 			}
 			for index, i in table.indexes {
+				// A partial index holds only the rows its WHERE keeps.
+				if !index_row_included(table, i, row.values) do continue
 				ids := table_index_lookup(table, i, row.values)
 				holds := false
 				for id in ids {
@@ -111,6 +113,9 @@ store_integrity_check :: proc(store: ^Store, alloc: mem.Allocator, in_tx: ^Tx = 
 			if !index.unique do continue
 			seen := make(map[string]Row_Id)
 			for row in live {
+				// A key with a NULL constrains nothing, and a row a partial index
+				// leaves out is not under its key, as a write checks them.
+				if !index_row_included(table, i, row.values) || index_key_has_null(table, i, row.values) do continue
 				key := unique_key(tx, table, i, row.values)
 				if holder, taken := seen[key]; taken {
 					append(&problems,

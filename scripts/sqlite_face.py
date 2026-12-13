@@ -247,6 +247,18 @@ BLOCKS: list[list[str]] = [
         "SELECT json_set('{\"a\":1}', '$.a.b', 2), json_set('{\"a\":1}', '$[0]', 2), json_set('{}', '$.b[3]', 1), json_replace('{\"a\":1}', '$.b', 2), json_insert('{\"a\":1}', '$.a', 2), json_set('{\"A\":1}', '$.a', 2), json_set('{\"a\":1}', '$', 5)",
         "SELECT json_remove('{\"a\":1,\"A\":2}', '$.a'), json_remove('[1,2,3]', '$[#-1]'), json_remove('{\"a b\":1}', '$.\"a b\"')",
     ],
+    # integrity_check reads a partial index and a NULL key as a write does
+    # (S-17).
+    [
+        "CREATE TABLE ro(id INTEGER PRIMARY KEY, f, g)",
+        "CREATE UNIQUE INDEX ro_u ON ro(f) WHERE f IS NOT NULL",
+        "CREATE UNIQUE INDEX ro_g ON ro(g)",
+        "CREATE INDEX ro_p ON ro(g) WHERE g > 5",
+        "INSERT INTO ro(f, g) VALUES (1, NULL), (NULL, NULL), (NULL, 7)",
+        "PRAGMA integrity_check",
+        "INSERT INTO ro(f) VALUES (1)",
+        "SELECT count(*) FROM ro",
+    ],
 ]
 
 RUNNER = r'''
