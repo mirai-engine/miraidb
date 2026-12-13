@@ -24,6 +24,7 @@ Usage: python3 scripts/docs_check.py [--verbose]
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import subprocess
@@ -116,8 +117,23 @@ def check_features() -> None:
                     fail(f"docs/features.md: {identifier} names {entry}, which is not in the tree")
             elif entry not in tests:
                 fail(f"docs/features.md: {identifier} names {entry}, which is not a test in src/tests")
-    if rows != 101:
-        fail(f"docs/features.md: {rows} feature rows, expected 101")
+    # The figure the prose gives is the table's own count: a fixed number here
+    # let the README say 101 while the table had 94 (AUDIT-16 QA-10).
+    for path in ("README.md", "docs/features.md"):
+        spelled = r"(\d+)-row parity matrix|parity matrix,? \(?(?:closed, )?(\d+) rows|matrix is closed: (\d+) rows"
+        for match in re.finditer(spelled, read(path)):
+            if int(next(group for group in match.groups() if group)) != rows:
+                fail(f"{path}: says {match.group(0)}, the parity matrix has {rows} rows")
+
+
+def check_workloads() -> None:
+    """The README's count of the workloads held to the reference is the
+    baseline's."""
+    baseline = json.loads(read("benchmarks/parity/baseline.json"))
+    held = len(baseline.get("reference_ns", {}))
+    for match in re.finditer(r"on all (\d+) workloads", read("README.md")):
+        if int(match.group(1)) != held:
+            fail(f"README.md: says {match.group(0)}, the parity baseline has {held} workloads with a reference")
 
 
 def check_tests() -> None:
@@ -266,6 +282,7 @@ def main() -> int:
         ("version", check_version),
         ("tests", check_tests),
         ("feature tests", check_features),
+        ("workloads", check_workloads),
         ("gates", check_gates),
         ("commands", check_commands),
         ("links", check_links),
