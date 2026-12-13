@@ -1219,7 +1219,141 @@ sqlite_file_parse :: proc(
 	file.index_trees = ctx.trees[:]
 	file.sequence_root = ctx.sequence_root
 	file.catalog = ctx.catalog[:]
+	if bad, detail := sqlite_schema_check(&file); len(bad) > 0 {
+		err := len(detail) > 0 ? errf(.Corrupt_Log, "malformed database schema (%s) - %s", bad, detail) : errf(.Corrupt_Log, "malformed database schema (%s)", bad)
+		sqlite_file_destroy(&file)
+		return {}, err
+	}
 	return file, ERROR_NONE
+}
+
+// sqlite_schema_check refuses the schemas SQLite refuses as malformed, where
+// telling them apart needs no SQL parser of SQLite's: a table or an index
+// whose root is page 1, past the file or another's; a CREATE TABLE without
+// columns, with parentheses that do not balance or with text after them that
+// is not a table option; and an index on a column its table does not have.
+// It answers the object's name, and what is wrong when there is more to say.
+@(private)
+sqlite_schema_check :: proc(file: ^Sqlite_File) -> (bad: string, detail: string) {
+	pages := u32(sqlite_page_count(file))
+	roots := make(map[u32]bool, 8, context.temp_allocator)
+	claim :: proc(roots: ^map[u32]bool, root, pages: u32) -> bool {
+		if root < 2 || root > pages || root in roots do return false
+		roots[root] = true
+		return true
+	}
+	if file.sequence_root != 0 do roots[file.sequence_root] = true
+	for &table in file.tables {
+		upper := strings.to_upper(strings.trim_space(table.sql), context.temp_allocator)
+		if strings.has_prefix(upper, "CREATE VIRTUAL") do continue
+		if !claim(&roots, table.root_page, pages) do return table.name, ""
+		if detail := sqlite_table_sql_problem(table.sql); len(detail) > 0 do return table.name, detail
+	}
+	for tree in file.index_trees {
+		if !claim(&roots, tree.root, pages) do return tree.name, ""
+	}
+	for index in file.indexes {
+		table: ^Sqlite_Table
+		for &candidate in file.tables do if strings.equal_fold(candidate.name, index.table) do table = &candidate
+		if table == nil do continue
+		for column in sqlite_index_plain_columns(index.sql) {
+			if strings.equal_fold(column, "rowid") || strings.equal_fold(column, "oid") || strings.equal_fold(column, "_rowid_") do continue
+			found := false
+			for have in table.columns do if strings.equal_fold(have.name, column) do found = true
+			if !found do return index.name, fmt.tprintf("no such column: %s", column)
+		}
+	}
+	return "", ""
+}
+
+// sqlite_table_sql_problem says what is wrong with a CREATE TABLE text, or ""
+// when nothing a structural reading can see is.
+@(private)
+sqlite_table_sql_problem :: proc(sql: string) -> string {
+	open := -1
+	depth := 0
+	close := -1
+	at := 0
+	for at < len(sql) {
+		c := sql[at]
+		switch c {
+		case '\'', '"', '`':
+			// A quoted name or string, a doubled quote inside it.
+			at += 1
+			for at < len(sql) {
+				if sql[at] == c {
+					if at + 1 < len(sql) && sql[at + 1] == c {
+						at += 2
+						continue
+					}
+					break
+				}
+				at += 1
+			}
+		case '[':
+			for at < len(sql) && sql[at] != ']' do at += 1
+		case '(':
+			if open < 0 do open = at
+			depth += 1
+		case ')':
+			depth -= 1
+			if depth < 0 do return "near \")\": syntax error"
+			if depth == 0 && close < 0 do close = at
+		}
+		at += 1
+	}
+	// CREATE TABLE … AS SELECT is kept by SQLite with its columns written out.
+	if open < 0 || depth != 0 do return "syntax error"
+	if len(strings.trim_space(sql[open + 1:close])) == 0 do return "near \")\": syntax error"
+	// After the columns: table options, separated by commas.
+	rest := strings.to_upper(sql[close + 1:], context.temp_allocator)
+	for word in strings.fields(strings.join(strings.split(rest, ",", context.temp_allocator), " ", context.temp_allocator), context.temp_allocator) {
+		switch word {
+		case "WITHOUT", "ROWID", "STRICT":
+		case:
+			return fmt.tprintf("near \"%s\": syntax error", word)
+		}
+	}
+	return ""
+}
+
+// sqlite_index_plain_columns is the names an index's column list gives as
+// plain columns (a COLLATE, ASC or DESC after one allowed); an expression is
+// left out, since only a parser reads what it names.
+@(private)
+sqlite_index_plain_columns :: proc(sql: string) -> []string {
+	out := make([dynamic]string, 0, 2, context.temp_allocator)
+	open := strings.index_byte(sql, '(')
+	if open < 0 do return out[:]
+	depth := 0
+	start := open + 1
+	for i in open ..< len(sql) {
+		c := sql[i]
+		if c == '(' {
+			depth += 1
+			continue
+		}
+		if c != ')' && c != ',' do continue
+		if c == ')' do depth -= 1
+		if depth > 1 || (c == ',' && depth != 1) do continue
+		item := strings.trim_space(sql[start:i])
+		start = i + 1
+		words := strings.fields(item, context.temp_allocator)
+		if len(words) > 0 {
+			name := words[0]
+			plain := true
+			for w in words[1:] {
+				upper := strings.to_upper(w, context.temp_allocator)
+				if upper != "ASC" && upper != "DESC" && upper != "COLLATE" && !(len(words) >= 3 && strings.equal_fold(words[len(words) - 2], "COLLATE")) {
+					plain = false
+				}
+			}
+			for ch in name do if !(ch == '_' || ch == '"' || ch == '`' || ch == '[' || ch == ']' || ch >= 0x80 || (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')) do plain = false
+			if plain do append(&out, sqlite_unquote_ident(name))
+		}
+		if depth == 0 do break
+	}
+	return out[:]
 }
 
 sqlite_file_destroy :: proc(file: ^Sqlite_File) {
@@ -1573,7 +1707,11 @@ sqlite_import_tx :: proc(
 		if table.without_rowid do strings.write_string(&create, " WITHOUT ROWID")
 		created[strings.to_lower(table.name, context.temp_allocator)] = true
 		if _, create_err := sql_execute_in_tx(tx, strings.to_string(create)); create_err.kind != .None {
-			return tables, rows, create_err
+			// A table SQLite would not create (two columns of one name, a
+			// CHECK nested past the parser) is a malformed schema, as SQLite
+			// reports it.
+			defer error_free(&create_err)
+			return tables, rows, errf(.Corrupt_Log, "malformed database schema (%s) - %s", table.name, create_err.message)
 		}
 		// The table's text is the file's, as the program wrote it, not the
 		// engine's rendering the import ran: PRAGMA table_info and the declared
@@ -1634,6 +1772,13 @@ sqlite_import_tx :: proc(
 			if !strings.equal_fold(object.kind, kind) do continue
 			created, create_err := sql_execute_in_tx(tx, object.sql)
 			if create_err.kind != .None {
+				// Nesting past what a parser takes is what SQLite calls a malformed
+				// schema too (its parser's stack overflows); anything else this
+				// engine cannot read stays text the file keeps.
+				if strings.contains(create_err.message, "nests deeper than") {
+					error_free(&create_err)
+					return tables, rows, errf(.Corrupt_Log, "malformed database schema (%s) - parser stack overflow", object.name)
+				}
 				error_free(&create_err)
 				continue
 			}

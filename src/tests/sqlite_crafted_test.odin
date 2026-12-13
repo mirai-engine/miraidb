@@ -1,6 +1,8 @@
 package tests
 
 import "core:fmt"
+import "core:os"
+import "core:strings"
 import "core:testing"
 
 import db "../engine"
@@ -43,6 +45,47 @@ test_crafted_sqlite_files_are_reported_damaged :: proc(t: ^testing.T) {
 		path := fmt.tprintf("src/tests/fixtures/crafted/%s.sqlite", name)
 		got, err := read_t(path)
 		testing.expectf(t, err.kind == .Corrupt_Log, "%s: expected a damaged file, got %v with %d rows (%s)", name, err.kind, got, err.message)
+		db.error_free(&err)
+	}
+}
+
+// Schemas SQLite refuses as malformed are refused here too, where the reader
+// used to open them and write them back as if they were sound (AUDIT-14
+// R-13): two tables on one root, a root that is page 1, a CREATE TABLE
+// without columns, with parentheses that do not balance or nest past a
+// parser, two columns of one name, an index on a column that is not there,
+// and a view nested past a parser.
+@(private = "file")
+MALFORMED := []string {
+	"schema_empty_cols",
+	"schema_parens",
+	"schema_unbalanced",
+	"schema_check_deep",
+	"schema_dup_cols",
+	"schema_view_deep",
+	"shared_root",
+	"root_is_master",
+	"index_bad",
+}
+
+@(test)
+test_malformed_sqlite_schemas_are_refused :: proc(t: ^testing.T) {
+	open_copy :: proc(name: string) -> db.Error {
+		data, read_err := os.read_entire_file(fmt.tprintf("src/tests/fixtures/crafted/%s.sqlite", name), context.temp_allocator)
+		if read_err != nil do return db.errf(.Io, "cannot read %s", name)
+		path := fmt.tprintf("_test_malformed_%s.sqlite", name)
+		defer os.remove(path)
+		if write_err := os.write_entire_file(path, data); write_err != nil do return db.errf(.Io, "cannot write %s", path)
+		conn, err := db.embed_open(path)
+		if err.kind == .None do db.embed_close(conn)
+		return err
+	}
+	ok_err := open_copy("ok")
+	testing.expectf(t, ok_err.kind == .None, "the sound file opens: %s", ok_err.message)
+	db.error_free(&ok_err)
+	for name in MALFORMED {
+		err := open_copy(name)
+		testing.expectf(t, err.kind == .Corrupt_Log && strings.has_prefix(err.message, "malformed database schema"), "%s: expected a malformed schema, got %v (%s)", name, err.kind, err.message)
 		db.error_free(&err)
 	}
 }
