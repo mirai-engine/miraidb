@@ -3102,6 +3102,16 @@ decode_values :: proc(payload: []u8, alloc: mem.Allocator) -> []Value {
 	return value.list
 }
 
+// host_session_init prepares a session for one of the host's connections or
+// requests: it waits for another connection's transaction as the host says
+// (Host.writer_wait). A session without that wait blocks on the writer for as
+// long as the transaction stays open, and a server that holds its statement
+// lock meanwhile never lets that transaction's COMMIT in.
+host_session_init :: proc(host: ^Host, session: ^Session) {
+	session_init(session, host.store)
+	session.writer_wait, session.writer_wait_ctx = host.writer_wait, host.writer_wait_ctx
+}
+
 // host_client_connect registers a connection. It returns false when the
 // registry is full, which the transport reports as a rejection.
 host_client_connect :: proc(host: ^Host, owner: u64) -> bool {
@@ -3110,9 +3120,8 @@ host_client_connect :: proc(host: ^Host, owner: u64) -> bool {
 	if _, exists := host.clients[owner]; exists do return true
 	if host.max_clients > 0 && len(host.clients) >= host.max_clients do return false
 	session := new(Session)
-	session_init(session, host.store)
+	host_session_init(host, session)
 	session.owner = owner
-	session.writer_wait, session.writer_wait_ctx = host.writer_wait, host.writer_wait_ctx
 	host.clients[owner] = Client{owner = owner, connected_us = host.now_us, session = session}
 	return true
 }

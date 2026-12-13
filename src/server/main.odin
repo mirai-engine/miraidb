@@ -517,7 +517,7 @@ serve :: proc(connection: ^Connection) {
 	// The request runs in a session of its own, as its token's identity or as
 	// nobody, never as the identity a previous request left (A5).
 	request_session: db.Session
-	db.session_init(&request_session, host.store)
+	db.host_session_init(host, &request_session)
 	db.session_set_identity(&request_session, identity)
 	outer := host.session
 	host.session = &request_session

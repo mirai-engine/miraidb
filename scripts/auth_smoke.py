@@ -328,6 +328,13 @@ def main() -> int:
         _, error = pg_query(other, "INSERT INTO t VALUES (3)")
         waited = time.time() - started
         check("PG: another writer gives up with database is locked", "database is locked" in error and waited < 10, (error, waited))
+        # An HTTP write waits as the PostgreSQL one does. Its session had no
+        # wait: it held the statement lock while it waited for the writer
+        # forever, and the COMMIT below never got in.
+        started = time.time()
+        status, result = http_query(port, "INSERT INTO t VALUES (4)")
+        waited = time.time() - started
+        check("HTTP: a writer gives up with database is locked", "database is locked" in str(result) and waited < 10, (status, result, waited))
         _, error = pg_query(idle, "COMMIT")
         check("PG: the idle transaction commits", not error, error)
         rows, error = pg_query(other, "SELECT count(*) FROM t")
