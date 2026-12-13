@@ -333,6 +333,11 @@ Connection :: struct {
 	// while has_deadline holds (until it proves itself, or has nothing to prove).
 	deadline:     time.Tick,
 	has_deadline: bool,
+	// dead is set once a write to the socket failed: a client that stopped
+	// reading, or left. Its socket is shut, so its own thread ends and drops
+	// its subscriptions, and no commit waits on it again. A subscriber that did
+	// not read held every commit for the send timeout, for good (AUDIT-16 NET-5).
+	dead:         bool,
 }
 
 // recv_bounded reads as net.recv does, except that before the client has proved
@@ -402,7 +407,7 @@ server_on_update :: proc(ctx: rawptr, update: ^db.Subscription_Update) {
 	sync.mutex_lock(&server.registry)
 	connection, exists := server.connections[owner]
 	sync.mutex_unlock(&server.registry)
-	if !exists do return
+	if !exists || sync.atomic_load(&connection.dead) do return
 	message := db.wire_encode_delta(update)
 	defer delete(message)
 	framed := db.ws_frame(message)
@@ -415,8 +420,16 @@ server_on_update :: proc(ctx: rawptr, update: ^db.Subscription_Update) {
 send :: proc(connection: ^Connection, bytes: []u8) -> bool {
 	sync.mutex_lock(&connection.send_mutex)
 	defer sync.mutex_unlock(&connection.send_mutex)
+	if sync.atomic_load(&connection.dead) do return false
 	_, err := net.send(connection.socket, bytes)
-	return err == nil
+	if err != nil {
+		// Part of a frame may have gone: nothing after it could be read right,
+		// so the connection ends here.
+		sync.atomic_store(&connection.dead, true)
+		_ = net.shutdown(connection.socket, .Both)
+		return false
+	}
+	return true
 }
 
 @(private)

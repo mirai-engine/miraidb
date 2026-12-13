@@ -409,6 +409,19 @@ def main() -> int:
         time.sleep(0.5)
         left = metric("miraidb_subscriptions")
         check("subscriptions made over HTTP go with their connection", left == baseline, f"{baseline} -> {left}")
+        # A subscriber that stops reading holds one commit for the send timeout,
+        # then is cut off: it used to hold every commit after it (NET-5).
+        silent, silent_pending = ws_open(port)
+        silent.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        ws_send(silent, subscribe_message("SELECT * FROM watched"))
+        started = time.time()
+        for i in range(15):
+            raw(port, http_post("/query", query_message(
+                f"INSERT INTO watched VALUES ({100 + i}, hex(randomblob(250000)))")), 30)
+        spent = time.time() - started
+        check("a subscriber that does not read holds the commits once, not each", spent < 15, f"{spent:.1f} s")
+        check("the subscriber that did not read is cut off", closed_within(silent, 5))
+        silent.close()
         check("the server is up after the subscription checks", healthy(server, port))
     finally:
         stop(server)
