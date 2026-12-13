@@ -45,8 +45,8 @@ first_name :: proc(t: ^testing.T, frame_kind: Wal_Frame) -> string {
 	PAGE :: 512
 	path := "_test_wal.sqlite"
 	wal_path := "_test_wal.sqlite-wal"
-	defer os.remove(path)
-	defer os.remove(wal_path)
+	defer remove_db_files(path)
+	defer remove_db_files(wal_path)
 	original, read_err := os.read_entire_file(SQLITE_FIXTURE, context.allocator)
 	if !testing.expectf(t, read_err == nil, "read the fixture: %v", read_err) do return ""
 	defer delete(original)

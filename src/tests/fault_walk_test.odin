@@ -229,8 +229,8 @@ test_sqlite_mirror_faults :: proc(t: ^testing.T) {
 			journal := fmt.tprintf("%s-journal", path)
 			os.remove(path)
 			os.remove(journal)
-			defer os.remove(path)
-			defer os.remove(journal)
+			defer remove_db_files(path)
+			defer remove_db_files(journal)
 			if !testing.expect(t, db.sqlite_create_empty_file(path)) do return
 			model, model_err := db.store_open("", {persistent = false})
 			if !testing.expectf(t, db.error_ok(model_err), "model: %s", model_err.message) do return

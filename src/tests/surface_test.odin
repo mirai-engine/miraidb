@@ -313,7 +313,7 @@ test_sqlite_rules :: proc(t: ^testing.T) {
 
 	path := "_test_sqlite_rules.sqlite"
 	os.remove(path)
-	defer os.remove(path)
+	defer remove_db_files(path)
 	_, _, export_err := db.sqlite_file_write(store, path)
 	if !testing.expectf(t, db.error_ok(export_err), "export: %s", export_err.message) do return
 	conn, open_err := db.embed_open(path)
@@ -589,7 +589,7 @@ test_sqlite_file_round_trip :: proc(t: ^testing.T) {
 	}
 	path := "_test_round_trip.sqlite"
 	os.remove(path)
-	defer os.remove(path)
+	defer remove_db_files(path)
 	_, _, export_err := db.sqlite_file_write(store, path)
 	if !testing.expectf(t, db.error_ok(export_err), "export: %s", export_err.message) do return
 
@@ -780,7 +780,7 @@ test_mirror_patches_sqlite_sequence :: proc(t: ^testing.T) {
 	run_done(t, store, "INSERT INTO s (v) VALUES (1)")
 	path := "_test_mirror_sequence.sqlite"
 	os.remove(path)
-	defer os.remove(path)
+	defer remove_db_files(path)
 	_, _, export_err := db.sqlite_file_write(store, path)
 	if !testing.expectf(t, db.error_ok(export_err), "export: %s", export_err.message) do return
 
@@ -814,7 +814,7 @@ test_sqlite_file_foreign_keys :: proc(t: ^testing.T) {
 	run_done(t, store, "INSERT INTO child VALUES (1, 1)")
 	path := "_test_file_foreign_keys.sqlite"
 	os.remove(path)
-	defer os.remove(path)
+	defer remove_db_files(path)
 	_, _, export_err := db.sqlite_file_write(store, path)
 	if !testing.expectf(t, db.error_ok(export_err), "export: %s", export_err.message) do return
 

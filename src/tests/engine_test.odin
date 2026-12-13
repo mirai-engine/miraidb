@@ -38,6 +38,19 @@ cleanup_db :: proc(store: ^db.Store, name: string) {
 	db.remove_tree(path)
 }
 
+// remove_db_files removes a database file and what SQLite keeps beside it. A
+// .sqlite file keeps its rollback journal between commits (journal_mode=truncate),
+// so removing the file alone left an empty journal at the root after every run.
+@(private)
+remove_db_files :: proc(path: string) {
+	os.remove(path)
+	for suffix in ([]string{"-journal", "-wal", "-shm"}) {
+		side := strings.concatenate({path, suffix})
+		os.remove(side)
+		delete(side)
+	}
+}
+
 @(private)
 run :: proc(t: ^testing.T, store: ^db.Store, sql: string) -> db.Sql_Result {
 	result, err := db.sql_execute(store, sql)
@@ -6847,7 +6860,7 @@ test_sqlite_write_index_pages :: proc(t: ^testing.T) {
 	testing.expect(t, db.error_ok(db.tx_commit(tx)))
 
 	path := "_test_sqlite_index_pages.db"
-	defer os.remove(path)
+	defer remove_db_files(path)
 	_, rows, write_err := db.sqlite_file_write(store, path)
 	if !testing.expectf(t, db.error_ok(write_err), "write: %s", write_err.message) do return
 	testing.expect_value(t, rows, 3000)
@@ -6877,7 +6890,7 @@ test_sqlite_write_without_rowid :: proc(t: ^testing.T) {
 	testing.expect(t, db.error_ok(db.tx_commit(tx)))
 
 	path := "_test_sqlite_without_rowid.db"
-	defer os.remove(path)
+	defer remove_db_files(path)
 	_, rows, write_err := db.sqlite_file_write(store, path)
 	if !testing.expectf(t, db.error_ok(write_err), "write: %s", write_err.message) do return
 	testing.expect_value(t, rows, 2003)
@@ -6912,7 +6925,7 @@ test_sqlite_write_empty_index :: proc(t: ^testing.T) {
 	run_done(t, store, "CREATE INDEX tb ON t (b)")
 
 	path := "_test_sqlite_empty_index.db"
-	defer os.remove(path)
+	defer remove_db_files(path)
 	_, _, write_err := db.sqlite_file_write(store, path)
 	if !testing.expectf(t, db.error_ok(write_err), "write: %s", write_err.message) do return
 	file, open_err := db.sqlite_file_open(path)
@@ -6948,7 +6961,7 @@ test_sqlite_write_roundtrip :: proc(t: ^testing.T) {
 	run_params(t, store, "INSERT INTO people (id, name, note) VALUES (?, ?, ?)", []db.Value{db.value_int(8), db.value_string("Overflow"), db.value_string(long)})
 
 	path := "_test_sqlite_out.db"
-	defer os.remove(path)
+	defer remove_db_files(path)
 	tables, rows, write_err := db.sqlite_file_write(store, path)
 	if !testing.expectf(t, db.error_ok(write_err), "write: %s", write_err.message) do return
 	testing.expect_value(t, tables, 1)
@@ -6997,7 +7010,7 @@ test_sqlite_write_many_rows :: proc(t: ^testing.T) {
 	testing.expect(t, db.error_ok(db.tx_commit(tx)))
 
 	path := "_test_sqlite_many.db"
-	defer os.remove(path)
+	defer remove_db_files(path)
 	_, rows, write_err := db.sqlite_file_write(store, path)
 	if !testing.expectf(t, db.error_ok(write_err), "write: %s", write_err.message) do return
 	testing.expect_value(t, rows, 300)
@@ -7289,8 +7302,9 @@ test_any_column_affinity :: proc(t: ^testing.T) {
 	db.store_close(store)
 	reopened, open_err := db.store_open("_test_any_column", {persistent = true, create = true, durable = false})
 	testing.expect(t, db.error_ok(open_err))
-	defer db.store_close(reopened)
 	defer db.remove_tree("_test_any_column")
+	// Closed before the directory goes: deferred calls run last first.
+	defer db.store_close(reopened)
 	testing.expect_value(t, scalar(t, reopened, "SELECT v FROM mixed WHERE id = 2").s, "text")
 	testing.expect_value(t, scalar(t, reopened, "SELECT count(*) FROM mixed").i, i64(5))
 }
@@ -7794,7 +7808,7 @@ test_sqlite_live_mirror :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, len(rows), 2)
 	testing.expect_value(t, rows[1][1].s, "two")
-	os.remove(path)
+	remove_db_files(path)
 }
 
 @(test)
@@ -8453,7 +8467,7 @@ test_mirror_grows_and_reopens :: proc(t: ^testing.T) {
 	testing.expect_value(t, counts["others"], 51)
 	testing.expect_value(t, counts["indexed"], 1)
 	testing.expect_value(t, counts["fresh"], 0)
-	os.remove(path)
+	remove_db_files(path)
 }
 
 @(test)
@@ -14056,7 +14070,7 @@ test_host_statements_need_host_access :: proc(t: ^testing.T) {
 	// missing path would fail for the wrong reason.
 	path := "_test_hostaccess_source.db"
 	_ = os.write_entire_file(path, "not a database")
-	defer os.remove(path)
+	defer remove_db_files(path)
 
 	allowed, allowed_err := db.sql_execute(
 		store,
@@ -14076,7 +14090,7 @@ test_host_statements_need_host_access :: proc(t: ^testing.T) {
 		"LOAD EXTENSION nowhere AT '127.0.0.1:1'",
 		"VACUUM INTO '_test_hostaccess_out.db'",
 	}
-	defer os.remove("_test_hostaccess_out.db")
+	defer remove_db_files("_test_hostaccess_out.db")
 	for sql in refusals {
 		dropped_result_13504, err := db.sql_execute(store, sql)
 		defer db.error_free(&err)
@@ -14217,7 +14231,7 @@ test_row_quota_refuses_while_producing :: proc(t: ^testing.T) {
 test_imported_indexes_are_planned_and_droppable :: proc(t: ^testing.T) {
 	path := "_test_indexes_imported.db"
 	os.remove(path)
-	defer os.remove(path)
+	defer remove_db_files(path)
 
 	// Build the file with the exporter, which writes sqlite_master rows of type
 	// `index` exactly as SQLite does.
@@ -14282,7 +14296,7 @@ test_imported_indexes_are_planned_and_droppable :: proc(t: ^testing.T) {
 test_empty_export_is_a_readable_file :: proc(t: ^testing.T) {
 	path := "_test_empty_export.db"
 	os.remove(path)
-	defer os.remove(path)
+	defer remove_db_files(path)
 
 	store := fresh_db(t, "empty_export")
 	if store == nil do return
@@ -15380,8 +15394,8 @@ test_sqlite_file_keeps_its_page_size :: proc(t: ^testing.T) {
 	// with no table and at the next VACUUM otherwise, as in SQLite.
 	path :: "_test_pagesize.db"
 	os.remove(path)
-	defer os.remove(path)
-	defer os.remove(path + "-journal")
+	defer remove_db_files(path)
+	defer remove_db_files(path + "-journal")
 	testing.expect(t, db.sqlite_create_empty_file(path))
 	page_size_of :: proc(t: ^testing.T, path: string) -> u32 {
 		file, open_err := db.sqlite_file_open(path)
@@ -15447,7 +15461,7 @@ test_temp_tables_leave_the_sqlite_file_alone :: proc(t: ^testing.T) {
 	// stays writable when main is not (sqldiff --vtab makes one).
 	path :: "_test_temp_mirror.db"
 	os.remove(path)
-	defer os.remove(path)
+	defer remove_db_files(path)
 	testing.expect(t, db.sqlite_create_empty_file(path))
 	conn, open_err := db.embed_open(path, {persistent = true, create = false, durable = false})
 	if !testing.expectf(t, db.error_ok(open_err), "open: %s", open_err.message) do return

@@ -18,7 +18,7 @@ import db "../engine"
 test_closing_another_descriptor_keeps_the_sqlite_locks :: proc(t: ^testing.T) {
 	path := "_test_ofd_locks.db"
 	os.remove(path)
-	defer os.remove(path)
+	defer remove_db_files(path)
 	if !testing.expect(t, db.sqlite_create_empty_file(path)) do return
 	conn, open_err := db.embed_open(path)
 	if !testing.expectf(t, db.error_ok(open_err), "open: %s", open_err.message) do return

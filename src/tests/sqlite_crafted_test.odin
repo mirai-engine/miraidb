@@ -74,7 +74,7 @@ test_malformed_sqlite_schemas_are_refused :: proc(t: ^testing.T) {
 		data, read_err := os.read_entire_file(fmt.tprintf("src/tests/fixtures/crafted/%s.sqlite", name), context.temp_allocator)
 		if read_err != nil do return db.errf(.Io, "cannot read %s", name)
 		path := fmt.tprintf("_test_malformed_%s.sqlite", name)
-		defer os.remove(path)
+		defer remove_db_files(path)
 		if write_err := os.write_entire_file(path, data); write_err != nil do return db.errf(.Io, "cannot write %s", path)
 		conn, err := db.embed_open(path)
 		if err.kind == .None do db.embed_close(conn)

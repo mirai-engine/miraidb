@@ -237,8 +237,8 @@ test_new_journal_syncs_its_directory :: proc(t: ^testing.T) {
 	journal := "_test_journal_dir.db-journal"
 	os.remove(path)
 	os.remove(journal)
-	defer os.remove(path)
-	defer os.remove(journal)
+	defer remove_db_files(path)
+	defer remove_db_files(journal)
 	if !testing.expect(t, db.sqlite_create_empty_file(path)) do return
 	conn, open_err := db.embed_open(path)
 	if !testing.expectf(t, db.error_ok(open_err), "open: %s", open_err.message) do return

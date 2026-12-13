@@ -42,7 +42,7 @@ mp_valid :: proc(t: ^testing.T, path: string, loc := #caller_location) {
 @(test)
 test_a_table_without_an_integer_key_keeps_its_rowids :: proc(t: ^testing.T) {
 	path := "_test_mirror_rowids.db"
-	defer os.remove(path)
+	defer remove_db_files(path)
 	// Rowids with gaps, as SQLite leaves them after deletes.
 	setup := []string {
 		"CREATE TABLE c (x INTEGER, y TEXT)",
@@ -70,7 +70,7 @@ test_a_table_without_an_integer_key_keeps_its_rowids :: proc(t: ^testing.T) {
 @(test)
 test_a_table_with_an_index_is_patched :: proc(t: ^testing.T) {
 	path := "_test_mirror_index.db"
-	defer os.remove(path)
+	defer remove_db_files(path)
 	setup := []string {
 		"CREATE TABLE tags (id INTEGER PRIMARY KEY, tag TEXT, n INTEGER)",
 		"CREATE INDEX tags_tag ON tags (tag)",
@@ -94,7 +94,7 @@ test_a_table_with_an_index_is_patched :: proc(t: ^testing.T) {
 @(test)
 test_a_commit_that_changed_nothing_leaves_the_file :: proc(t: ^testing.T) {
 	path := "_test_mirror_empty.db"
-	defer os.remove(path)
+	defer remove_db_files(path)
 	setup := []string{"CREATE TABLE e (id INTEGER PRIMARY KEY, v TEXT)", "INSERT INTO e VALUES (1, 'one')"}
 	if !mp_export(t, path, setup) do return
 	before, counted := db.sqlite_file_change_counter(path)
@@ -123,7 +123,7 @@ test_a_commit_that_changed_nothing_leaves_the_file :: proc(t: ^testing.T) {
 @(test)
 test_the_mirror_hears_the_row_each_change_replaced :: proc(t: ^testing.T) {
 	path := "_test_mirror_old_rows.db"
-	defer os.remove(path)
+	defer remove_db_files(path)
 	setup := []string {
 		"CREATE TABLE k (id INTEGER PRIMARY KEY, v TEXT)",
 		"CREATE TABLE r (x INTEGER, y TEXT)",
@@ -175,7 +175,7 @@ test_the_mirror_hears_the_row_each_change_replaced :: proc(t: ^testing.T) {
 @(test)
 test_a_rowid_deleted_and_taken_again_in_one_commit_stays :: proc(t: ^testing.T) {
 	path := "_test_mirror_rowid_reuse.db"
-	defer os.remove(path)
+	defer remove_db_files(path)
 	setup := []string {
 		"CREATE TABLE k (id INTEGER PRIMARY KEY, v TEXT)",
 		"WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 351) INSERT INTO k SELECT i, 'old' || i FROM s",
@@ -211,7 +211,7 @@ test_a_rowid_deleted_and_taken_again_in_one_commit_stays :: proc(t: ^testing.T) 
 @(test)
 test_an_index_is_patched_where_its_entries_sort :: proc(t: ^testing.T) {
 	path := "_test_mirror_index_patch.db"
-	defer os.remove(path)
+	defer remove_db_files(path)
 	setup := []string {
 		"CREATE TABLE w (id INTEGER PRIMARY KEY, word TEXT, n INTEGER, note TEXT, pad TEXT)",
 		"CREATE INDEX w_word ON w (word COLLATE NOCASE DESC, n)",
@@ -270,7 +270,7 @@ test_an_index_is_patched_where_its_entries_sort :: proc(t: ^testing.T) {
 @(test)
 test_an_index_page_left_without_entries_merges :: proc(t: ^testing.T) {
 	path := "_test_mirror_index_merge.db"
-	defer os.remove(path)
+	defer remove_db_files(path)
 	setup := []string {
 		"CREATE TABLE w (id INTEGER PRIMARY KEY, n INTEGER, pad TEXT)",
 		"CREATE INDEX w_pad ON w (pad)",
@@ -296,7 +296,7 @@ test_an_index_page_left_without_entries_merges :: proc(t: ^testing.T) {
 @(test)
 test_an_automatic_index_is_patched :: proc(t: ^testing.T) {
 	path := "_test_mirror_autoindex.db"
-	defer os.remove(path)
+	defer remove_db_files(path)
 	setup := []string {
 		"CREATE TABLE u (id INTEGER PRIMARY KEY, e TEXT UNIQUE, a INTEGER, b TEXT, UNIQUE (a, b))",
 		"CREATE TABLE p (x TEXT, y INTEGER, z TEXT, PRIMARY KEY (x, y))",
@@ -335,7 +335,7 @@ test_an_automatic_index_is_patched :: proc(t: ^testing.T) {
 @(test)
 test_rows_that_trade_rowids_in_one_commit_stay :: proc(t: ^testing.T) {
 	path := "_test_mirror_rowid_trade.db"
-	defer os.remove(path)
+	defer remove_db_files(path)
 	setup := []string {
 		"CREATE TABLE k (id INTEGER PRIMARY KEY, v TEXT)",
 		"CREATE INDEX k_v ON k (v)",
@@ -371,7 +371,7 @@ test_rows_that_trade_rowids_in_one_commit_stay :: proc(t: ^testing.T) {
 @(test)
 test_a_table_tree_grows_and_shrinks_in_place :: proc(t: ^testing.T) {
 	path := "_test_mirror_table_tree.db"
-	defer os.remove(path)
+	defer remove_db_files(path)
 	setup := []string {
 		"CREATE TABLE w (id INTEGER PRIMARY KEY, pad TEXT)",
 		"INSERT INTO w VALUES (1, 'first')",
@@ -408,7 +408,7 @@ test_a_table_tree_grows_and_shrinks_in_place :: proc(t: ^testing.T) {
 @(test)
 test_a_wide_row_between_small_ones_splits_its_leaf_in_three :: proc(t: ^testing.T) {
 	path := "_test_mirror_wide_row.db"
-	defer os.remove(path)
+	defer remove_db_files(path)
 	setup := []string {
 		"CREATE TABLE r (id INTEGER PRIMARY KEY, body TEXT)",
 		"WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 30) INSERT INTO r SELECT i, hex(zeroblob(60)) || i FROM s",
@@ -439,7 +439,7 @@ test_a_wide_row_between_small_ones_splits_its_leaf_in_three :: proc(t: ^testing.
 @(test)
 test_a_without_rowid_table_leaves_the_others_patched :: proc(t: ^testing.T) {
 	path := "_test_mirror_without_rowid.db"
-	defer os.remove(path)
+	defer remove_db_files(path)
 	setup := []string {
 		"CREATE TABLE kv (k TEXT PRIMARY KEY, v INTEGER) WITHOUT ROWID",
 		"CREATE TABLE r (id INTEGER PRIMARY KEY, v TEXT)",
@@ -476,8 +476,8 @@ test_a_without_rowid_table_leaves_the_others_patched :: proc(t: ^testing.T) {
 test_the_mirror_truncates_its_journal_and_hears_synchronous :: proc(t: ^testing.T) {
 	path := "_test_mirror_journal_mode.db"
 	journal := fmt.tprintf("%s-journal", path)
-	defer os.remove(path)
-	defer os.remove(journal)
+	defer remove_db_files(path)
+	defer remove_db_files(journal)
 	if !mp_export(t, path, {"CREATE TABLE j (id INTEGER PRIMARY KEY, v TEXT)", "INSERT INTO j VALUES (1, 'one')"}) do return
 	conn, open_err := db.embed_open(path, {persistent = true, create = false, durable = false})
 	if !testing.expectf(t, db.error_ok(open_err), "open: %s", open_err.message) do return

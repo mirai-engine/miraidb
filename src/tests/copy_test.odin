@@ -23,10 +23,10 @@ copy_store :: proc(t: ^testing.T, name: string) -> ^db.Store {
 test_copy_text_and_csv_roundtrip :: proc(t: ^testing.T) {
 	store := copy_store(t, "_test_copy_db_text")
 	if store == nil do return
-	defer db.store_close(store)
 	defer db.remove_tree("_test_copy_db_text")
-	defer os.remove("_test_copy.txt")
-	defer os.remove("_test_copy.csv")
+	defer db.store_close(store)
+	defer remove_db_files("_test_copy.txt")
+	defer remove_db_files("_test_copy.csv")
 
 	run_done(t, store, "CREATE TABLE src (id INTEGER PRIMARY KEY, name TEXT, n REAL, ok BOOLEAN)")
 	// A tab, a backslash, an empty string and NULLs: the four things a text dump
@@ -84,9 +84,9 @@ test_copy_text_and_csv_roundtrip :: proc(t: ^testing.T) {
 test_copy_options_and_column_lists :: proc(t: ^testing.T) {
 	store := copy_store(t, "_test_copy_db_options")
 	if store == nil do return
-	defer db.store_close(store)
 	defer db.remove_tree("_test_copy_db_options")
-	defer os.remove("_test_copy_opts.txt")
+	defer db.store_close(store)
+	defer remove_db_files("_test_copy_opts.txt")
 
 	// A column list leaves the others to their defaults, and DELIMITER and NULL
 	// spell the format differently.
@@ -111,9 +111,9 @@ test_copy_options_and_column_lists :: proc(t: ^testing.T) {
 test_copy_refuses_a_bad_row :: proc(t: ^testing.T) {
 	store := copy_store(t, "_test_copy_db_bad")
 	if store == nil do return
-	defer db.store_close(store)
 	defer db.remove_tree("_test_copy_db_bad")
-	defer os.remove("_test_copy_bad.txt")
+	defer db.store_close(store)
+	defer remove_db_files("_test_copy_bad.txt")
 
 	run_done(t, store, "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT NOT NULL)")
 

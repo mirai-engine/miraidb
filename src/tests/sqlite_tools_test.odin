@@ -198,7 +198,7 @@ test_reals_take_sqlite_s_text :: proc(t: ^testing.T) {
 test_the_mirror_keeps_its_header_when_a_root_splits :: proc(t: ^testing.T) {
 	path := "_test_tools_mirror.sqlite"
 	os.remove(path)
-	defer os.remove(path)
+	defer remove_db_files(path)
 	_ = os.write_entire_file(path, []u8{})
 	conn, open_err := db.embed_open(path)
 	if !testing.expectf(t, db.error_ok(open_err), "open: %s", open_err.message) do return
@@ -279,7 +279,7 @@ test_a_leaf_split_into_many_pages_keeps_its_page :: proc(t: ^testing.T) {
 	// access violation while it held the file's EXCLUSIVE lock.
 	path := "_test_tools_split.sqlite"
 	os.remove(path)
-	defer os.remove(path)
+	defer remove_db_files(path)
 	_ = os.write_entire_file(path, []u8{})
 	guard := Guard_Allocator{sizes = make(map[rawptr]int), backing = context.allocator}
 	defer delete(guard.sizes)
@@ -333,7 +333,7 @@ count_rows :: proc(args: []db.Value, user: rawptr) -> (db.Value, db.Error) {
 test_a_function_may_run_sql_inside_a_write_to_a_shared_file :: proc(t: ^testing.T) {
 	path := "_test_tools_eval.sqlite"
 	os.remove(path)
-	defer os.remove(path)
+	defer remove_db_files(path)
 	_ = os.write_entire_file(path, []u8{})
 	conn, open_err := db.embed_open(path)
 	if !testing.expectf(t, db.error_ok(open_err), "open: %s", open_err.message) do return
@@ -351,7 +351,7 @@ test_a_function_may_run_sql_inside_a_write_to_a_shared_file :: proc(t: ^testing.
 test_a_step_that_met_busy_runs_again :: proc(t: ^testing.T) {
 	path := "_test_tools_busy.sqlite"
 	os.remove(path)
-	defer os.remove(path)
+	defer remove_db_files(path)
 	_ = os.write_entire_file(path, []u8{})
 	first, first_err := db.embed_open(path)
 	if !testing.expect(t, db.error_ok(first_err)) do return
@@ -407,7 +407,7 @@ test_a_connection_catches_up_table_by_table :: proc(t: ^testing.T) {
 	// are reloaded now; their triggers do not run again.
 	path := "_test_tools_catch_up.sqlite"
 	os.remove(path)
-	defer os.remove(path)
+	defer remove_db_files(path)
 	_ = os.write_entire_file(path, []u8{})
 	a, a_err := db.embed_open(path)
 	if !testing.expectf(t, db.error_ok(a_err), "open: %s", a_err.message) do return
@@ -496,7 +496,7 @@ tools_fails :: proc(t: ^testing.T, conn: ^db.Embed_Conn, sql: string, message: s
 test_an_index_the_engine_cannot_build_is_kept :: proc(t: ^testing.T) {
 	path := "_test_tools_kept_index.sqlite"
 	os.remove(path)
-	defer os.remove(path)
+	defer remove_db_files(path)
 	_ = os.write_entire_file(path, []u8{})
 	{
 		a, a_err := db.embed_open(path)
@@ -561,7 +561,7 @@ test_an_index_needs_what_it_can_evaluate :: proc(t: ^testing.T) {
 test_an_index_calls_a_program_s_function :: proc(t: ^testing.T) {
 	path := "_test_tools_function_index.sqlite"
 	os.remove(path)
-	defer os.remove(path)
+	defer remove_db_files(path)
 	_ = os.write_entire_file(path, []u8{})
 	same :: proc(args: []db.Value, user: rawptr) -> (db.Value, db.Error) {
 		return args[0], db.ERROR_NONE
@@ -590,7 +590,7 @@ test_an_index_calls_a_program_s_function :: proc(t: ^testing.T) {
 test_a_negative_rowid_reaches_the_file :: proc(t: ^testing.T) {
 	path := "_test_tools_negative_rowid.sqlite"
 	os.remove(path)
-	defer os.remove(path)
+	defer remove_db_files(path)
 	_ = os.write_entire_file(path, []u8{})
 	{
 		conn, err := db.embed_open(path)
@@ -667,7 +667,7 @@ test_two_empty_texts_are_equal :: proc(t: ^testing.T) {
 	testing.expect_value(t, db.text_compare(nil_data, "a"), -1)
 	path := "_test_tools_empty_text.sqlite"
 	os.remove(path)
-	defer os.remove(path)
+	defer remove_db_files(path)
 	_ = os.write_entire_file(path, []u8{})
 	{
 		conn, err := db.embed_open(path)
@@ -706,7 +706,7 @@ test_an_omitted_key_follows_a_negative_one :: proc(t: ^testing.T) {
 test_an_added_column_goes_before_the_table_constraints :: proc(t: ^testing.T) {
 	path := "_test_tools_add_column.sqlite"
 	os.remove(path)
-	defer os.remove(path)
+	defer remove_db_files(path)
 	_ = os.write_entire_file(path, []u8{})
 	{
 		conn, err := db.embed_open(path)
@@ -890,7 +890,7 @@ test_an_index_expression_needs_its_columns :: proc(t: ^testing.T) {
 test_a_without_rowid_index_holds_each_key_column_once :: proc(t: ^testing.T) {
 	path := "_test_tools_without_rowid_index.sqlite"
 	os.remove(path)
-	defer os.remove(path)
+	defer remove_db_files(path)
 	_ = os.write_entire_file(path, []u8{})
 	{
 		conn, err := db.embed_open(path)
@@ -967,7 +967,7 @@ test_an_insert_without_a_statement_journal_keeps_its_rows :: proc(t: ^testing.T)
 test_a_schema_past_page_one_accounts_for_every_byte :: proc(t: ^testing.T) {
 	path := "_test_tools_master_tree.sqlite"
 	os.remove(path)
-	defer os.remove(path)
+	defer remove_db_files(path)
 	_ = os.write_entire_file(path, []u8{})
 	conn, open_err := db.embed_open(path)
 	if !testing.expectf(t, db.error_ok(open_err), "open: %s", open_err.message) do return
@@ -998,7 +998,7 @@ Catch_Up_Seen :: struct {
 test_a_catch_up_lists_the_rows_another_process_changed :: proc(t: ^testing.T) {
 	path := "_test_tools_catch_up_rows.sqlite"
 	os.remove(path)
-	defer os.remove(path)
+	defer remove_db_files(path)
 	_ = os.write_entire_file(path, []u8{})
 	a, a_err := db.embed_open(path)
 	if !testing.expectf(t, db.error_ok(a_err), "open: %s", a_err.message) do return

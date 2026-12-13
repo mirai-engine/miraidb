@@ -264,7 +264,7 @@ test_window_function_is_fed_incrementally :: proc(t: ^testing.T) {
 test_two_connections_share_a_sqlite_file :: proc(t: ^testing.T) {
 	path := "_test_shared.db"
 	os.remove(path)
-	defer os.remove(path)
+	defer remove_db_files(path)
 	testing.expect(t, db.sqlite_create_empty_file(path))
 	first, first_err := db.embed_open(path)
 	testing.expect(t, db.error_ok(first_err))
@@ -291,7 +291,7 @@ test_two_connections_share_a_sqlite_file :: proc(t: ^testing.T) {
 test_exec_sees_another_connection_commit :: proc(t: ^testing.T) {
 	path := "_test_shared_exec.db"
 	os.remove(path)
-	defer os.remove(path)
+	defer remove_db_files(path)
 	testing.expect(t, db.sqlite_create_empty_file(path))
 	first, first_err := db.embed_open(path)
 	testing.expect(t, db.error_ok(first_err))
@@ -334,7 +334,7 @@ test_shared_files_outlive_the_opener_allocator :: proc(t: ^testing.T) {
 
 	held := "_test_registry_held.db"
 	os.remove(held)
-	defer os.remove(held)
+	defer remove_db_files(held)
 	testing.expect(t, db.sqlite_create_empty_file(held))
 	first, first_err := db.embed_open(held)
 	testing.expect(t, db.error_ok(first_err))
@@ -360,7 +360,7 @@ test_shared_files_outlive_the_opener_allocator :: proc(t: ^testing.T) {
 test_attached_databases_are_written :: proc(t: ^testing.T) {
 	path := "_test_attached_write.db"
 	os.remove(path)
-	defer os.remove(path)
+	defer remove_db_files(path)
 	conn, open_err := db.embed_open(":memory:")
 	testing.expect(t, db.error_ok(open_err))
 	defer db.embed_close(conn)

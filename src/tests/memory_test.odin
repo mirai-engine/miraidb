@@ -108,6 +108,8 @@ expect_nothing_left :: proc(
 	path := name
 	db.remove_tree(path)
 	defer db.remove_tree(path)
+	// A .sqlite file keeps its journal between commits; it goes with the file.
+	defer remove_db_files(path)
 	if mode == .Sqlite_File do testing.expect(t, db.sqlite_create_empty_file(path), loc = loc)
 
 	track: mem.Tracking_Allocator
@@ -179,7 +181,7 @@ test_a_file_read_into_another_allocator_leaves_nothing :: proc(t: ^testing.T) {
 	// file's destroy freed them with its own.
 	path := "_test_memory_validate.sqlite"
 	os.remove(path)
-	defer os.remove(path)
+	defer remove_db_files(path)
 	_ = os.write_entire_file(path, []u8{})
 	{
 		conn, err := db.embed_open(path)
@@ -214,7 +216,7 @@ test_two_connections_on_a_file_leave_nothing :: proc(t: ^testing.T) {
 	// names of what its own commits touched.
 	path := "_test_memory_two.sqlite"
 	os.remove(path)
-	defer os.remove(path)
+	defer remove_db_files(path)
 	_ = os.write_entire_file(path, []u8{})
 	track: mem.Tracking_Allocator
 	mem.tracking_allocator_init(&track, context.allocator)
@@ -652,6 +654,8 @@ test_a_streamed_aggregate_leaves_nothing :: proc(t: ^testing.T) {
 	path := "_test_memory_stream"
 	db.remove_tree(path)
 	defer db.remove_tree(path)
+	// A .sqlite file keeps its journal between commits; it goes with the file.
+	defer remove_db_files(path)
 	track: mem.Tracking_Allocator
 	mem.tracking_allocator_init(&track, context.allocator)
 	defer mem.tracking_allocator_destroy(&track)
@@ -1000,7 +1004,7 @@ test_literals_and_set_answers_leave_nothing :: proc(t: ^testing.T) {
 	// A blob literal's bytes, a scalar min/max's answer, DISTINCT's group keys,
 	// a missing table dropped IF EXISTS, an array written as text and the rows
 	// COPY TO formats.
-	defer os.remove("_test_memory_copy.txt")
+	defer remove_db_files("_test_memory_copy.txt")
 	expect_nothing_left(t, .Memory, "_test_memory_literals", {
 		"SELECT x'0102ff', length(x'00')",
 		"SELECT max('a', 'b'), min(3, 1, 2)",

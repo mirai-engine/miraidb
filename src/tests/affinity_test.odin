@@ -46,7 +46,7 @@ test_affinity_and_untyped_columns :: proc(t: ^testing.T) {
 	// The export keeps each value's class in the untyped column.
 	path := "_test_affinity.sqlite"
 	os.remove(path)
-	defer os.remove(path)
+	defer remove_db_files(path)
 	_, _, export_err := db.sqlite_file_write(reopened, path)
 	if !testing.expectf(t, db.error_ok(export_err), "export: %s", export_err.message) do return
 	imported, import_err := db.embed_open(path)
