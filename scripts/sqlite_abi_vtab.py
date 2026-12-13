@@ -235,6 +235,35 @@ def observe(lib, seen: dict) -> None:
         lib.sqlite3_finalize(stmt)
         return step, message, out, lib.sqlite3_changes(db)
 
+    # xBestIndex numbers the values xFilter gets 1 to n, each once: a number
+    # past them, or used twice, is its malfunction, which the statement
+    # reports (AUDIT-16 FAC-9).
+    def broken_best(numbers):
+        def best(vtab, info):
+            info = info.contents
+            used = 0
+            for i in range(info.nConstraint):
+                if info.aConstraint[i].usable and used < len(numbers):
+                    info.aConstraintUsage[i].argvIndex = numbers[used]
+                    used += 1
+            info.estimatedCost = 10.0
+            return 0
+        return best
+
+    for name, numbers in ((b"past_end", (9,)), (b"twice", (1, 1))):
+        broken = module(
+            xConnect=CONSTRUCT(series_connect), xBestIndex=BEST(broken_best(numbers)), xDisconnect=ONE(disconnect),
+            xOpen=OPEN(series_open), xClose=ONE(close), xFilter=FILTER(series_filter), xNext=ONE(series_next),
+            xEof=ONE(series_eof), xColumn=COLUMN(series_column), xRowid=ROWID(series_rowid),
+        )
+        lib.sqlite3_create_module(db, b"series_" + name, ctypes.byref(broken), None)
+
+    # SQLite refuses at prepare and the facade, which plans a virtual table
+    # when the statement runs, at the first step: the code and the message
+    # are what is compared.
+    for sql in (b"SELECT value FROM series_past_end(1, 5)", b"SELECT value FROM series_twice(1, 5)"):
+        seen[f"series malfunction: {sql!r}"] = rows(sql)[:2]
+
     for sql in (
         b"SELECT value FROM series(1, 5)",
         b"SELECT * FROM series(2, 10, 3)",
@@ -432,6 +461,17 @@ def observe(lib, seen: dict) -> None:
     seen["kvmod: collated"] = rows(b"SELECT count(*) FROM kv9 WHERE k = 'A' COLLATE nocase")
     seen["kvmod: plain"] = rows(b"SELECT count(*) FROM kv9 WHERE k = 'a'")
     seen["kvmod: constraint collations"] = sorted(set(collations))
+    # A module that takes on no constraint (omit 0) leaves every operator to
+    # the query: the facade checked each as an equality, and `v > 1` answered
+    # no rows (AUDIT-16 FAC-1).
+    for sql in (
+        b"SELECT k, v FROM kv9 WHERE v > 1 ORDER BY k",
+        b"SELECT k, v FROM kv9 WHERE v <= 3 ORDER BY k",
+        b"SELECT k FROM kv9 WHERE k >= 'b' ORDER BY k",
+        b"SELECT k FROM kv9 WHERE k = 'A' COLLATE nocase ORDER BY k",
+        b"SELECT k FROM kv9 WHERE k <> 'a' AND v < 100 ORDER BY k",
+    ):
+        seen[f"kvmod operators: {sql!r}"] = rows(sql)
     # The ORDER BY of a query that reads only the table is offered.
     orders.clear()
     seen["kvmod: ordered"] = rows(b"SELECT k, v FROM kv9 ORDER BY v DESC, k")

@@ -239,9 +239,23 @@ module_scan :: proc(
 	}
 	defer if info.needToFreeIdxStr != 0 && info.idxStr != nil do sqlite3_free(rawptr(info.idxStr))
 
-	// The values xFilter receives, in the order xBestIndex numbered them.
+	// The values xFilter receives, in the order xBestIndex numbered them. As
+	// in SQLite, the numbers are 1 to n, each once, and only on a usable
+	// constraint; anything else is xBestIndex's malfunction. A gap handed
+	// xFilter a value nobody set, and a number past the constraints read past
+	// them (AUDIT-16 FAC-9).
 	count := 0
-	for i in 0 ..< n do count = max(count, int(usage[i].argvIndex))
+	taken := make([]bool, n + 1, context.temp_allocator)
+	for i in 0 ..< n {
+		index := int(usage[i].argvIndex)
+		if index == 0 do continue
+		if index < 0 || index > n || taken[index] || offered[i].usable == 0 {
+			return engine.errf(.Invalid_Argument, "%s.xBestIndex malfunction", entry.name)
+		}
+		taken[index] = true
+		count = max(count, index)
+	}
+	for index in 1 ..= count do if !taken[index] do return engine.errf(.Invalid_Argument, "%s.xBestIndex malfunction", entry.name)
 	arguments := make([]engine.Value, count, context.temp_allocator)
 	for i in 0 ..< n {
 		if index := int(usage[i].argvIndex); index > 0 do arguments[index - 1] = values[i]
@@ -275,10 +289,13 @@ module_scan :: proc(
 			engine.value_deep_free(call.result, context.allocator)
 			context_release(&call)
 		}
-		// A constraint the module did not take on is checked here.
+		// An argument of a table-valued call the module did not take on is
+		// checked here, as the equality it is. The WHERE's own terms are the
+		// executor's to apply, with their operator and collation: checking
+		// them here as equalities dropped every row of `v > 5` (AUDIT-16 FAC-1).
 		keep := true
 		for constraint, i in constraints {
-			if usage[i].omit != 0 || constraint.column < 0 || constraint.column >= columns do continue
+			if !constraint.argument || usage[i].omit != 0 || constraint.column < 0 || constraint.column >= columns do continue
 			order, ok := engine.value_compare(row.values[constraint.column], values[i])
 			if !ok || order != .Equal do keep = false
 		}

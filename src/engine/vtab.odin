@@ -30,6 +30,10 @@ Vtab_Constraint :: struct {
 	// collation is the comparison the term asks for: its COLLATE, or the
 	// column's declared one, or BINARY (sqlite3_vtab_collation).
 	collation: string,
+	// argument marks a HIDDEN column bound by a table-valued call's argument.
+	// The executor applies the WHERE to the rows a module returns, but not
+	// these: a module that does not take one on is checked by its caller.
+	argument: bool,
 }
 
 VTAB_OP_EQ :: u8(2)
@@ -342,7 +346,7 @@ vtab_materialize :: proc(tx: ^Tx, vtab: ^Vtab, args: []Value) -> (^Table, Error)
 	for column, i in vtab.columns {
 		if next >= len(args) do break
 		if !column.hidden do continue
-		append(&constraints, Vtab_Constraint{column = i, op = VTAB_OP_EQ, usable = true})
+		append(&constraints, Vtab_Constraint{column = i, op = VTAB_OP_EQ, usable = true, argument = true})
 		next += 1
 	}
 	if next < len(args) {
