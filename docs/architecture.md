@@ -235,7 +235,10 @@ non-unique entry.
 
 `Tx` has two modes:
 
-- `tx_begin_write` takes the store's write lock and stages writes.
+- `tx_begin_write` takes the store's writer and stages writes; its commit takes
+  the store's lock only while it logs and applies (stores with page-backed tables
+  still take the lock at begin). A checked begin gives up after the session's
+  `writer_wait` with "database is locked".
 - `tx_begin_read` takes the read lock and rejects writes.
 
 Staged writes live in `Tx_State`:
@@ -697,8 +700,8 @@ diff. Their deltas are correct; making them incremental is a refinement
   forged 64-bit length cannot ask for gigabytes or wrap negative.
 - `Store_Options.compact_after_bytes` starts a worker thread that calls
   `store_background_compact_step`: it rewrites the log as one snapshot record
-  when the log passes the threshold, taking the same write lock compaction always
-  takes (writers pause, they do not fail). The worker sets `context.allocator` to
+  when the log passes the threshold, taking the writer, as compaction always does
+  (writers pause, they do not fail). The worker sets `context.allocator` to
   the store's allocator, so a custom allocator handed to such a store must be
   safe to use from another thread. `compact_floor` waits for the log to double
   after a rewrite, because a snapshot of a wide database can be larger than the
