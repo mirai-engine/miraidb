@@ -194,3 +194,57 @@ test_a_first_record_with_another_sequence_refuses_to_open :: proc(t: ^testing.T)
 	if store != nil do db.store_close(store)
 	testing.expect_value(t, len(recovery_file(memory, "first/log")), size)
 }
+
+// snapshot_workload writes five rows, a snapshot of them, and a sixth row after
+// it. The snapshot is the one `miraidb snapshot` writes; a compaction removes
+// its own once the log holds the same state.
+@(private = "file")
+snapshot_workload :: proc(memory: ^db.Vfs, name: string) -> bool {
+	store, err := db.store_open(name, {persistent = true, create = true, durable = true, vfs = memory})
+	if err.kind != .None {
+		db.error_free(&err)
+		return false
+	}
+	defer db.store_close(store)
+	recovery_exec(store, "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
+	for i in 1 ..= 5 do recovery_exec(store, fmt.tprintf("INSERT INTO t VALUES (%d, 'row %d')", i, i))
+	snapshot_err := db.store_snapshot(store)
+	defer db.error_free(&snapshot_err)
+	if snapshot_err.kind != .None do return false
+	return recovery_exec(store, "INSERT INTO t VALUES (6, 'after the snapshot')")
+}
+
+// A snapshot whose bytes do not check is ignored, and the log, which holds
+// every commit, rebuilds the database. A damaged snapshot used
+// to refuse the open, and a damaged base_seq, outside the CRC, was believed: the
+// replay skipped the commits it claimed (AUDIT-16 DUR-11). A snapshot written
+// before the header had its own CRC still loads.
+@(test)
+test_a_damaged_snapshot_falls_back_to_the_log :: proc(t: ^testing.T) {
+	for damage in ([]string{"payload", "base_seq", "none (old header)"}) {
+		memory := db.vfs_memory_new()
+		defer db.vfs_memory_destroy(memory)
+		if !testing.expectf(t, snapshot_workload(memory, "snap"), "%s: workload", damage) do continue
+		data := recovery_file(memory, "snap/snapshot")
+		if !testing.expectf(t, len(data) > db.SNAPSHOT_HEADER_LEN, "%s: no snapshot", damage) do continue
+		switch damage {
+		case "payload":
+			data[len(data) - 1] ~= 0x01
+		case "base_seq":
+			// The snapshot claims 64 commits more than it holds.
+			data[16] ~= 0x40
+		case:
+			// The flags and the header CRC of a snapshot written before them.
+			for i in 12 ..< 16 do data[i] = 0
+			for i in 36 ..< 40 do data[i] = 0
+		}
+		store, err := db.store_open("snap", {persistent = true, vfs = memory})
+		if !testing.expectf(t, err.kind == .None, "%s: open: %s", damage, err.message) {
+			db.error_free(&err)
+			continue
+		}
+		testing.expectf(t, store.snapshot_ignored == (damage != "none (old header)"), "%s: snapshot_ignored is %v", damage, store.snapshot_ignored)
+		testing.expectf(t, recovery_count(store, "SELECT count(*) FROM t") == 6, "%s: rows lost", damage)
+		db.store_close(store)
+	}
+}

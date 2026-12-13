@@ -10,16 +10,25 @@ import "core:sync"
 //
 // File layout:
 //
-//	header  40 bytes: "MIRASNP1" + u32 version | u32 reserved | u64 base_seq
-//	                  | u64 payload_len | u32 payload_crc32c | u32 reserved
+//	header  40 bytes: "MIRASNP1" + u32 version | u32 flags | u64 base_seq
+//	                  | u64 payload_len | u32 payload_crc32c | u32 header_crc32c
 //	payload         : the same op list a compacted log record holds
 //
 // The payload uses the commit log encoding, so both files share one decoder and
-// one format version.
+// one format version. With flag 1 the last field is the CRC of the 36 bytes
+// before it, so base_seq and the length are checked too (AUDIT-16 DUR-11); a
+// snapshot written before the flag has 0 in both and is read as before.
+//
+// A snapshot is never the only copy of what it holds. One written on request
+// (`miraidb snapshot`) leaves the log whole. A compaction writes one, replaces
+// the log with a single record holding the same state, and then removes it; one
+// that stopped half way leaves the old log, still whole. An open that finds the
+// snapshot damaged ignores it and replays the log from its start.
 
 SNAPSHOT_MAGIC :: "MIRASNP1"
 SNAPSHOT_VERSION :: LOG_VERSION
 SNAPSHOT_HEADER_LEN :: 40
+SNAPSHOT_FLAG_HEADER_CRC :: u32(1)
 
 store_snapshot_path :: proc(directory: string) -> string {
 	return strings.concatenate({directory, "/snapshot"})
@@ -86,11 +95,11 @@ store_write_snapshot_payload :: proc(store: ^Store, payload: []u8) -> Error {
 	defer delete(data)
 	copy(data[:8], SNAPSHOT_MAGIC)
 	put_u32_le(data[8:12], SNAPSHOT_VERSION)
-	put_u32_le(data[12:16], 0)
+	put_u32_le(data[12:16], SNAPSHOT_FLAG_HEADER_CRC)
 	put_u64_le(data[16:24], store.commit_seq)
 	put_u64_le(data[24:32], u64(len(payload)))
 	put_u32_le(data[32:36], crc32c(payload))
-	put_u32_le(data[36:40], 0)
+	put_u32_le(data[36:40], crc32c(data[:36]))
 	copy(data[SNAPSHOT_HEADER_LEN:], payload)
 	if write_err := vfs_write_all(file, data); write_err.kind != .None {
 		fs.ops.close(file)
@@ -114,7 +123,10 @@ store_write_snapshot_payload :: proc(store: ^Store, payload: []u8) -> Error {
 
 // store_load_snapshot applies the snapshot file if one exists and leaves
 // commit_seq at the snapshot boundary. Replay then skips everything at or below
-// that sequence.
+// that sequence. A snapshot whose bytes do not check is ignored, and the replay
+// starts from the log's first record (AUDIT-16 DUR-11): store.snapshot_ignored
+// says so. One that checks but cannot be applied, or that a newer build wrote,
+// still fails the open.
 store_load_snapshot :: proc(store: ^Store) -> Error {
 	path := store_snapshot_path(store.path)
 	defer delete(path)
@@ -130,15 +142,32 @@ store_load_snapshot :: proc(store: ^Store) -> Error {
 		return error_wrap(read_err, .Io, "cannot read the snapshot %s: %s", path, read_err.message)
 	}
 	defer delete(data)
-	if len(data) < SNAPSHOT_HEADER_LEN {
-		return errf(.Corrupt_Log, "%s is shorter than a snapshot header", path)
+	payload, base_seq, damaged, check_err := snapshot_check(data, path)
+	if check_err.kind != .None do return check_err
+	if damaged {
+		store.snapshot_ignored = true
+		return ERROR_NONE
 	}
-	if string(data[:8]) != SNAPSHOT_MAGIC {
-		return errf(.Corrupt_Log, "%s is not a miraidb snapshot (bad magic)", path)
+	if apply_err := store_apply_payload(store, payload, store.commit_seq + 1); apply_err.kind != .None {
+		return error_wrap(apply_err, .Corrupt_Log, "snapshot %s cannot be applied: %s", path, apply_err.message)
+	}
+	store.commit_seq = base_seq
+	return ERROR_NONE
+}
+
+// snapshot_check reads a snapshot's header. damaged is a file whose bytes do not
+// check (short, bad magic, bad length, a CRC that fails); err is one this build
+// must not read past (a newer or older format).
+@(private = "file")
+snapshot_check :: proc(data: []u8, path: string) -> (payload: []u8, base_seq: u64, damaged: bool, err: Error) {
+	if len(data) < SNAPSHOT_HEADER_LEN || string(data[:8]) != SNAPSHOT_MAGIC do return nil, 0, true, ERROR_NONE
+	flags := get_u32_le(data[12:16])
+	if flags & SNAPSHOT_FLAG_HEADER_CRC != 0 && crc32c(data[:36]) != get_u32_le(data[36:40]) {
+		return nil, 0, true, ERROR_NONE
 	}
 	version := get_u32_le(data[8:12])
 	if version > SNAPSHOT_VERSION {
-		return errf(
+		return nil, 0, false, errf(
 			.Format_Too_New,
 			"%s uses snapshot format %d, this build reads %d",
 			path,
@@ -147,7 +176,7 @@ store_load_snapshot :: proc(store: ^Store) -> Error {
 		)
 	}
 	if version < SNAPSHOT_VERSION {
-		return errf(
+		return nil, 0, false, errf(
 			.Corrupt_Log,
 			"%s uses snapshot format %d, this build reads %d",
 			path,
@@ -155,19 +184,9 @@ store_load_snapshot :: proc(store: ^Store) -> Error {
 			SNAPSHOT_VERSION,
 		)
 	}
-	base_seq := get_u64_le(data[16:24])
-	payload_len := int(get_u64_le(data[24:32]))
-	stored_crc := get_u32_le(data[32:36])
-	if payload_len < 0 || SNAPSHOT_HEADER_LEN + payload_len != len(data) {
-		return errf(.Corrupt_Log, "%s has a truncated snapshot payload", path)
-	}
-	payload := data[SNAPSHOT_HEADER_LEN:]
-	if crc32c(payload) != stored_crc {
-		return errf(.Corrupt_Log, "%s has a corrupt snapshot payload", path)
-	}
-	if apply_err := store_apply_payload(store, payload, store.commit_seq + 1); apply_err.kind != .None {
-		return error_wrap(apply_err, .Corrupt_Log, "snapshot %s cannot be applied: %s", path, apply_err.message)
-	}
-	store.commit_seq = base_seq
-	return ERROR_NONE
+	payload_len := get_u64_le(data[24:32])
+	if payload_len != u64(len(data) - SNAPSHOT_HEADER_LEN) do return nil, 0, true, ERROR_NONE
+	payload = data[SNAPSHOT_HEADER_LEN:]
+	if crc32c(payload) != get_u32_le(data[32:36]) do return nil, 0, true, ERROR_NONE
+	return payload, get_u64_le(data[16:24]), false, ERROR_NONE
 }

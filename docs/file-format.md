@@ -233,12 +233,19 @@ A snapshot is a standalone copy of the state at one commit sequence. It is
 optional: the log alone always rebuilds the database.
 
 ```
-header  40 bytes: "MIRASNP1" + u32 version + u32 reserved + u64 base_seq
-                  + u64 payload_len + u32 payload_crc32c + u32 reserved
+header  40 bytes: "MIRASNP1" + u32 version + u32 flags + u64 base_seq
+                  + u64 payload_len + u32 payload_crc32c + u32 header_crc32c
 payload         : the op list a compacted log record holds
 ```
 
 - `base_seq` is the commit sequence the state reflects.
+- With flag 1, `header_crc32c` is the CRC32C of the 36 bytes before it, so
+  `base_seq` and the length are checked as well as the payload. A snapshot
+  written before the flag has 0 in both fields and is read as before.
+- A snapshot whose bytes do not check (short, bad magic, a length or a CRC that
+  does not match) is ignored, and the open replays the log from its first
+  record: the log always holds what the snapshot does. One from a newer format,
+  or one that checks and cannot be applied, still fails the open.
 - The payload uses the commit log encoding and the same format version.
 - Startup applies the snapshot, sets `commit_seq = base_seq`, then replays only
   the records with a higher sequence.

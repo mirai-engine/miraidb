@@ -348,6 +348,9 @@ Store :: struct {
 	// repairing, the damage and what followed it.
 	repair_log:          bool,
 	log_cut_bytes:       i64,
+	// snapshot_ignored says the open found the snapshot damaged and rebuilt the
+	// state from the log alone, which holds it whole (AUDIT-16 DUR-11).
+	snapshot_ignored:    bool,
 	replay_buffer_bytes: int,
 	// stats holds what ANALYZE measured, keyed by table name, and stats_seq the
 	// sequence it was measured at. It is a planner cache: see stats.odin.
