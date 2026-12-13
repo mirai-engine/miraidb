@@ -1807,6 +1807,11 @@ store_compact :: proc(store: ^Store) -> Error {
 	}
 	sync.lock(&store.mutex)
 	defer sync.unlock(&store.mutex)
+	// A log whose sync failed stays refused until the database is reopened: a
+	// compaction would open a fresh one and forget it (AUDIT-14 D-10).
+	if store.log.sync_failed {
+		return errf(.Io, "the database must be reopened: a sync of its log failed")
+	}
 	payload := store_state_payload(store)
 	defer delete(payload)
 	// Compaction replaces the log file, so it needs the reader byte exclusively:

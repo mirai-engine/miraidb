@@ -175,3 +175,41 @@ test_crash_at_every_step :: proc(t: ^testing.T) {
 	}
 	log.infof("crash sweep: %s", strings.to_string(report))
 }
+
+// A failed fsync may have lost pages the kernel then forgets about, so a later
+// fsync that succeeds proves nothing. The store refuses every commit after the
+// first failed sync, compaction included, until it is reopened; the reopened
+// database holds what was confirmed and not the commit that failed
+// (AUDIT-14 D-10).
+@(test)
+test_failed_sync_poisons_the_log :: proc(t: ^testing.T) {
+	memory := db.vfs_memory_new()
+	defer db.vfs_memory_destroy(memory)
+	fault := db.vfs_fault_new(memory)
+	defer db.vfs_fault_destroy(fault)
+	store, open_err := db.store_open("poison", {persistent = true, create = true, durable = true, vfs = fault})
+	if !testing.expect(t, db.error_ok(open_err)) do return
+	testing.expect(t, db.error_ok(run_err(t, store, "CREATE TABLE t (id INTEGER PRIMARY KEY)")))
+	testing.expect(t, db.error_ok(run_err(t, store, "INSERT INTO t VALUES (1)")))
+	db.vfs_fault_arm(fault, .Sync, 1)
+	failed := run_err(t, store, "INSERT INTO t VALUES (2)")
+	testing.expect(t, !db.error_ok(failed), "the commit whose sync failed reports it")
+	db.vfs_fault_arm(fault, .None, 0)
+	later := run_err(t, store, "INSERT INTO t VALUES (3)")
+	testing.expectf(t, strings.contains(later.message, "must be reopened"), "a later commit is refused: %q", later.message)
+	compact_err := db.store_compact(store)
+	testing.expectf(t, strings.contains(compact_err.message, "must be reopened"), "compaction is refused: %q", compact_err.message)
+	db.error_free(&compact_err)
+	db.store_close(store)
+
+	reopened, reopen_err := db.store_open("poison", {persistent = true, create = false, durable = true, vfs = memory})
+	if !testing.expect(t, db.error_ok(reopen_err)) do return
+	defer db.store_close(reopened)
+	testing.expect(t, db.error_ok(run_err(t, reopened, "INSERT INTO t VALUES (4)")), "the reopened database commits")
+	result, query_err := db.sql_execute(reopened, "SELECT id FROM t ORDER BY id")
+	defer db.sql_result_destroy(&result)
+	testing.expect(t, db.error_ok(query_err))
+	ids := make([dynamic]i64, context.temp_allocator)
+	for row in result.rows do append(&ids, row[0].i)
+	testing.expectf(t, len(ids) == 2 && ids[0] == 1 && ids[1] == 4, "rows after the reopen: %v", ids[:])
+}

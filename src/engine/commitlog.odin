@@ -204,6 +204,12 @@ Commit_Log :: struct {
 	// its records; the group syncs once at its end (log_flush). A rotation
 	// still syncs, as the mode says.
 	deferred: bool,
+	// sync_failed is set by the first fsync of the log that fails. The kernel
+	// may have dropped the pages it could not write, so a later fsync that
+	// succeeds proves nothing: the log refuses every commit until the database
+	// is reopened and replays what the disk really holds (AUDIT-14 D-10, as
+	// PostgreSQL's PANIC).
+	sync_failed: bool,
 	// memory_mode keeps the log in a buffer instead of a file: commits are still
 	// recorded (for simulation and tests) but nothing is durable.
 	memory_mode: bool,
@@ -394,7 +400,7 @@ log_rotate :: proc(log: ^Commit_Log, next_seq: u64) -> Error {
 		// log no open accepts. Batched skipped it and kept counting its pending
 		// commits into the new segment (AUDIT-14 D-7).
 		if log.durability != .None {
-			if sync_err := log_file_sync(log.file); sync_err.kind != .None {
+			if sync_err := log_sync(log); sync_err.kind != .None {
 				return error_wrap(sync_err, .Io, "cannot sync %s before opening the next segment: %v", log.path, sync_err.message)
 			}
 			log.pending = 0
@@ -478,6 +484,9 @@ log_append :: proc(log: ^Commit_Log, commit_seq: u64, payload: []u8) -> Error {
 			return rotate_err
 		}
 	}
+	if log.sync_failed {
+		return errf(.Io, "the database must be reopened: a sync of its log failed")
+	}
 	if log.file == nil {
 		// A database's log that a failed rotation or compaction left closed
 		// refuses the commit: reporting it applied would lose it (D8).
@@ -494,16 +503,25 @@ log_append :: proc(log: ^Commit_Log, commit_seq: u64, payload: []u8) -> Error {
 	if log.deferred do return ERROR_NONE
 	#partial switch log.durability {
 	case .Full:
-		if sync_err := log_file_sync(log.file); sync_err.kind != .None do return log_append_undo(log, record_offset, sync_err)
+		if sync_err := log_sync(log); sync_err.kind != .None do return log_append_undo(log, record_offset, sync_err)
 	case .Batched:
 		log.pending += 1
 		if log.pending >= LOG_SYNC_BATCH {
-			if sync_err := log_file_sync(log.file); sync_err.kind != .None do return log_append_undo(log, record_offset, sync_err)
+			if sync_err := log_sync(log); sync_err.kind != .None do return log_append_undo(log, record_offset, sync_err)
 			log.pending = 0
 		}
 	case .None:
 	}
 	return ERROR_NONE
+}
+
+// log_sync syncs the live segment, and remembers a failure for good.
+@(private)
+log_sync :: proc(log: ^Commit_Log) -> Error {
+	if log.sync_failed do return errf(.Io, "the database must be reopened: a sync of its log failed")
+	sync_err := log_file_sync(log.file)
+	if sync_err.kind != .None do log.sync_failed = true
+	return sync_err
 }
 
 // log_append_undo takes back a record whose write or sync failed, so the commit
@@ -1229,7 +1247,7 @@ log_flush :: proc(log: ^Commit_Log) -> Error {
 	if log == nil || log.file == nil do return ERROR_NONE
 	log.pending = 0
 	if log.durability == .None do return ERROR_NONE
-	if sync_err := log_file_sync(log.file); sync_err.kind != .None {
+	if sync_err := log_sync(log); sync_err.kind != .None {
 		return error_wrap(sync_err, .Io, "cannot sync the commit log: %v", sync_err.message)
 	}
 	return ERROR_NONE
