@@ -1862,22 +1862,74 @@ store_op_decode :: proc(r: ^Byte_Reader, alloc: mem.Allocator) -> (Store_Op, Err
 // in-memory databases too, which is how they escape to a file.
 store_vacuum_into :: proc(store: ^Store, path: string) -> Error {
 	if len(path) == 0 do return errf(.Invalid_Argument, "VACUUM INTO needs a file path")
-	if store.vfs != nil {
-		return errf(.Sql_Unsupported, "VACUUM INTO needs the OS file system")
+	log_path := strings.concatenate({path, "/log"}, context.temp_allocator)
+	if store.vfs == nil {
+		if os.exists(path) do return errf(.Io, "%s already exists", path)
+	} else if log_file_exists(store.vfs, log_path) {
+		return errf(.Io, "%s already exists", path)
 	}
-	if os.exists(path) do return errf(.Io, "%s already exists", path)
-	// A database is a directory holding the log, so the copy needs one too.
-	if mkdir_err := os.make_directory_all(path); mkdir_err != nil {
-		return errf(.Io, "cannot create %s: %v", path, mkdir_err)
+	// The copy is written under a name of its own and renamed to `path` once
+	// its log is synced, as SQLite writes it: a copy that failed or a crash
+	// halfway left a database at `path` holding part of the state, or none,
+	// that the next VACUUM INTO refused as existing (DUR-14). A staging copy a
+	// crash left behind goes first.
+	staging := strings.concatenate({path, ".partial"}, context.temp_allocator)
+	staging_log := strings.concatenate({staging, "/log"}, context.temp_allocator)
+	fs := log_vfs_or_os(store.vfs)
+	if store.vfs == nil {
+		if remove_err := remove_tree(staging); remove_err != nil && os.exists(staging) {
+			return errf(.Io, "cannot clear %s: %v", staging, remove_err)
+		}
+		// A database is a directory holding the log, so the copy needs one too.
+		if mkdir_err := os.make_directory_all(staging); mkdir_err != nil {
+			return errf(.Io, "cannot create %s: %v", staging, mkdir_err)
+		}
+	} else if log_file_exists(store.vfs, staging_log) {
+		if remove_err := fs.ops.remove(fs, staging_log); remove_err.kind != .None do return remove_err
 	}
-	sync.lock(&store.mutex)
-	defer sync.unlock(&store.mutex)
-	payload := store_state_payload(store)
-	defer delete(payload)
-	base := store.commit_seq == 0 ? u64(0) : store.commit_seq - 1
-	log_path := strings.concatenate({path, "/log"})
-	defer delete(log_path)
-	return log_write_snapshot(log_path, base, store.commit_seq, payload)
+	abandon :: proc(store: ^Store, fs: ^Vfs, staging, staging_log: string) {
+		if store.vfs == nil {
+			_ = remove_tree(staging)
+		} else if log_file_exists(store.vfs, staging_log) {
+			error_drop(fs.ops.remove(fs, staging_log))
+		}
+	}
+	{
+		sync.lock(&store.mutex)
+		defer sync.unlock(&store.mutex)
+		payload := store_state_payload(store)
+		defer delete(payload)
+		base := store.commit_seq == 0 ? u64(0) : store.commit_seq - 1
+		if write_err := log_write_snapshot(staging_log, base, store.commit_seq, payload, store.vfs); write_err.kind != .None {
+			abandon(store, fs, staging, staging_log)
+			return write_err
+		}
+	}
+	// The copy goes into place whole: on the OS its staging directory is
+	// renamed; a VFS has no directories, so its log is.
+	rename_err: Error
+	if store.vfs == nil {
+		if sync_err := fs.ops.sync_dir(fs, staging); sync_err.kind != .None {
+			abandon(store, fs, staging, staging_log)
+			return sync_err
+		}
+		rename_err = fs.ops.rename(fs, staging, path)
+	} else {
+		rename_err = fs.ops.rename(fs, staging_log, log_path)
+	}
+	if rename_err.kind != .None {
+		abandon(store, fs, staging, staging_log)
+		return rename_err
+	}
+	parent := path
+	for i := len(parent) - 1; i >= 0; i -= 1 {
+		if parent[i] == '/' || parent[i] == '\\' {
+			parent = parent[:i]
+			break
+		}
+		if i == 0 do parent = ""
+	}
+	return fs.ops.sync_dir(fs, parent)
 }
 
 // store_compact writes a snapshot and rewrites the log as one record holding the

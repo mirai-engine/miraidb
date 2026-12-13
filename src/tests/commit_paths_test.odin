@@ -245,3 +245,60 @@ test_a_close_whose_sync_fails_reports_it :: proc(t: ^testing.T) {
 	testing.expect(t, fired, "the close synced the log")
 	testing.expect(t, !db.error_ok(close_err), "the close reported its failed sync")
 }
+
+@(private = "file")
+VACUUM_ROWS :: 20
+
+// vacuum_workload fills a database and copies it with VACUUM INTO.
+@(private = "file")
+vacuum_workload :: proc(t: ^testing.T, vfs: ^db.Vfs) {
+	store, err := db.store_open("source", {persistent = true, create = true, durable = true, vfs = vfs})
+	if !db.error_ok(err) {
+		db.error_free(&err)
+		return
+	}
+	defer db.store_close(store)
+	if !db.error_ok(run_err(t, store, "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")) do return
+	if !db.error_ok(run_err(t, store, "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 20) INSERT INTO t SELECT x, printf('row %d', x) FROM c")) do return
+	copy_err := db.store_vacuum_into(store, "copy")
+	db.error_free(&copy_err)
+}
+
+// VACUUM INTO writes its copy under a name of its own and renames it into
+// place once synced: it wrote the copy at its path, so a crash halfway left a
+// database there holding part of the state, or none (DUR-14). The power goes
+// at every step: the copy is either not there or whole.
+@(test)
+test_a_vacuum_into_copy_is_whole_or_absent :: proc(t: ^testing.T) {
+	steps: u64
+	{
+		vfs := db.vfs_crash_new()
+		defer db.vfs_crash_destroy(vfs)
+		vacuum_workload(t, vfs)
+		steps = db.vfs_crash_steps(vfs)
+	}
+	testing.expect(t, steps > 10, "the workload reaches the disk")
+	whole, absent := 0, 0
+	for mode in ([?]db.Crash_Mode{.Process, .Power}) {
+		for step in 1 ..= steps {
+			vfs := db.vfs_crash_new()
+			db.vfs_crash_arm(vfs, step, mode)
+			vacuum_workload(t, vfs)
+			image := db.vfs_crash_take_image(vfs)
+			db.vfs_crash_destroy(vfs)
+			if image == nil do continue
+			defer db.vfs_memory_destroy(image)
+			copy, open_err := db.store_open("copy", {persistent = true, create = false, durable = false, vfs = image})
+			if !db.error_ok(open_err) {
+				db.error_free(&open_err)
+				absent += 1
+				continue
+			}
+			defer db.store_close(copy)
+			got := paths_store_count(copy, "SELECT count(*) FROM t")
+			testing.expectf(t, got == VACUUM_ROWS, "%v crash before step %d of %d: the copy holds %d rows", mode, step, steps, got)
+			whole += 1
+		}
+	}
+	testing.expectf(t, whole > 0 && absent > 0, "the crashes fell before and after the copy: %d whole, %d absent of %d steps", whole, absent, steps)
+}
