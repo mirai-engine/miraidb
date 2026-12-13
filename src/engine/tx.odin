@@ -655,7 +655,10 @@ tx_begin_write :: proc(store: ^Store) -> ^Tx {
 }
 
 // tx_begin_write_in begins a write transaction in a connection's session.
-tx_begin_write_in :: proc(session: ^Session, may_refuse := false) -> ^Tx {
+// waiter, when given, is the session whose writer_wait applies instead of
+// session's own: a host procedure writes as the store's default session and
+// waits as the connection that called it.
+tx_begin_write_in :: proc(session: ^Session, may_refuse := false, waiter: ^Session = nil) -> ^Tx {
 	store := session.store
 	tx := new(Tx)
 	tx.session = session
@@ -680,7 +683,8 @@ tx_begin_write_in :: proc(session: ^Session, may_refuse := false) -> ^Tx {
 	// reads of the live tables only a commit changes, which waits for the
 	// writer. A store with page-backed tables keeps the lock throughout: its
 	// page cache is not shared safely with a reader.
-	if tx_writer_take(store, may_refuse ? session : nil) {
+	waits_as := waiter != nil ? waiter : session
+	if tx_writer_take(store, may_refuse ? waits_as : nil) {
 		tx.writer_held = true
 		if store.has_paged {
 			tx.locked = true
@@ -716,8 +720,8 @@ tx_writer_take :: proc(store: ^Store, session: ^Session) -> bool {
 
 // tx_begin_write_checked begins a write transaction, or answers "database is
 // locked" when the session gave up waiting for another one to end.
-tx_begin_write_checked :: proc(session: ^Session) -> (^Tx, Error) {
-	tx := tx_begin_write_in(session, may_refuse = true)
+tx_begin_write_checked :: proc(session: ^Session, waiter: ^Session = nil) -> (^Tx, Error) {
+	tx := tx_begin_write_in(session, may_refuse = true, waiter = waiter)
 	if !tx.writer_refused do return tx, ERROR_NONE
 	tx_discard(tx)
 	return nil, errf(.Locked, "database is locked")

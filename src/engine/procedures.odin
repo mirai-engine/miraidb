@@ -39,10 +39,23 @@ procedure_now_us :: proc(ctx: ^Procedure_Ctx) -> i64 {
 	return ctx.now_us
 }
 
+// procedure_begin opens a phase of a procedure: as the store's default
+// session, waiting for another connection's transaction as the caller's
+// session says, and refused with "database is locked" when that wait gives
+// up. Waiting without a limit held the server's statement lock while the
+// transaction it waited for needed that lock to commit.
+@(private)
+procedure_begin :: proc(host: ^Host) -> (^Tx, Error) {
+	return tx_begin_write_checked(&host.store.default_session, host_session(host))
+}
+
 // procedure_commit makes the current phase durable and opens the next one.
 procedure_commit :: proc(ctx: ^Procedure_Ctx) -> Error {
 	if commit_err := tx_commit(ctx.tx); commit_err.kind != .None do return commit_err
-	ctx.tx = tx_begin_write(ctx.host.store)
+	ctx.tx = nil
+	next, begin_err := procedure_begin(ctx.host)
+	if begin_err.kind != .None do return begin_err
+	ctx.tx = next
 	ctx.committed += 1
 	return ERROR_NONE
 }
@@ -103,9 +116,11 @@ host_call_procedure :: proc(host: ^Host, name: string, args: []Value) -> Error {
 	defer {
 		host.procedure_logs = logs[:]
 	}
+	first, begin_err := procedure_begin(host)
+	if begin_err.kind != .None do return begin_err
 	ctx := Procedure_Ctx {
 		host   = host,
-		tx     = tx_begin_write(host.store),
+		tx     = first,
 		now_us = host_now(host),
 		logs   = &logs,
 	}
