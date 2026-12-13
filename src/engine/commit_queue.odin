@@ -105,6 +105,9 @@ commit_queue_drain :: proc(queue: ^Commit_Queue, max_entries: int) -> []^Prepare
 commit_queue_destroy :: proc(queue: ^Commit_Queue) {
 	sync.lock(&queue.mutex)
 	defer sync.unlock(&queue.mutex)
+	// The queue owns what was pushed: a queue destroyed with entries left freed
+	// the list and leaked each prepared transaction (AUDIT-16 DUR-15).
+	for entry in queue.entries do prepared_destroy(entry.prepared)
 	delete(queue.entries)
 	queue.entries = nil
 }

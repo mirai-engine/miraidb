@@ -121,3 +121,17 @@ test_a_failed_open_leaves_nothing :: proc(t: ^testing.T) {
 	if damaged != nil do db.store_close(damaged)
 	db.error_free(&damaged_err)
 }
+
+// A commit queue destroyed with entries left frees them: it owns what was
+// pushed, and leaked each prepared transaction (AUDIT-16 DUR-15).
+@(test)
+test_a_destroyed_commit_queue_frees_its_entries :: proc(t: ^testing.T) {
+	queue: db.Commit_Queue
+	for _ in 0 ..< 3 {
+		prepared := new(db.Prepared_Tx)
+		prepared.payload = make([]u8, 16)
+		db.commit_queue_push(&queue, prepared, .Normal)
+	}
+	testing.expect_value(t, db.commit_queue_len(&queue), 3)
+	db.commit_queue_destroy(&queue)
+}
