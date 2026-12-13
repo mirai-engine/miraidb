@@ -15,6 +15,15 @@ import "core:time"
 
 import db "../engine"
 
+// locks_shared_context is the allocator every thread of a test shares, with
+// the test's logger kept: testing reports a failed expectation through it.
+@(private = "file")
+locks_shared_context :: proc() -> runtime.Context {
+	ctx := db.oom_context()
+	ctx.logger = context.logger
+	return ctx
+}
+
 @(private = "file")
 locks_wait :: proc(flag: ^i32, seconds: int) -> bool {
 	for _ in 0 ..< seconds * 100 {
@@ -202,8 +211,9 @@ Kept_Readers :: struct {
 @(test)
 test_sqlite_schema_reads_while_the_kept_catalog_is_rebuilt :: proc(t: ^testing.T) {
 	// Every thread on one allocator, as a program's are: a table version a
-	// reader drops last is freed on the reader's thread.
-	context = db.oom_context()
+	// reader drops last is freed on the reader's thread. The test's logger
+	// stays, which is how a failed expectation is told.
+	context = locks_shared_context()
 	path :: "_test_locks_kept.sqlite"
 	os.remove(path)
 	os.remove(path + "-journal")
