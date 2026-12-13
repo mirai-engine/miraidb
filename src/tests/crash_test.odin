@@ -123,7 +123,7 @@ test_crash_at_every_step :: proc(t: ^testing.T) {
 	// Small segments rotate every commit or two; large ones never do, so the
 	// compacted log takes the commits after it.
 	for segment in ([?]i64{300, 1 << 20}) {
-		for durability in ([?]db.Durability{.Full}) {
+		for durability in ([?]db.Durability{.Full, .Batched}) {
 			for mode in ([?]db.Crash_Mode{.Process, .Power_Meta, .Torn}) {
 				failures, steps := crash_sweep(t, mode, durability, segment)
 				testing.expect(t, steps > 20, "the workload reaches the disk")

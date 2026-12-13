@@ -379,8 +379,15 @@ log_rotate :: proc(log: ^Commit_Log, next_seq: u64) -> Error {
 	// The sidecar belongs to the segment being closed.
 	log_index_close(log)
 	if log.file != nil {
-		if log.durability == .Full {
-			error_drop(log_file_sync(log.file))
+		// The segment closing is synced whatever the mode: the next one starts
+		// after it, and a later segment on disk with this one cut short is a
+		// log no open accepts. Batched skipped it and kept counting its pending
+		// commits into the new segment (AUDIT-14 D-7).
+		if log.durability != .None {
+			if sync_err := log_file_sync(log.file); sync_err.kind != .None {
+				return error_wrap(sync_err, .Io, "cannot sync %s before opening the next segment: %v", log.path, sync_err.message)
+			}
+			log.pending = 0
 		}
 		log_file_close(log.file)
 		log.file = nil
