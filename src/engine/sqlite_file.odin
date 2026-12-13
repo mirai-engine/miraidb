@@ -429,7 +429,7 @@ sqlite_file_write_journaled :: proc(path: string, image: []u8, vfs: ^Vfs = nil) 
 			stride := (4 + page_size + 4 + sector - 1) / sector * sector
 			journal := make([]u8, sector + count * stride)
 			defer delete(journal)
-			nonce := u32(len(old)) * 2654435761 + 1
+			nonce := mirror_journal_nonce()
 			copy(journal[:8], SQLITE_MIRROR_JOURNAL_MAGIC)
 			mirror_put_be32(journal, 8, u32(count))
 			mirror_put_be32(journal, 12, nonce)

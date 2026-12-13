@@ -213,3 +213,14 @@ test_failed_sync_poisons_the_log :: proc(t: ^testing.T) {
 	for row in result.rows do append(&ids, row[0].i)
 	testing.expectf(t, len(ids) == 2 && ids[0] == 1 && ids[1] == 4, "rows after the reopen: %v", ids[:])
 }
+
+// The nonce a rollback journal's page checksums start from is random, as
+// SQLite's: one derived from the change counter or the file size repeated
+// across journals of the same layout (AUDIT-14 D-10).
+@(test)
+test_journal_nonce_is_random :: proc(t: ^testing.T) {
+	first := db.mirror_journal_nonce()
+	differs := false
+	for _ in 0 ..< 8 do if db.mirror_journal_nonce() != first do differs = true
+	testing.expect(t, differs, "eight journals did not all start from the same nonce")
+}

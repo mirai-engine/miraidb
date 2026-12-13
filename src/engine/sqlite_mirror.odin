@@ -43,6 +43,7 @@ package engine
 // another driver is re-read on open, and a file this engine cannot parse is
 // rewritten from the store.
 
+import "core:crypto"
 import "core:mem"
 import "core:mem/virtual"
 import "core:slice"
@@ -963,6 +964,16 @@ mirror_journal_path :: proc(m: ^Sqlite_Mirror) -> string {
 
 // mirror_page_checksum is SQLite's own journal checksum: every two-hundredth
 // byte of the page, added to the nonce that heads the journal.
+// mirror_journal_nonce is the random number a journal's page checksums start
+// from, as SQLite's. One derived from the change counter repeats across
+// journals, so pages a crash left from an earlier journal of the same layout
+// checked out as this one's (AUDIT-14 D-10).
+mirror_journal_nonce :: proc() -> u32 {
+	bytes: [4]u8
+	crypto.rand_bytes(bytes[:])
+	return u32(bytes[0]) | u32(bytes[1]) << 8 | u32(bytes[2]) << 16 | u32(bytes[3]) << 24
+}
+
 @(private)
 mirror_page_checksum :: proc(bytes: []u8, nonce: u32) -> u32 {
 	sum := nonce
@@ -990,7 +1001,7 @@ mirror_write_journal :: proc(m: ^Sqlite_Mirror, original_count: int) -> (journal
 	image := make([]u8, total, m.alloc)
 	defer delete(image, m.alloc)
 	copy(image[:8], SQLITE_MIRROR_JOURNAL_MAGIC)
-	nonce := m.change * 2654435761 + 1
+	nonce := mirror_journal_nonce()
 	mirror_put_be32(image, 8, u32(count))
 	mirror_put_be32(image, 12, nonce)
 	mirror_put_be32(image, 16, u32(original_count))
