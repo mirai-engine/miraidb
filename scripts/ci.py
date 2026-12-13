@@ -2,7 +2,7 @@
 """Run every gate in one command: build, tests, conformance, smokes, vet, docs.
 
     python3 scripts/ci.py
-    python3 scripts/ci.py --skip-dll          # no Windows Python available
+    python3 scripts/ci.py --skip-dll          # leave out the DLL smokes on purpose
     python3 scripts/ci.py --odin /path/to/odin --windows-python /path/to/python.exe
     python3 scripts/ci.py --linux-odin /opt/odin/odin   # under WSL: the Linux gates too
     python3 scripts/ci.py --list              # print the gate names and exit
@@ -10,6 +10,12 @@
 Each gate is reported on its own line with its duration; the run keeps going
 after a failure so one pass shows everything that is wrong, and the exit code is
 1 if any gate failed.
+
+A gate this machine cannot run (no Windows Python for the DLL smokes, no Linux
+Odin for the Linux gates) is named in the summary, and the run fails unless
+--allow-partial accepts it: a run that left out the network smokes used to end
+with "all gates passed" (AUDIT-16 QA-9). --skip-dll and --skip-build leave their
+gates out on purpose.
 """
 
 from __future__ import annotations
@@ -286,6 +292,9 @@ def main() -> int:
     parser.add_argument("--skip-dll", action="store_true", help="skip the DLL smokes")
     parser.add_argument("--skip-build", action="store_true", help="reuse the existing binaries")
     parser.add_argument("--list", action="store_true", help="print the gate names and exit")
+    parser.add_argument(
+        "--allow-partial", action="store_true", help="pass even when this machine cannot run some gates"
+    )
     args = parser.parse_args()
 
     if args.list:
@@ -297,6 +306,10 @@ def main() -> int:
         return 2
 
     gates = build_gates(args)
+    # The gates the flags asked for, against the ones this machine can run.
+    wanted = [gate.name for gate in build_gates(argparse.Namespace(**{**vars(args), "list": True}))]
+    present = {gate.name for gate in gates}
+    missing = [name for name in wanted if name not in present]
     failed: list[str] = []
     print(f"ci: {len(gates)} gates\n")
     for gate in gates:
@@ -321,9 +334,17 @@ def main() -> int:
                 # is only diagnosable if the reason survives the report.
                 for line in tail(output, 20).splitlines():
                     print(f"     | {line}")
+    if missing:
+        print(f"\nci: {len(missing)} gate(s) not run on this machine: {', '.join(missing)}")
     if failed:
         print(f"\nci: {len(failed)} gate(s) failed: {', '.join(failed)}")
         return 1
+    if missing and not args.allow_partial:
+        print(f"ci: the {len(gates)} gates that ran passed, but the run is partial (pass --allow-partial to accept it)")
+        return 1
+    if missing:
+        print(f"ci: partial run accepted: the {len(gates)} gates that ran passed")
+        return 0
     print(f"\nci: all {len(gates)} gates passed")
     return 0
 
