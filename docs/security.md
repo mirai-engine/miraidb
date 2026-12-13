@@ -187,10 +187,21 @@ of live handles before dereferencing, so a statement used after `finalize`, a
 statement whose connection was closed, and a second `finalize` all answer a
 misuse error (`MIRAIDB_MISUSE`, `SQLITE_MISUSE`) and do nothing. A bind index past
 the statement's parameters is `SQLITE_RANGE`, not a silent growth of the list.
-The check is not complete yet: some lifetimes (a connection whose open failed,
-blob and backup handles after `close`, the strings `sqlite3_column_name` and
-`sqlite3_errmsg` return) are shorter than SQLite's, and the plan tracks them.
-Until then, follow SQLite's documented lifetimes strictly.
+Each handle is live as one kind only (connection, statement, blob, backup, and
+the `miraidb_*` connection and statement), so a statement passed where a
+connection goes is misuse too. The lifetimes are SQLite's, and
+`scripts/sqlite_abi_handles.py` compares them with SQLite's own:
+
+- a connection whose open failed answers its error and closes, and every other
+  call on it is misuse;
+- a column name lives until finalize, and `sqlite3_errmsg` keeps its pointer
+  across another `sqlite3_errmsg`;
+- `sqlite3_close` answers `SQLITE_BUSY` while a blob or a backup is open on the
+  connection (a backup holds both of its connections), and `sqlite3_close_v2`
+  leaves it open until the last one ends;
+- blob I/O and backup steps hold the connections' mutexes.
+
+The error text `miraidb_errmsg(NULL)` answers is each thread's own.
 
 What this does not defend against: a pointer that was never handed out by this
 layer, or a host that keeps a stale handle long enough for the allocator to hand
