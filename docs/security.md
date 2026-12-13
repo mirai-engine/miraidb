@@ -60,6 +60,12 @@ $ miraidb-server data/db --issue-token=<64 hex digits>   # prints mt_..., then e
 $ miraidb-server data/db --port=8080                     # closed: the database has a token
 ```
 
+A JWT is HS256, signed with the database's key, and names its identity in
+`sub`. It must carry an `exp` and is refused before its `nbf`, with a minute of
+leeway for clocks that disagree; a server started with `--jwt-audience=AUD` or
+`--jwt-issuer=ISS` also requires its `aud` (a string or an array) and its `iss`
+to name them. A token without an `exp` used to be valid forever.
+
 A PostgreSQL session proves the password, not an identity, so it runs as no
 identity: the grants and policies it meets are those of `'*'`.
 

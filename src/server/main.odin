@@ -18,6 +18,7 @@ USAGE :: `miraidb-server - HTTP front end for a miraidb database
 Usage:
   miraidb-server <database> [--port=8080] [--any] [--allow-host] [--closed]
                             [--password=PASS] [--statement-timeout-ms=N] [--budget=N]
+                            [--jwt-audience=AUD] [--jwt-issuer=ISS]
   miraidb-server <database> --issue-token=IDENTITY [--token-ttl-seconds=N]
 
 A server with credentials is closed: when it has a PostgreSQL password, when its
@@ -26,6 +27,9 @@ it is gets nothing but GET /health. An HTTP request carries a bearer token
 ("Authorization: Bearer mt_..."), a WebSocket sends it on the upgrade or in an
 AUTH message before anything else, and a PostgreSQL client answers SCRAM. A
 server without credentials accepts every client and says so when it starts.
+
+A JWT (HS256, with the database's key) must carry an exp and is refused before
+its nbf; with --jwt-audience or --jwt-issuer its aud or iss must name them too.
 
 --issue-token prints a token for IDENTITY (64 hex digits) and exits; the server
 must not be running, since it holds the database.
@@ -73,6 +77,7 @@ main :: proc() {
 	statement_timeout_ms := i64(0)
 	budget := u64(0)
 	password := ""
+	jwt_audience, jwt_issuer := "", ""
 	closed := false
 	issue_for := ""
 	token_ttl_seconds := i64(0)
@@ -102,6 +107,10 @@ main :: proc() {
 			token_ttl_seconds = i64(parsed)
 		case strings.has_prefix(arg, "--password="):
 			password = arg[len("--password="):]
+		case strings.has_prefix(arg, "--jwt-audience="):
+			jwt_audience = arg[len("--jwt-audience="):]
+		case strings.has_prefix(arg, "--jwt-issuer="):
+			jwt_issuer = arg[len("--jwt-issuer="):]
 		case strings.has_prefix(arg, "--statement-timeout-ms="):
 			parsed, ok := strconv.parse_int(arg[len("--statement-timeout-ms="):])
 			if !ok || parsed < 0 {
@@ -128,6 +137,10 @@ main :: proc() {
 		os.exit(2)
 	}
 	store, err := db.store_open(path, {persistent = true, create = true, durable = true})
+	if store != nil {
+		store.jwt_audience = strings.clone(jwt_audience)
+		store.jwt_issuer = strings.clone(jwt_issuer)
+	}
 	if !db.error_ok(err) {
 		fmt.eprintfln("miraidb-server: %s: %s", db.error_kind_name(err.kind), err.message)
 		os.exit(1)

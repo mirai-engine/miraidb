@@ -156,14 +156,62 @@ jwt_identity_store :: proc(store: ^Store, token: string, now_us: i64) -> (Identi
 	claims := string(payload)
 	subject := jwt_string_claim(claims, "sub")
 	if len(subject) == 0 do return Identity{}, false
-	if expiry, has_expiry := jwt_number_claim(claims, "exp"); has_expiry {
-		if expiry < now_us / 1_000_000 do return Identity{}, false
+	// A token says when it stops being valid, and from when it is: one without
+	// an exp never expired, and nbf, aud and iss went unread (AUDIT-14 Z-6).
+	// A minute of leeway covers clocks that disagree a little.
+	now := now_us / 1_000_000
+	expiry, has_expiry := jwt_number_claim(claims, "exp")
+	if !has_expiry || expiry + JWT_LEEWAY_SECONDS < now do return Identity{}, false
+	if not_before, has_not_before := jwt_number_claim(claims, "nbf"); has_not_before {
+		if not_before - JWT_LEEWAY_SECONDS > now do return Identity{}, false
 	}
+	if len(store.jwt_issuer) > 0 && jwt_string_claim(claims, "iss") != store.jwt_issuer do return Identity{}, false
+	if len(store.jwt_audience) > 0 && !jwt_audience_names(claims, store.jwt_audience) do return Identity{}, false
 	return identity_from_hex(subject)
 }
 
-// host_issue_jwt signs a JWT for `identity`. `ttl_us` of zero means no `exp`.
+// JWT_LEEWAY_SECONDS is how far exp and nbf may be off the server's clock.
+JWT_LEEWAY_SECONDS :: 60
+
+// jwt_audience_names says whether the token's aud, a string or an array of
+// strings, names `audience`.
+@(private)
+jwt_audience_names :: proc(claims: string, audience: string) -> bool {
+	if jwt_string_claim(claims, "aud") == audience do return true
+	at := strings.index(claims, `"aud"`)
+	if at < 0 do return false
+	pos := at + len(`"aud"`)
+	for pos < len(claims) && (claims[pos] == ' ' || claims[pos] == ':') do pos += 1
+	if pos >= len(claims) || claims[pos] != '[' do return false
+	end := strings.index_byte(claims[pos:], ']')
+	if end < 0 do return false
+	quoted := strings.concatenate({`"`, audience, `"`}, context.temp_allocator)
+	return strings.contains(claims[pos:pos + end], quoted)
+}
+
+// host_issue_jwt signs a JWT for `identity` that expires `ttl_us` from now. A
+// token needs an exp to be accepted, so `ttl_us` of zero gets an hour.
 host_issue_jwt :: proc(host: ^Host, identity: Identity, ttl_us: i64) -> string {
+	ttl := ttl_us != 0 ? ttl_us : 3_600_000_000
+	subject := identity
+	hex := token_hex(subject[:])
+	defer delete(hex)
+	// fmt reads a brace as the start of a placeholder: the object is joined.
+	expiry := fmt.aprintf("%d", (host_now(host) + ttl) / 1_000_000)
+	defer delete(expiry)
+	claims := strings.concatenate({`{"sub":"`, hex, `","exp":`, expiry, `}`})
+	defer delete(claims)
+	return host_sign_jwt(host, claims)
+}
+
+// host_sign_jwt signs `claims`, a JSON object, as an HS256 JWT with the
+// database's key: for tests and tools that need claims host_issue_jwt does not
+// write.
+host_sign_jwt :: proc(host: ^Host, claims: string) -> string {
+	// The claims are copied before the key is read: reading it runs a query,
+	// which may reset the temporary memory a caller's claims live in.
+	owned := strings.clone(claims)
+	defer delete(owned)
 	// The key first, in the store's memory; the pieces of the token are
 	// temporary and only the token itself is the caller's.
 	key := host_token_key(host)
@@ -171,12 +219,7 @@ host_issue_jwt :: proc(host: ^Host, identity: Identity, ttl_us: i64) -> string {
 	context.allocator = context.temp_allocator
 	header := JWT_HEADER
 	header_text := b64url_encode(transmute([]u8)header)
-	expiry := ""
-	if ttl_us != 0 {
-		expiry = fmt.aprintf(`,"exp":%d`, (host_now(host) + ttl_us) / 1_000_000)
-	}
-	subject := identity
-	payload := strings.concatenate({`{"sub":"`, token_hex(subject[:]), `"`, expiry, `}`})
+	payload := owned
 	payload_text := b64url_encode(transmute([]u8)payload)
 	signing_input := strings.concatenate({header_text, ".", payload_text})
 	signature := make([]u8, 32, context.temp_allocator)

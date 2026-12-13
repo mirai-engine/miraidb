@@ -176,6 +176,10 @@ Store :: struct {
 	// property of the database: an embedded connection that never built a Host
 	// still has to authenticate a credential.
 	token_key:     []u8,
+	// jwt_audience and jwt_issuer, when set (the server's --jwt-audience and
+	// --jwt-issuer), are what a JWT's aud and iss must name (AUDIT-14 Z-6).
+	jwt_audience: string,
+	jwt_issuer:   string,
 	// pinned_reads holds the sequences pinned read transactions are reading at. A
 	// row version is only needed by a reader at an older sequence, so a read that is
 	// pinned keeps the history it can still see, and with none pinned the caller may
@@ -574,6 +578,8 @@ store_close :: proc(store: ^Store) {
 	store_mirror_skip_reasons_clear(store)
 	delete(store.mirror_skip_reasons)
 	delete(store.token_key)
+	delete(store.jwt_audience)
+	delete(store.jwt_issuer)
 	for loss in store.mirror_losses do delete(loss)
 	delete(store.mirror_losses)
 	clear(&store.mirror_losses)

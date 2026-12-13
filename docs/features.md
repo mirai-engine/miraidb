@@ -137,7 +137,7 @@ rather than hidden in this table.
 | F4 | One-off query | done | `WIRE_QUERY` over the same endpoints | test_wire_messages |
 | F5 | Subscribe, subscribe-single, subscribe-multi, unsubscribe | done | `WIRE_SUBSCRIBE`/`WIRE_UNSUBSCRIBE`, sets and owner cleanup | test_subscriptions, test_subscription_set |
 | F6 | Procedure call | done | `WIRE_CALL_PROCEDURE` through the same server endpoints | test_procedure_over_the_wire |
-| F7 | Identity, tokens and JWT validation | done | CSPRNG tokens hashed with HMAC-SHA256; HS256 JWTs with `sub`/`exp` validation and tamper rejection | test_jwt_tokens, test_tokens |
+| F7 | Identity, tokens and JWT validation | done | CSPRNG tokens hashed with HMAC-SHA256; HS256 JWTs with `sub`, a required `exp`, `nbf`, and `aud`/`iss` when the server names them, and tamper rejection | test_jwt_tokens, test_tokens |
 | F8 | Energy metering and quotas | done | per-statement work (rows + payload) with a per-call budget, a cumulative total and the row quota | test_work_budget, test_statement_work_budget, test_row_quota |
 | F9 | Client lifecycle and cancellation | done | registry, connection limit, cancellation, owned subscriptions, byte accounting, and a bounded outbox that drops a message and closes the connection on overflow | test_cancellation, test_transport_caps |
 | F10 | Confirmed reads | done | every result carries `commit_seq`, so the client confirms its read | test_wire_messages |

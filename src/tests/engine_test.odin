@@ -3750,9 +3750,36 @@ test_jwt_tokens :: proc(t: ^testing.T) {
 	_, tampered_ok := db.host_authenticate(host, tampered)
 	testing.expect(t, !tampered_ok)
 
-	host.now_us = i64(5_000_000) + 120_000_000
+	// Two minutes past its exp: past the minute of leeway too.
+	host.now_us = i64(5_000_000) + 180_000_000
 	_, expired_ok := db.host_authenticate(host, token)
 	testing.expect(t, !expired_ok)
+
+	// A token without exp never expired, and nbf, aud and iss went unread
+	// (AUDIT-14 Z-6). exp is required, nbf is checked with a minute of leeway,
+	// and aud and iss when the server names them.
+	host.now_us = i64(1_000_000_000_000)
+	now := host.now_us / 1_000_000
+	sub := "03000000000000000000000000000000000000000000000000000000000000" + "04"
+	accepts :: proc(host: ^db.Host, claims: string) -> bool {
+		signed := db.host_sign_jwt(host, claims)
+		defer delete(signed)
+		_, ok := db.host_authenticate(host, signed)
+		return ok
+	}
+	testing.expect(t, accepts(host, fmt.tprintf(`{{"sub":"%s","exp":%d}`, sub, now + 600)), "a token with an exp in the future")
+	testing.expect(t, !accepts(host, fmt.tprintf(`{{"sub":"%s"}`, sub)), "a token without an exp")
+	testing.expect(t, !accepts(host, fmt.tprintf(`{{"sub":"%s","exp":%d,"nbf":%d}`, sub, now + 600, now + 300)), "a token before its nbf")
+	testing.expect(t, accepts(host, fmt.tprintf(`{{"sub":"%s","exp":%d,"nbf":%d}`, sub, now + 600, now + 30)), "an nbf within the leeway")
+	store.jwt_audience = "api"
+	store.jwt_issuer = "issuer.test"
+	testing.expect(t, !accepts(host, fmt.tprintf(`{{"sub":"%s","exp":%d}`, sub, now + 600)), "no aud or iss where the server names them")
+	testing.expect(t, !accepts(host, fmt.tprintf(`{{"sub":"%s","exp":%d,"aud":"other","iss":"issuer.test"}`, sub, now + 600)), "another aud")
+	testing.expect(t, !accepts(host, fmt.tprintf(`{{"sub":"%s","exp":%d,"aud":"api","iss":"other"}`, sub, now + 600)), "another iss")
+	testing.expect(t, accepts(host, fmt.tprintf(`{{"sub":"%s","exp":%d,"aud":"api","iss":"issuer.test"}`, sub, now + 600)), "the server's aud and iss")
+	testing.expect(t, accepts(host, fmt.tprintf(`{{"sub":"%s","exp":%d,"aud":["web","api"],"iss":"issuer.test"}`, sub, now + 600)), "an aud array naming the server's")
+	store.jwt_audience = ""
+	store.jwt_issuer = ""
 
 	host.now_us = i64(5_000_000)
 	response := wire_ask(host, db.wire_encode_auth(token))
