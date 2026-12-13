@@ -164,11 +164,14 @@ def main() -> int:
     parser.add_argument("facade", nargs="?", default=os.path.join(ROOT, "bin", LIBRARY))
     parser.add_argument("--sqlite-src", default=default_source())
     parser.add_argument("--rebuild", action="store_true", help="build the reference again")
+    parser.add_argument("--allow-partial", action="store_true", help="pass when the SQLite sources or tools are missing")
     args = parser.parse_args()
     missing = missing_tools(args.sqlite_src) + ([] if os.path.exists(args.facade) else ["the facade"])
     if missing:
-        print(f"sqlite shell: skipped, missing {', '.join(missing)}")
-        return 0
+        # A gate that could not run has proved nothing: it fails, unless the
+        # caller accepts a partial run (AUDIT-16 QA-2).
+        print(f"sqlite shell: {'skipped' if args.allow_partial else 'FAIL'}, missing {', '.join(missing)}")
+        return 0 if args.allow_partial else 1
     _, shell_ref, shell_fac = build(os.path.abspath(args.sqlite_src), os.path.abspath(args.facade), args.rebuild)
     failures: list[str] = []
     used = [False] * len(KNOWN)

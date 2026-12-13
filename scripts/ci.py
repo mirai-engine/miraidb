@@ -108,6 +108,8 @@ def build_gates(args: argparse.Namespace) -> list[Gate]:
     # The CLI's name follows the compiler, as scripts/build.py writes it.
     cli = binary_path("miraidb", args.odin)
     gates: list[Gate] = []
+    # A gate that cannot run its tools fails unless the run accepts being partial.
+    partial = ["--allow-partial"] if args.allow_partial else []
     if not args.skip_build:
         # The suite is the next gate; the build does not run it a second time.
         gates.append(Gate("build (binaries)", [sys.executable, "scripts/build.py", "--no-tests"], odin_env))
@@ -182,13 +184,13 @@ def build_gates(args: argparse.Namespace) -> list[Gate]:
             # SQLite's own command-line shell, built against SQLite and against
             # the facade: the same cases give the same output.
             gates.append(
-                Gate("SQLite's shell on the facade", [args.windows_python, "scripts/sqlite_shell.py"])
+                Gate("SQLite's shell on the facade", [args.windows_python, "scripts/sqlite_shell.py", *partial])
             )
             # SQLite's sqldiff, dbhash and mptest, built against SQLite and
             # against the facade: the same output, the same file content, and
             # every multi-process check passing.
             gates.append(
-                Gate("SQLite's tools on the facade", [args.windows_python, "scripts/sqlite_tools.py"])
+                Gate("SQLite's tools on the facade", [args.windows_python, "scripts/sqlite_tools.py", *partial])
             )
             # Random DDL and DML through the facade and through SQLite, with
             # SQLite's integrity_check on the facade's file after each chunk

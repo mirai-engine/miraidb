@@ -326,12 +326,15 @@ def main() -> int:
     parser.add_argument("facade", nargs="?", default=os.path.join(ROOT, "bin", shell.LIBRARY))
     parser.add_argument("--sqlite-src", default=shell.default_source())
     parser.add_argument("--rebuild", action="store_true", help="build the reference again")
+    parser.add_argument("--allow-partial", action="store_true", help="pass when the SQLite sources or tools are missing")
     parser.add_argument("--skip-mptest", action="store_true", help="leave out the multi-process scripts")
     args = parser.parse_args()
     missing = shell.missing_tools(args.sqlite_src) + ([] if os.path.exists(args.facade) else ["the facade"])
     if missing:
-        print(f"sqlite tools: skipped, missing {', '.join(missing)}")
-        return 0
+        # A gate that could not run has proved nothing: it fails, unless the
+        # caller accepts a partial run (AUDIT-16 QA-2).
+        print(f"sqlite tools: {'skipped' if args.allow_partial else 'FAIL'}, missing {', '.join(missing)}")
+        return 0 if args.allow_partial else 1
     sqlite_src = os.path.abspath(args.sqlite_src)
     built, shell_ref, shell_fac = build_tools(sqlite_src, os.path.abspath(args.facade), args.rebuild)
     problems: list[str] = []
