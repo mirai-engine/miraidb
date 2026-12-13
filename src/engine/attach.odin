@@ -230,7 +230,10 @@ attach_open :: proc(parent: ^Store, path: string) -> (^Store, Error) {
 		store_set_sqlite_mirror(memory, path)
 		opened = memory
 	case:
-		engine, engine_err := store_open(path, {persistent = true, create = false, durable = false})
+		// An attached database syncs its own log as SQLite's attached databases
+		// do: FULL until a PRAGMA says otherwise. It used to never sync, whatever
+		// the setting (AUDIT-14 D-6).
+		engine, engine_err := store_open(path, {persistent = true, create = false, durable = true})
 		if engine_err.kind != .None do return nil, engine_err
 		opened = engine
 	}

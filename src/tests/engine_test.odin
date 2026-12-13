@@ -8719,6 +8719,9 @@ test_attach_and_detach :: proc(t: ^testing.T) {
 	testing.expect_value(t, attach_result.kind, db.Sql_Result_Kind.Ack)
 	count := scalar(t, store, "SELECT count(*) FROM side.other_items")
 	testing.expect_value(t, count.i, i64(2))
+	// The attached database syncs its log, as SQLite's do (AUDIT-14 D-6).
+	side := store.default_session.attached["side"]
+	testing.expect(t, side != nil && side.log.durability == .Full, "the attached database commits durably")
 
 	// A join across the two databases works, and the attached log is untouched.
 	joined := run(t, store, "SELECT mine.label, side.other_items.name FROM mine, side.other_items WHERE side.other_items.id = 2")
