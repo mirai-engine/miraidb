@@ -589,8 +589,8 @@ eval_arithmetic :: proc(op: Binary_Op, left, right: Value) -> (Value, Error) {
 	// SQLite reads a text or a blob operand as the number it starts with.
 	left, right := left, right
 	if sqlite_rules_on() {
-		if left.kind == .String || left.kind == .Bytes do left = sqlite_cast(left, "NUMERIC")
-		if right.kind == .String || right.kind == .Bytes do right = sqlite_cast(right, "NUMERIC")
+		if left.kind == .String || left.kind == .Bytes do left = sqlite_arith_number(left)
+		if right.kind == .String || right.kind == .Bytes do right = sqlite_arith_number(right)
 	}
 	if !value_is_numeric(left) || !value_is_numeric(right) {
 		return {}, errf(.Invalid_Type, "arithmetic needs numbers")
@@ -761,6 +761,9 @@ eval_unary :: proc(op: Unary_Op, operand: Value) -> (Value, Error) {
 	switch op {
 	case .Neg:
 		if operand.kind == .Null do return value_null(), ERROR_NONE
+		operand := operand
+		// SQLite negates the number a text or a blob reads as.
+		if (operand.kind == .String || operand.kind == .Bytes) && sqlite_rules_on() do operand = sqlite_arith_number(operand)
 		if operand.kind == .Float do return value_float(-operand.f), ERROR_NONE
 		if operand.kind == .Uint128 {
 			if value_big(operand) > u128(max(i128)) + 1 {
@@ -793,6 +796,8 @@ eval_unary :: proc(op: Unary_Op, operand: Value) -> (Value, Error) {
 		}
 		return value_int(-value), ERROR_NONE
 	case .Plus:
+		// SQLite's unary + changes nothing, whatever the value.
+		if sqlite_rules_on() do return operand, ERROR_NONE
 		if !value_is_numeric(operand) && operand.kind != .Null {
 			return {}, errf(.Invalid_Type, "cannot apply + to a %s", value_kind_name(operand.kind))
 		}

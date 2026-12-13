@@ -49,6 +49,12 @@ BLOCKS: list[list[str]] = [
         "SELECT 100000000000000000000 / 3, 18446744073709551616, -18446744073709551616",
         "SELECT CAST('9223372036854775808' AS NUMERIC), CAST('9223372036854775808' AS INTEGER), CAST('-9223372036854775809' AS INTEGER)",
     ],
+    # Arithmetic reads a text as the number it starts with, a real when it is
+    # written as one (S-6).
+    [
+        "SELECT '5.0' / 2, 1 + '1.5', '10.0' + 0, typeof('10.0' + 0), '1e3' * 1, ' 7 ' * 2, '12abc' + 0, x'3132' + 1",
+        "SELECT +'3', typeof(+'3'), -'3', -'2.5', -'abc', -x'35'",
+    ],
 ]
 
 RUNNER = r'''

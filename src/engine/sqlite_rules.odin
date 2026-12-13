@@ -145,6 +145,19 @@ parse_i64_decimal :: proc(text: string) -> (i64, bool) {
 	return i64(magnitude), true
 }
 
+// sqlite_arith_number is the number SQLite's arithmetic reads from a text or a
+// blob: its numeric prefix, an integer when the prefix is one that fits and a
+// real otherwise ('5.0' is 5.0, not 5), and 0 for a text without one.
+sqlite_arith_number :: proc(v: Value) -> Value {
+	text := v.kind == .Bytes ? string(v.bytes) : v.s
+	number, integer := sqlite_numeric_prefix(text)
+	if len(number) == 0 do return value_int(0)
+	if integer {
+		if parsed, ok := parse_i64_decimal(number); ok do return value_int(parsed)
+	}
+	return value_float(sqlite_text_to_real(number))
+}
+
 // sqlite_text_to_int is CAST(text AS INTEGER): the longest integer prefix,
 // clamped; a text without one is 0.
 sqlite_text_to_int :: proc(text: string) -> i64 {
