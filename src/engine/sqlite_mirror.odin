@@ -242,14 +242,19 @@ mirror_put_be32 :: proc(page: []u8, at: int, value: u32) {
 // the image. The caller fills it and stages it.
 @(private)
 mirror_alloc_page :: proc(m: ^Sqlite_Mirror) -> int {
+	// A free list that names page 1 or a page past the end is damaged: the
+	// file grows instead and the list is left as it is. Page 1 handed out as
+	// free was written over, header and all, and the file stopped being a
+	// database (SQF-8).
 	for m.freelist != 0 {
 		trunk_page := m.freelist
+		if trunk_page < 2 || trunk_page > m.page_count do break
 		trunk := mirror_page(m, trunk_page)
 		if trunk == nil do break
 		count := int(sqlite_be32(trunk, 4))
 		if count > 0 {
 			page := int(sqlite_be32(trunk, 8))
-			if page < 1 || page > m.page_count do break
+			if page < 2 || page > m.page_count do break
 			for i in 1 ..< count {
 				value := sqlite_be32(trunk, 8 + i * 4)
 				mirror_put_be32(trunk, 8 + (i - 1) * 4, value)
