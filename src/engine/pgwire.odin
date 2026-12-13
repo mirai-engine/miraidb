@@ -666,19 +666,65 @@ pg_no_data :: proc() -> []u8 {
 // pg_value_from_text turns one text-format parameter into a value, guessing the
 // type the same way the SQL layer would coerce a literal.
 pg_value_from_text :: proc(text: string) -> Value {
-	if number, ok := strconv.parse_int(text); ok do return value_int(i64(number))
-	if number, ok := strconv.parse_uint(text); ok do return value_uint(u64(number))
-	if number, ok := strconv.parse_f64(text); ok do return value_float(number)
+	// Only a number written the one way it would be printed back is read as
+	// one: '00123', '0x10' and '1_000' stay text, and an integer past 64 bits
+	// is not wrapped (strconv takes prefixes and separators, and wraps).
+	if pg_text_is_decimal(text) {
+		if number, ok := parse_i64_decimal(text); ok do return value_int(number)
+		if text[0] != '-' && pg_u64_fits(text) {
+			number: u64
+			for c in text do number = number * 10 + u64(c - '0')
+			return value_uint(number)
+		}
+		return value_string(strings.clone(text))
+	}
+	if pg_text_is_real(text) {
+		if number, ok := strconv.parse_f64(text); ok do return value_float(number)
+	}
 	if strings.equal_fold(text, "true") do return value_bool(true)
 	if strings.equal_fold(text, "false") do return value_bool(false)
 	if strings.equal_fold(text, "null") do return value_null()
 	return value_string(strings.clone(text))
 }
 
+// pg_text_is_decimal says a text is an integer in its canonical form: an
+// optional minus and digits without a leading zero.
+@(private)
+pg_text_is_decimal :: proc(text: string) -> bool {
+	digits := len(text) > 0 && text[0] == '-' ? text[1:] : text
+	if len(digits) == 0 || (digits[0] == '0' && len(digits) > 1) do return false
+	for c in digits {
+		if c < '0' || c > '9' do return false
+	}
+	return true
+}
+
+// pg_u64_fits says a canonical decimal text is at most 18446744073709551615.
+@(private)
+pg_u64_fits :: proc(text: string) -> bool {
+	limit :: "18446744073709551615"
+	return len(text) < len(limit) || (len(text) == len(limit) && text <= limit)
+}
+
+// pg_text_is_real says a text is a decimal real: digits with a fraction or an
+// exponent, and no leading zero before other digits.
+@(private)
+pg_text_is_real :: proc(text: string) -> bool {
+	number, integer := sqlite_numeric_prefix(text)
+	if len(number) != len(text) || integer do return false
+	digits := number[0] == '-' || number[0] == '+' ? number[1:] : number
+	if number[0] == '+' do return false
+	return !(len(digits) > 1 && digits[0] == '0' && digits[1] >= '0' && digits[1] <= '9')
+}
+
 // pg_decode_param turns one Bind parameter into a value. Text parameters are
 // guessed by shape; binary parameters need the OID the client declared.
 pg_decode_param :: proc(data: []u8, binary: bool, oid: u32) -> (Value, bool) {
-	if !binary do return pg_value_from_text(string(data)), true
+	if !binary {
+		// A parameter the client declared as text is text, whatever it looks like.
+		if oid == 25 || oid == 1043 || oid == 1042 do return value_string(strings.clone(string(data))), true
+		return pg_value_from_text(string(data)), true
+	}
 	switch oid {
 	case 21: // int2
 		if len(data) != 2 do return {}, false
