@@ -166,6 +166,10 @@ BLOCKS: list[list[str]] = [
         "SELECT g FROM w GROUP BY 3",
         "SELECT * FROM w GROUP BY 4",
     ],
+    # round as SQLite rounds (S-11).
+    [
+        "SELECT round(1234.5678, -2), round(9.95, 1), round(2.5), round(-2.5), round(0.125, 2), round(1.005, 2), round('2.5'), round(5, 1), typeof(round(5)), round(1e300, 2), round(3.14159, 40), round(2.675, 2), round(-0.4)",
+    ],
 ]
 
 RUNNER = r'''

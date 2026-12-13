@@ -3,6 +3,7 @@ package engine
 import "core:slice"
 import "core:mem"
 import "core:math"
+import "core:strconv"
 import "core:strings"
 import "core:unicode/utf8"
 
@@ -481,6 +482,7 @@ eval_call_builtin :: proc(ctx: ^Eval_Ctx, call: Call_Expr, lowered: string, disp
 	case "round":
 		if len(args) < 1 || len(args) > 2 do return {}, errf(.Invalid_Argument, "round() takes one or two arguments")
 		if args[0].kind == .Null do return value_null(), ERROR_NONE
+		if sqlite_rules_on() do return sqlite_round(args), ERROR_NONE
 		number, ok := value_to_f64(args[0])
 		if !ok do return {}, errf(.Invalid_Type, "round() expects a number")
 		digits := i64(0)
@@ -1559,6 +1561,32 @@ like_match :: proc(text, pattern: string, case_insensitive: bool, escape: u8 = 0
 	}
 	for pi < len(tokens) && tokens[pi].kind == .Star do pi += 1
 	return pi == len(tokens)
+}
+
+// sqlite_round is SQLite's round(X, N): N is held to 0..30 (a negative N
+// rounds to a whole number), and the digits are those SQLite's printf writes
+// for `%!.*f`, which rounds the exact decimal value of the double: round(9.95,
+// 1) is 9.9, since 9.95 is a little less than it reads.
+@(private)
+sqlite_round :: proc(args: []Value) -> Value {
+	operand := args[0]
+	if operand.kind == .String || operand.kind == .Bytes do operand = value_float(sqlite_text_to_real(operand.kind == .Bytes ? string(operand.bytes) : operand.s))
+	number, _ := value_to_f64(operand)
+	digits := i64(0)
+	if len(args) == 2 && args[1].kind != .Null {
+		count := args[1]
+		if count.kind == .String || count.kind == .Bytes do count = value_int(sqlite_text_to_int(count.kind == .Bytes ? string(count.bytes) : count.s))
+		if count.kind == .Float do count = value_int(sqlite_real_to_int(count.f))
+		digits, _ = value_to_i64(count)
+	}
+	digits = clamp(digits, 0, 30)
+	// Past 2^52 a double has no fraction to round.
+	if number < -4503599627370496.0 || number > 4503599627370496.0 do return value_float(number)
+	if digits == 0 do return value_float(f64(i64(number + (number < 0 ? -0.5 : 0.5))))
+	text, _ := sqlite_printf_values("%!.*f", {value_int(digits), value_float(number)}, context.temp_allocator)
+	rounded, ok := strconv.parse_f64(text)
+	if !ok do return value_float(number)
+	return value_float(rounded)
 }
 
 // --- Text positions --------------------------------------------------------
