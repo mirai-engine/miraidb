@@ -853,6 +853,10 @@ eval_unary :: proc(op: Unary_Op, operand: Value) -> (Value, Error) {
 		v, ok := value_bit_operand(operand)
 		if !ok do return {}, errf(.Invalid_Type, "~ needs an integer")
 		return value_int(~v), ERROR_NONE
+	case .Is_True:
+		return value_bool(operand.kind != .Null && value_is_truthy(operand)), ERROR_NONE
+	case .Is_False:
+		return value_bool(operand.kind != .Null && !value_is_truthy(operand)), ERROR_NONE
 	}
 	return {}, errf(.Internal, "unknown unary operator")
 }

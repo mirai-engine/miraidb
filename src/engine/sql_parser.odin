@@ -3217,6 +3217,18 @@ parse_comparison :: proc(p: ^Parser) -> ^Expr {
 				left = e
 				continue
 			}
+			// `x IS [NOT] TRUE` asks for x's truth, as SQLite reads it.
+			if p_is_keyword(p, "true") || p_is_keyword(p, "false") {
+				truth := p_is_keyword(p, "true")
+				p_advance(p)
+				left = expr_unary(p, truth ? .Is_True : .Is_False, left)
+				if left == nil do return nil
+				if negated {
+					left = expr_unary(p, .Not, left)
+					if left == nil do return nil
+				}
+				continue
+			}
 			// `a IS [NOT] DISTINCT FROM b` is `a IS NOT b` (or `a IS b`) by
 			// definition; any other right side is SQLite's null-safe comparison.
 			if p_match_keyword(p, "distinct") {
@@ -4086,6 +4098,19 @@ parse_call :: #force_no_inline proc(p: ^Parser, name: string) -> ^Expr {
 		window^ = window_expr
 		if len(base) > 0 do append(&p.windows, Pending_Window{expr = window, base = base, parenthesized = true})
 		return window
+	}
+	// iif(c1, v1, c2, v2, ..., else) is SQLite's CASE WHEN c1 THEN v1 ... END:
+	// each condition read for its truth, and only the branch taken evaluated.
+	// As a function it took '0' for true and evaluated both branches (AUDIT-16
+	// SQL-5).
+	if len(call_expr.args) >= 2 && !call_expr.star && !call_expr.is_distinct && call_expr.filter == nil && (strings.equal_fold(name, "iif") || strings.equal_fold(name, "if")) {
+		args := call_expr.args
+		branches := make([]Case_When, len(args) / 2, p.alloc)
+		for &branch, i in branches do branch = Case_When{condition = args[2 * i], result = args[2 * i + 1]}
+		fallback: ^Expr
+		if len(args) % 2 == 1 do fallback = args[len(args) - 1]
+		call^ = Case_Expr{branches = branches, fallback = fallback}
+		return call
 	}
 	call^ = call_expr
 	return call

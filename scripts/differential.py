@@ -108,6 +108,18 @@ SETUP = [
 ]
 
 QUERIES = [
+    # Truth values as SQLite reads them (AUDIT-16 SQL-4, SQL-5): IS TRUE is a
+    # truth test, not IS 1; iif is CASE, lazy, and reads '0' as false.
+    "SELECT 5 IS TRUE, 0 IS TRUE, NULL IS TRUE, 'abc' IS TRUE, '1x' IS TRUE, 0.5 IS TRUE",
+    "SELECT 5 IS NOT TRUE, NULL IS NOT TRUE, NULL IS FALSE, NULL IS NOT FALSE, 0 IS FALSE, '' IS FALSE",
+    "SELECT iif('0', 'yes', 'no'), iif('1x', 'yes', 'no'), iif(NULL, 'yes', 'no'), iif(0.0, 'yes', 'no')",
+    "SELECT iif(1, 'lazy', abs(-9223372036854775807 - 1))",
+    "SELECT a FROM sq_n WHERE a IS NOT FALSE AND iif(a > 1, 1, 0) ORDER BY a",
+    # GLOB matches characters, not bytes (SQL-6); replace with an empty
+    # pattern leaves the text alone (SQL-9).
+    "SELECT 'é' GLOB '?', 'aéb' GLOB 'a?b', 'é' GLOB '[é]', 'ü' GLOB '[à-ý]', 'ü' GLOB '[^ü]', 'éé' GLOB '??'",
+    "SELECT glob('?b', 'éb'), glob('*é', 'cé'), 'x' GLOB '[é-]'",
+    "SELECT replace('abc', '', 'x'), replace('abc', 'b', ''), replace('', '', 'x')",
     "SELECT a FROM tr_self ORDER BY a",
     "SELECT a FROM tr_ping ORDER BY a",
     "SELECT a FROM tr_pong ORDER BY a",

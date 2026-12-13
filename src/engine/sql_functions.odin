@@ -466,6 +466,9 @@ eval_call_builtin :: proc(ctx: ^Eval_Ctx, call: Call_Expr, lowered: string, disp
 			grown := len(args[0].s) + strings.count(args[0].s, args[1].s) * (len(args[2].s) - len(args[1].s))
 			if grown > sql_max_length() do return {}, sql_too_big()
 		}
+		// An empty pattern matches nowhere, so the text comes back as it is, as
+		// SQLite answers; it was put between every character (AUDIT-16 SQL-9).
+		if len(args[1].s) == 0 do return args[0], ERROR_NONE
 		replaced, _ := strings.replace_all(args[0].s, args[1].s, args[2].s)
 		return value_string(replaced), ERROR_NONE
 	case "concat":
@@ -1444,9 +1447,13 @@ aggregate_collation :: proc(ctx: ^Eval_Ctx, arg: ^Expr) -> string {
 // characters against `*a*a*a*a*a*a*a*a*b` took 19 s, and 10 000 stars
 // overflowed the stack (AUDIT-14 R-10).
 glob_match :: proc(text, pattern: string) -> bool {
+	// It works on characters, as SQLite's does: ? matches one UTF-8 character
+	// and a class names characters, where both took one byte, so ? did not match
+	// é and [é] matched neither of its bytes alone (AUDIT-16 SQL-6).
 	t, p := 0, 0
 	star_p, star_t := -1, 0
 	for t < len(text) {
+		c, size := utf8.decode_rune_in_string(text[t:])
 		if p < len(pattern) {
 			if pattern[p] == '*' {
 				for p < len(pattern) && pattern[p] == '*' do p += 1
@@ -1454,14 +1461,15 @@ glob_match :: proc(text, pattern: string) -> bool {
 				star_p, star_t = p, t
 				continue
 			}
-			if matched, next := glob_one(text[t], pattern, p); matched {
-				t += 1
+			if matched, next := glob_one(c, pattern, p); matched {
+				t += size
 				p = next
 				continue
 			}
 		}
 		if star_p < 0 do return false
-		star_t += 1
+		_, skipped := utf8.decode_rune_in_string(text[star_t:])
+		star_t += skipped
 		t, p = star_t, star_p
 	}
 	for p < len(pattern) && pattern[p] == '*' do p += 1
@@ -1471,7 +1479,7 @@ glob_match :: proc(text, pattern: string) -> bool {
 // glob_one matches one character of the text against the pattern element at
 // `p` (a literal, ? or a class) and answers where the next element starts.
 @(private)
-glob_one :: proc(c: u8, pattern: string, p: int) -> (bool, int) {
+glob_one :: proc(c: rune, pattern: string, p: int) -> (bool, int) {
 	switch pattern[p] {
 	case '?':
 		return true, p + 1
@@ -1489,17 +1497,21 @@ glob_one :: proc(c: u8, pattern: string, p: int) -> (bool, int) {
 		member := false
 		i := 0
 		for i < len(body) {
-			if i + 2 < len(body) && body[i + 1] == '-' {
-				if c >= body[i] && c <= body[i + 2] do member = true
-				i += 3
+			low, low_size := utf8.decode_rune_in_string(body[i:])
+			after := i + low_size
+			if after + 1 < len(body) && body[after] == '-' {
+				high, high_size := utf8.decode_rune_in_string(body[after + 1:])
+				if c >= low && c <= high do member = true
+				i = after + 1 + high_size
 			} else {
-				if c == body[i] do member = true
-				i += 1
+				if c == low do member = true
+				i = after
 			}
 		}
 		return member != negate, closing + 1
 	}
-	return c == pattern[p], p + 1
+	literal, size := utf8.decode_rune_in_string(pattern[p:])
+	return c == literal, p + size
 }
 
 // like_match implements SQL LIKE with % and _, an optional escape character,

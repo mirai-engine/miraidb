@@ -56,3 +56,16 @@ test_views_nest_deeper :: proc(t: ^testing.T) {
 	deep := run_error(t, store, "SELECT a FROM v150")
 	testing.expect_value(t, deep.kind, db.Error_Kind.Sql_Unsupported)
 }
+
+// iif takes SQLite's 3.48 form: pairs of condition and value, then an
+// optional else, NULL without one (AUDIT-16 SQL-5).
+@(test)
+test_iif_takes_pairs :: proc(t: ^testing.T) {
+	store := fresh_db(t, "iif_pairs")
+	if store == nil do return
+	defer cleanup_db(store, "iif_pairs")
+	testing.expect(t, scalar(t, store, "SELECT iif(0, 'x')").kind == .Null)
+	testing.expect_value(t, scalar(t, store, "SELECT iif(0, 'a', 1, 'b', 'c')").s, "b")
+	testing.expect_value(t, scalar(t, store, "SELECT iif(0, 'a', 0, 'b', 'c')").s, "c")
+	testing.expect_value(t, scalar(t, store, "SELECT if('0', 'a', 'b')").s, "b")
+}

@@ -38,6 +38,11 @@ Unary_Op :: enum u8 {
 	Plus,
 	Not,
 	Bit_Not,
+	// Is_True and Is_False are `x IS TRUE` and `x IS FALSE`: the truth of x,
+	// false for NULL, never NULL. They were `x IS 1` and `x IS 0`, so 5 IS TRUE
+	// was false (AUDIT-16 SQL-4). `IS NOT TRUE` is NOT over Is_True.
+	Is_True,
+	Is_False,
 }
 
 // MAX_EXPRESSION_DEPTH bounds how deeply an expression may nest. Parsing and
