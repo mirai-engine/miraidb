@@ -62,6 +62,10 @@ Session :: struct {
 	// busy timeout does. nil waits as long as it takes (AUDIT-14 C-3).
 	writer_wait:     proc(ctx: rawptr, count: int, started: time.Tick) -> bool,
 	writer_wait_ctx: rawptr,
+	// last_commit_seq is the sequence this session's last commit took, kept
+	// under the store's lock: the store's own may have moved on by the time
+	// the statement answers (AUDIT-14 C-5).
+	last_commit_seq: u64,
 	// progress is the handler session_cancelled calls every progress_every
 	// rows (sqlite3_progress_handler).
 	progress:       proc(ctx: rawptr) -> bool,

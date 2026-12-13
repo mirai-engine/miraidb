@@ -2789,6 +2789,7 @@ tx_commit :: proc(tx: ^Tx) -> Error {
 	if has_log_record do store_note_commit_time(tx.store, next_seq, committed_us)
 	if started_us > 0 do store_record_commit_latency(tx.store, committed_us - started_us)
 	if has_log_record do tx.store.commit_seq = next_seq
+	tx_session(tx).last_commit_seq = tx.store.commit_seq
 	notify := tx.store.on_commit
 	store := tx.store
 	// The staged values die with the transaction, so the hook and the mirror get

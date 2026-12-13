@@ -276,7 +276,7 @@ sql_run_statement :: proc(session: ^Session, statement: Statement, params: []Val
 		if commit_err := tx_commit(tx); commit_err.kind != .None {
 			return {}, commit_err
 		}
-		result.commit_seq = store.commit_seq
+		result.commit_seq = session.last_commit_seq
 		return result, ERROR_NONE
 	case Set_Stmt:
 		return sql_exec_set(session, stmt, params)
@@ -322,7 +322,7 @@ sql_run_statement :: proc(session: ^Session, statement: Statement, params: []Val
 			return {}, reindex_err
 		}
 		if commit_err := tx_commit(tx); commit_err.kind != .None do return {}, commit_err
-		result.commit_seq = store.commit_seq
+		result.commit_seq = session.last_commit_seq
 		return result, ERROR_NONE
 	case Listen_Stmt, Unlisten_Stmt, Notify_Stmt:
 		// These belong to the database, not to a transaction: an embedded call
@@ -335,7 +335,7 @@ sql_run_statement :: proc(session: ^Session, statement: Statement, params: []Val
 			return {}, exec_err
 		}
 		if commit_err := tx_commit(tx); commit_err.kind != .None do return {}, commit_err
-		result.commit_seq = store.commit_seq
+		result.commit_seq = session.last_commit_seq
 		return result, ERROR_NONE
 	}
 	return {}, errf(.Sql_Unsupported, "unsupported statement")
