@@ -12,11 +12,13 @@ Bug reports, fixes and tests are welcome.
 
   ```sh
   python3 scripts/build.py
+  python3 scripts/ci.py
   ```
 
-  which builds the CLI and the example and runs the suite.
-
-  and say in the description that both passed on your platform.
+  The first builds the binaries and runs the suite; the second runs every CI
+  gate (`python3 scripts/ci.py --list` names them, and the run says which ones it
+  could not run on your machine). Say in the description that both passed on
+  your platform.
 
 ## Rules for the engine
 
@@ -29,7 +31,7 @@ Bug reports, fixes and tests are welcome.
   well: reducers and SQL share one insert/update path.
 - Do not add an embedded scripting runtime. New programmable behaviour is Odin
   code registered with the host.
-- Tests live in `src/tests` and run without network access.
+- Tests live in `src/tests` and need no network beyond the loopback interface.
 
 ## Commits
 
@@ -60,7 +62,7 @@ document is orphaned. The rest is editorial:
   not do it, it belongs in `docs/backlog.md` or `docs/roadmap.md`, not in the
   middle of a paragraph about what works.
 - **Say where the edge is.** A feature that works for a subset says which subset
-  (`LEFT` joins but not `RIGHT`; a page store but one version per row). An
+  (window frames but not `EXCLUDE`; a page store but one version per row). An
   undocumented edge is read as a promise.
 - **Name the proof.** A paragraph that claims behaviour ends with the test, gate
   or script that shows it: ``test_mirror_grows_and_reopens``,
