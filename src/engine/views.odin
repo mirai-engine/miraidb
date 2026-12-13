@@ -14,7 +14,10 @@ import "core:strings"
 // them).
 
 VIEW_TABLE :: "_view"
-VIEW_MAX_DEPTH :: 8
+// VIEW_MAX_DEPTH bounds views that read views. It was 8, which a schema of
+// layered views passes (AUDIT-16): the stack guard (stack_guard.odin) stops a
+// nesting the thread cannot hold before this count does.
+VIEW_MAX_DEPTH :: 100
 VIEW_SCHEMA_SQL :: "CREATE TABLE IF NOT EXISTS _view (name TEXT PRIMARY KEY, sql TEXT NOT NULL)"
 
 sql_exec_create_view :: proc(tx: ^Tx, stmt: Create_View_Stmt) -> (Sql_Result, Error) {
@@ -236,7 +239,7 @@ view_args :: proc(
 
 @(private)
 tx_materialize_view :: proc(tx: ^Tx, name, sql: string, args: []Value) -> (^Table, Error) {
-	if tx.view_depth >= VIEW_MAX_DEPTH {
+	if tx.view_depth >= VIEW_MAX_DEPTH || (tx.view_depth > 0 && stack_room_low()) {
 		return nil, errf(.Sql_Unsupported, "view %s nests deeper than %d levels", name, VIEW_MAX_DEPTH)
 	}
 	for i in 0 ..< tx.view_depth {

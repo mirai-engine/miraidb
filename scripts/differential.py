@@ -94,9 +94,23 @@ SETUP = [
     # (DE-29).
     "CREATE TABLE sq_o (id INTEGER PRIMARY KEY, a INTEGER)",
     "INSERT INTO sq_o (a) VALUES (1), (2), (3)",
+    # A trigger does not fire while it runs, as in SQLite with
+    # recursive_triggers off: the engine fired it again up to 8 deep and then
+    # refused the statement (AUDIT-16 SQL-3).
+    "CREATE TABLE tr_self (a INTEGER)",
+    "CREATE TRIGGER tr_self_more AFTER INSERT ON tr_self WHEN NEW.a < 50 BEGIN INSERT INTO tr_self VALUES (NEW.a + 1); END",
+    "INSERT INTO tr_self VALUES (1)",
+    "CREATE TABLE tr_ping (a INTEGER)",
+    "CREATE TABLE tr_pong (a INTEGER)",
+    "CREATE TRIGGER tr_ping_out AFTER INSERT ON tr_ping BEGIN INSERT INTO tr_pong VALUES (NEW.a * 10); END",
+    "CREATE TRIGGER tr_pong_back AFTER INSERT ON tr_pong BEGIN INSERT INTO tr_ping VALUES (NEW.a + 1); END",
+    "INSERT INTO tr_ping VALUES (1)",
 ]
 
 QUERIES = [
+    "SELECT a FROM tr_self ORDER BY a",
+    "SELECT a FROM tr_ping ORDER BY a",
+    "SELECT a FROM tr_pong ORDER BY a",
     # Outer joins on both sides: the unmatched side answers NULL, on whichever
     # side that is.
     "SELECT emp.id, dept.id FROM emp RIGHT JOIN dept ON emp.dept = dept.id ORDER BY dept.id, emp.id",

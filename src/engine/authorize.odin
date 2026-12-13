@@ -66,6 +66,8 @@ Authorizer :: #type proc(ctx: rawptr, request: Auth_Request) -> Auth_Answer
 // the scopes of the queries the walk is inside, and what it decided.
 @(private)
 Auth_Walk :: struct {
+	// trigger_chain names the triggers whose bodies are being walked.
+	trigger_chain: [dynamic]string,
 	store:   ^Store,
 	hooks:   ^Session_Hooks,
 	tx:      ^Tx,
@@ -352,7 +354,12 @@ auth_cte :: proc(walk: ^Auth_Walk, index: int) {
 // SQLite does when it compiles them into the statement.
 @(private)
 auth_triggers :: proc(walk: ^Auth_Walk, table_name: string, event: string) {
-	if walk.err.kind != .None || walk.replaying || walk.depth >= TRIGGER_MAX_DEPTH do return
+	if walk.err.kind != .None || walk.replaying do return
+	// A chain the walk cannot follow is refused, not left unchecked.
+	if walk.depth >= TRIGGER_MAX_DEPTH || stack_room_low() {
+		walk.err = errf(.Sql_Unsupported, "too many levels of trigger recursion")
+		return
+	}
 	if len(table_name) > 0 && table_name[0] == '_' do return
 	if tx_table_probe(walk.tx, TRIGGER_TABLE) == nil do return
 	table := tx_table_probe(walk.tx, table_name)
@@ -364,6 +371,14 @@ auth_triggers :: proc(walk: ^Auth_Walk, table_name: string, event: string) {
 		name, on, fires, body := row.values[0], row.values[1], row.values[2], row.values[4]
 		if name.kind != .String || on.kind != .String || fires.kind != .String || body.kind != .String do continue
 		if !strings.equal_fold(on.s, table_name) || fires.s != event do continue
+		// A trigger already in the chain does not fire again, so its body is
+		// not walked again either.
+		running := false
+		for outer in walk.trigger_chain do if strings.equal_fold(outer, name.s) do running = true
+		if running do continue
+		if walk.trigger_chain == nil do walk.trigger_chain = make([dynamic]string, 0, 4, context.temp_allocator)
+		append(&walk.trigger_chain, name.s)
+		defer pop(&walk.trigger_chain)
 		saved := walk.inner
 		saved_trigger := walk.trigger
 		walk.inner = name.s

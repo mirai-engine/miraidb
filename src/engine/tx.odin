@@ -141,6 +141,9 @@ Tx :: struct {
 	trigger_new_present: bool,
 	trigger_old_present: bool,
 	trigger_depth:       int,
+	// trigger_running names the triggers firing now, outermost first: one of
+	// them does not fire again while it runs.
+	trigger_running:     [dynamic]string,
 	// statement_now_us is the time of the statement running in the
 	// transaction, read from the clock once, at its first use
 	// (statement_now): every row, default and trigger of one statement sees

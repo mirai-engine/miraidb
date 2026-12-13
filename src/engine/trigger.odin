@@ -9,8 +9,12 @@ import "core:strings"
 import "core:sync"
 
 TRIGGER_TABLE :: "_triggers"
-// TRIGGER_MAX_DEPTH stops a trigger that fires itself from looping forever.
-TRIGGER_MAX_DEPTH :: 8
+// TRIGGER_MAX_DEPTH bounds a chain of triggers, as SQLITE_MAX_TRIGGER_DEPTH
+// does. A trigger never fires while it is already running (SQLite's rule with
+// recursive_triggers off, which is the only mode here), so a chain this long
+// needs this many triggers. It was 8, and a trigger that wrote its own table
+// fired itself until the limit refused the statement (AUDIT-16 SQL-3).
+TRIGGER_MAX_DEPTH :: 1000
 
 Trigger_Fire_Event :: enum {
 	Insert,
@@ -398,8 +402,10 @@ trigger_fire :: proc(
 	// Most databases have no triggers, and that is the answer to almost every call
 	// here: a probe asks it without an error message to throw away.
 	if !tx_system_table_exists(tx, TRIGGER_TABLE, &tx.trigger_probe) do return ERROR_NONE
-	if tx.trigger_depth >= TRIGGER_MAX_DEPTH {
-		return errf(.Sql_Unsupported, "triggers nest more than %d deep", TRIGGER_MAX_DEPTH)
+	// The count is SQLite's; the stack is this thread's, and a level costs tens
+	// of kilobytes of it (stack_guard.odin).
+	if tx.trigger_depth >= TRIGGER_MAX_DEPTH || (tx.trigger_depth > 0 && stack_room_low()) {
+		return errf(.Sql_Unsupported, "too many levels of trigger recursion")
 	}
 	event_name := "insert"
 	switch event {
@@ -413,6 +419,9 @@ trigger_fire :: proc(
 	if list_err.kind != .None do return list_err
 	for def in defs {
 		name := def.name
+		// A trigger already running does not fire again (SQLite with
+		// recursive_triggers off).
+		if trigger_is_running(tx, name) do continue
 		// UPDATE OF fires only for an UPDATE whose SET names one of its columns.
 		if event == .Update && len(def.columns) > 0 {
 			if !trigger_columns_set(def.columns, tx.update_set) do continue
@@ -467,6 +476,8 @@ trigger_fire :: proc(
 		}
 		statements := trigger_split(def.body, tx.alloc)
 		body_err := ERROR_NONE
+		if tx.trigger_running == nil do tx.trigger_running = make([dynamic]string, 0, 4, tx.alloc)
+		append(&tx.trigger_running, name)
 		for statement in statements {
 			text := strings.trim_space(statement)
 			if len(text) == 0 do continue
@@ -492,9 +503,17 @@ trigger_fire :: proc(
 		tx.trigger_new_present = saved_new_present
 		tx.trigger_old_present = saved_old_present
 		tx.trigger_depth = saved_depth
+		pop(&tx.trigger_running)
 		if body_err.kind != .None do return trigger_ignored(body_err, timing)
 	}
 	return ERROR_NONE
+}
+
+// trigger_is_running says whether a trigger is on the chain now firing.
+@(private)
+trigger_is_running :: proc(tx: ^Tx, name: string) -> bool {
+	for running in tx.trigger_running do if strings.equal_fold(running, name) do return true
+	return false
 }
 
 // trigger_ignored is what a trigger's error means to the write that fired it.

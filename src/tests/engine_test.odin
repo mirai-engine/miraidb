@@ -10194,13 +10194,13 @@ test_triggers :: proc(t: ^testing.T) {
 	testing.expect_value(t, scalar(t, reopened, "SELECT count(*) FROM audit").i, i64(7))
 	testing.expect_value(t, scalar(t, reopened, "SELECT note FROM audit WHERE id = 7").s, "after>after2")
 
-	// A trigger that fires itself is stopped by the depth limit, and the whole
-	// statement rolls back.
+	// A trigger does not fire itself again while it runs (SQLite with
+	// recursive_triggers off): its own insert is one more row, not a loop
+	// (AUDIT-16 SQL-3).
 	run_done(t, reopened, "CREATE TABLE r (id INTEGER PRIMARY KEY, n INTEGER)")
 	run_done(t, reopened, "CREATE TRIGGER r_self AFTER INSERT ON r BEGIN INSERT INTO r (n) VALUES (NEW.n + 1); END")
-	recursive := run_error(t, reopened, "INSERT INTO r (n) VALUES (0)")
-	testing.expect_value(t, recursive.kind, db.Error_Kind.Sql_Unsupported)
-	testing.expect_value(t, scalar(t, reopened, "SELECT count(*) FROM r").i, i64(0))
+	run_done(t, reopened, "INSERT INTO r (n) VALUES (0)")
+	testing.expect_value(t, scalar(t, reopened, "SELECT count(*) FROM r").i, i64(2))
 	cleanup_db(reopened, "triggers")
 }
 
