@@ -130,8 +130,11 @@ it, so a row policy filters every delta as it filters the snapshot (Z-1).
   same directory is refused with the owner's pid. Readers may open beside it with
   `--read-only`.
 - **The client registry.** `max_clients`, the outbox budget and the per-frame
-  cap bound how much one client can make the server hold. Beyond those, a client
-  that connects and says nothing holds one thread until it leaves.
+  cap limit what one client can make the server hold, but not every input path
+  is bounded yet: the hardening of network input is tracked in the project's
+  plan. A client that has not authenticated is cut off after
+  `--auth-timeout-ms` (60 s by default), and a client over `max_clients` is
+  refused before a thread starts.
 
 ## Connections
 
@@ -149,11 +152,15 @@ connection.
 ## Misuse of a handle
 
 A handle the embedding layer hands out is a pointer, and a host may keep one
-after it stopped being valid. Every entry point checks it against the layer's set
+after it stopped being valid. The entry points check it against the layer's set
 of live handles before dereferencing, so a statement used after `finalize`, a
 statement whose connection was closed, and a second `finalize` all answer a
 misuse error (`MIRAIDB_MISUSE`, `SQLITE_MISUSE`) and do nothing. A bind index past
 the statement's parameters is `SQLITE_RANGE`, not a silent growth of the list.
+The check is not complete yet: some lifetimes (a connection whose open failed,
+blob and backup handles after `close`, the strings `sqlite3_column_name` and
+`sqlite3_errmsg` return) are shorter than SQLite's, and the plan tracks them.
+Until then, follow SQLite's documented lifetimes strictly.
 
 What this does not defend against: a pointer that was never handed out by this
 layer, or a host that keeps a stale handle long enough for the allocator to hand
