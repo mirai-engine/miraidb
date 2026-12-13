@@ -105,8 +105,8 @@ test_names_that_need_quotes :: proc(t: ^testing.T) {
 // The arithmetic of AUDIT-16's DE-63 that was left: avg and total go on in
 // floating point past an i64 (SQL-17), a date outside 0000-9999 is NULL
 // (SQL-16), the math functions answer NULL where SQLite does (SQL-18), and a
-// sequence or a rowid past i64 max is "database or disk is full", not ids
-// handed out again (SQL-20).
+// sequence past i64 max is "database or disk is full", not ids handed out
+// again, and a rowid past it is one picked at random, as in SQLite (SQL-20).
 @(test)
 test_arithmetic_at_its_edges :: proc(t: ^testing.T) {
 	store := fresh_db(t, "arith_edges")
@@ -131,8 +131,12 @@ test_arithmetic_at_its_edges :: proc(t: ^testing.T) {
 	testing.expect_value(t, scalar(t, store, "SELECT count(*) FROM seq").i, i64(1))
 	run_done(t, store, "CREATE TABLE ids (id INTEGER PRIMARY KEY, v TEXT)")
 	run_done(t, store, "INSERT INTO ids VALUES (9223372036854775807, 'top')")
-	ids_full := run_error(t, store, "INSERT INTO ids (v) VALUES ('next')")
-	testing.expect_value(t, ids_full.kind, db.Error_Kind.Full)
+	// Without AUTOINCREMENT, SQLite picks an unused positive rowid at random,
+	// also past a row the same statement staged.
+	run_done(t, store, "INSERT INTO ids (v) VALUES ('next')")
+	run_done(t, store, "INSERT INTO ids (v) VALUES ('staged'), ('staged')")
+	testing.expect_value(t, scalar(t, store, "SELECT count(DISTINCT id) FROM ids").i, i64(4))
+	testing.expect_value(t, scalar(t, store, "SELECT count(*) FROM ids WHERE id BETWEEN 1 AND 9223372036854775806").i, i64(3))
 
 	// Under SQLite's rules a math function with no answer is NULL; under the
 	// native (PostgreSQL) ones it is refused.

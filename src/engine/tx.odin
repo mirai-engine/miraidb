@@ -1759,10 +1759,37 @@ tx_next_int_key :: proc(table: ^Table, writes: ^Table_Writes, position: int) -> 
 		for _, values in writes.updates do weigh(values, position, &largest, &found)
 	}
 	// Past the largest rowid there is none: one past it wrapped to the most
-	// negative (AUDIT-16 SQL-20). SQLite tries random unused rowids here; this
-	// engine answers that the table is full (DE-nn in the plan).
-	if found && largest == max(i64) do return 0, tx_full_error()
+	// negative (AUDIT-16 SQL-20). SQLite then tries positive rowids at random,
+	// and answers "database or disk is full" when 100 tries find none free; so
+	// does this engine.
+	if found && largest == max(i64) {
+		for _ in 0 ..< 100 {
+			candidate := i64(rng_next() & u64(max(i64)))
+			if candidate == 0 do continue
+			if !tx_int_key_held(table, writes, position, candidate) do return candidate, ERROR_NONE
+		}
+		return 0, tx_full_error()
+	}
 	return found ? largest + 1 : 1, ERROR_NONE
+}
+
+// tx_int_key_held says whether a row holds `key` in the INTEGER PRIMARY KEY at
+// `position`, committed or staged. A row this transaction deleted still counts:
+// the answer only has to never hand out a key in use.
+@(private = "file")
+tx_int_key_held :: proc(table: ^Table, writes: ^Table_Writes, position: int, key: i64) -> bool {
+	if _, held := table_find_int_key(table, key); held do return true
+	if writes == nil do return false
+	holds :: proc(values: []Value, position: int, key: i64) -> bool {
+		return position < len(values) && values[position].kind == .Int && values[position].i == key
+	}
+	for row in srows_ptrs(&writes.inserts) {
+		if holds(row.values, position, key) do return true
+	}
+	for _, values in writes.updates {
+		if holds(values, position, key) do return true
+	}
+	return false
 }
 
 // SEQUENCE_EXHAUSTED is the next value of a sequence that has handed out its
