@@ -326,6 +326,36 @@ Connection :: struct {
 	socket:     net.TCP_Socket,
 	owner:      u64,
 	send_mutex: sync.Mutex,
+	// deadline is when a client that has not proved who it is gets cut off,
+	// while has_deadline holds (until it proves itself, or has nothing to prove).
+	deadline:     time.Tick,
+	has_deadline: bool,
+}
+
+// recv_bounded reads as net.recv does, except that before the client has proved
+// who it is, a read waits only for what is left of the authentication deadline.
+// The timeout used to apply to each read, so a client that sent a byte now and
+// then held its place for good, and a WebSocket dropped it at the upgrade, before
+// AUTH (AUDIT-16 NET-3). Past the deadline it answers no bytes, which every
+// caller takes as the end of the connection.
+@(private)
+recv_bounded :: proc(connection: ^Connection, buffer: []u8) -> (int, net.Network_Error) {
+	if connection.has_deadline {
+		left := time.tick_diff(time.tick_now(), connection.deadline)
+		if left <= 0 do return 0, nil
+		net.set_option(connection.socket, .Receive_Timeout, left)
+	}
+	return net.recv(connection.socket, buffer)
+}
+
+// connection_proved ends the authentication deadline: the client proved who it
+// is, or had nothing to prove, and may now wait in silence for as long as it
+// likes.
+@(private)
+connection_proved :: proc(connection: ^Connection) {
+	if !connection.has_deadline do return
+	connection.has_deadline = false
+	net.set_option(connection.socket, .Receive_Timeout, time.Duration(0))
 }
 
 @(private)
@@ -392,9 +422,12 @@ serve :: proc(connection: ^Connection) {
 	client := connection.socket
 	owner := connection.owner
 	defer net.close(client)
-	// Until the client has said who it is, a read waits at most the
-	// authentication timeout: a silent socket used to hold its place forever.
-	if connection.port.auth_timeout > 0 do net.set_option(client, .Receive_Timeout, connection.port.auth_timeout)
+	// Until the client has said who it is, its reads share one deadline: a
+	// silent socket used to hold its place forever.
+	if connection.port.auth_timeout > 0 {
+		connection.deadline = time.tick_add(time.tick_now(), connection.port.auth_timeout)
+		connection.has_deadline = true
+	}
 	// A delta or a response is sent from inside a statement: a client that
 	// stops reading makes the send fail after a while instead of holding the
 	// statement lock forever (AUDIT-14 C-4), and the outbox drops it.
@@ -414,7 +447,7 @@ serve :: proc(connection: ^Connection) {
 		statement_end(connection.port)
 	}
 	buffer: [64 * 1024]u8
-	n, recv_err := net.recv(client, buffer[:])
+	n, recv_err := recv_bounded(connection, buffer[:])
 	if recv_err != nil || n <= 0 do return
 	if db.pg_is_startup(buffer[:n]) {
 		// A startup that begins with an SSLRequest is a question, not a session:
@@ -428,7 +461,7 @@ serve :: proc(connection: ^Connection) {
 			if !probe_ok || !probe.ssl_request do break
 			refusal := []u8{'N'}
 			_ = send(connection, refusal[:])
-			n, recv_err = net.recv(client, buffer[:])
+			n, recv_err = recv_bounded(connection, buffer[:])
 			if recv_err != nil || n <= 0 do return
 		}
 		if db.pg_is_startup(buffer[:n]) {
@@ -467,8 +500,10 @@ serve :: proc(connection: ^Connection) {
 			if proved {
 				if session := db.host_client_session(host, owner); session != nil do db.session_set_identity(session, identity)
 			}
-			// A subscriber may listen in silence for as long as it likes.
-			net.set_option(client, .Receive_Timeout, time.Duration(0))
+			// A subscriber may listen in silence for as long as it likes, once it
+			// has nothing left to prove: on a closed server, its AUTH ends the
+			// deadline (serve_frames).
+			if proved || !connection.port.closed do connection_proved(connection)
 			serve_frames(connection, proved)
 			return
 		}
@@ -500,7 +535,7 @@ serve :: proc(connection: ^Connection) {
 			return
 		}
 		if n >= len(buffer) do return
-		read, more_err := net.recv(client, buffer[n:])
+		read, more_err := recv_bounded(connection, buffer[n:])
 		if more_err != nil || read <= 0 do return
 		n += read
 	}
@@ -640,7 +675,6 @@ server_deliver_notification :: proc(ctx: rawptr, owner: u64, channel, payload: s
 @(private)
 serve_postgres :: proc(connection: ^Connection) {
 	host := connection.port.host
-	client := connection.socket
 	// A configured password is checked before the session exists: SCRAM proves
 	// it without sending it, and the connection is refused until it does.
 	auth := Pg_Auth.Ready
@@ -663,7 +697,7 @@ serve_postgres :: proc(connection: ^Connection) {
 		_ = send(connection, ready)
 		delete(ready)
 		// Nothing to prove: a session may now wait for its next query.
-		net.set_option(client, .Receive_Timeout, time.Duration(0))
+		connection_proved(connection)
 	}
 	session := db.pg_session_init()
 	session.owner = connection.owner
@@ -689,7 +723,7 @@ serve_postgres :: proc(connection: ^Connection) {
 	defer delete(pending)
 	buffer: [64 * 1024]u8
 	for {
-		n, recv_err := net.recv(client, buffer[:])
+		n, recv_err := recv_bounded(connection, buffer[:])
 		if recv_err != nil || n <= 0 do return
 		append(&pending, ..buffer[:n])
 		for len(pending) >= 5 {
@@ -708,7 +742,7 @@ serve_postgres :: proc(connection: ^Connection) {
 					delete(response)
 				}
 				if auth == .Failed do return
-				if auth == .Ready do net.set_option(client, .Receive_Timeout, time.Duration(0))
+				if auth == .Ready do connection_proved(connection)
 				continue
 			}
 			statement_begin(connection.port)
@@ -762,7 +796,6 @@ policy_send :: proc(connection: ^Connection, bytes: []u8) -> bool {
 @(private)
 serve_frames :: proc(connection: ^Connection, proved: bool) {
 	host := connection.port.host
-	client := connection.socket
 	owner := connection.owner
 	// On a closed server a WebSocket that did not bring a token on its upgrade
 	// sends AUTH first; anything else is answered with an error until it does.
@@ -778,7 +811,7 @@ serve_frames :: proc(connection: ^Connection, proved: bool) {
 		)
 		if frame_err.kind == .Incomplete {
 			if held >= len(buffer) do return
-			n, recv_err := net.recv(client, buffer[held:])
+			n, recv_err := recv_bounded(connection, buffer[held:])
 			if recv_err != nil || n <= 0 do return
 			held += n
 			continue
@@ -801,7 +834,10 @@ serve_frames :: proc(connection: ^Connection, proved: bool) {
 				statement_begin(connection.port)
 				response = db.wire_request_owned(host, payload, owner)
 				statement_end(connection.port)
-				if is_auth && len(response) >= 4 && response[0] == u8(db.WIRE_RESULT) do proved = true
+				if is_auth && len(response) >= 4 && response[0] == u8(db.WIRE_RESULT) {
+					proved = true
+					connection_proved(connection)
+				}
 			}
 			framed := db.ws_frame(response)
 			sent := policy_send(connection, framed)
@@ -816,7 +852,7 @@ serve_frames :: proc(connection: ^Connection, proved: bool) {
 		// A fresh connection delivers nothing until it is asked; block here when
 		// the buffer is empty rather than spinning on an empty read.
 		if held == 0 {
-			n, recv_err := net.recv(client, buffer[0:])
+			n, recv_err := recv_bounded(connection, buffer[0:])
 			if recv_err != nil || n <= 0 do return
 			held = n
 		}

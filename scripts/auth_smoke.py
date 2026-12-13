@@ -77,6 +77,21 @@ def http_query(port: int, sql: str, token: str | None = None):
         connection.close()
 
 
+def closed_within(sock: socket.socket, seconds: float) -> bool:
+    """Answers whether the server closes the socket within the given time."""
+    sock.settimeout(0.2)
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        try:
+            if sock.recv(4096) == b"":
+                return True
+        except socket.timeout:
+            continue
+        except OSError:
+            return True
+    return False
+
+
 def ws_connect(port: int, token: str | None = None):
     """Opens a WebSocket, with a bearer token on the upgrade when given."""
     connection = socket.create_connection(("127.0.0.1", port), timeout=10)
@@ -415,6 +430,42 @@ def main() -> int:
     finally:
         for sock in silent:
             sock.close()
+        stop(server)
+
+    # --- The authentication deadline (AUDIT-16 NET-3). -------------------------
+    # The timeout used to apply to each read, and a WebSocket dropped it at the
+    # upgrade: a client that upgraded without a token and said nothing, or one
+    # that sent a byte now and then, held its place on a closed server for good.
+    # Every read before the client proves who it is now shares one deadline.
+    shutil.rmtree(os.path.join(work, "deadline"), ignore_errors=True)
+    port = free_port()
+    server = start("_auth_tmp/deadline", port, "--closed", "--auth-timeout-ms=500")
+    try:
+        check("the deadline server starts", wait_healthy(port, server))
+        connection, status_line, _ = ws_connect(port)
+        check("WebSocket: an upgrade without a token completes", b"101" in status_line, status_line)
+        check("WebSocket: a silent client without a token is cut off at the deadline", closed_within(connection, 3.0))
+        drip = socket.create_connection(("127.0.0.1", port), timeout=5)
+        cut_after = None
+        started = time.time()
+        for byte in b"POST /query HTTP/1.1\r\nHost: x\r\nContent-Length: 100000\r\n\r\n" + b"x" * 64:
+            if time.time() - started > 4:
+                break
+            try:
+                drip.sendall(bytes([byte]))
+                time.sleep(0.2)
+                drip.settimeout(0.01)
+                if drip.recv(100) == b"":
+                    cut_after = time.time() - started
+                    break
+            except socket.timeout:
+                continue
+            except OSError:
+                cut_after = time.time() - started
+                break
+        drip.close()
+        check("HTTP: a client that drips its request is cut off at the deadline", cut_after is not None and cut_after < 2.0, cut_after)
+    finally:
         stop(server)
 
     shutil.rmtree(work, ignore_errors=True)
