@@ -121,6 +121,12 @@ Sqlite_Mirror :: struct {
 	// the header, which is what a process that dies mid-commit leaves behind;
 	// crashed says it did, so nothing after it runs, a rollback included.
 	crash_before_header: bool,
+	// damaged says a commit found the file's free list damaged (SQF-8): the
+	// commit fails with SQLite's "database disk image is malformed" instead
+	// of writing. handed_out are the pages the free list gave, which it must
+	// not give again.
+	damaged:    bool,
+	handed_out: map[int]bool,
 	// super is the super-journal the commit's journal names, "" outside a
 	// transaction over several databases: the journal ends with its name and
 	// stays when the commit is done (super_journal.odin). Borrowed.
@@ -161,6 +167,7 @@ mirror_destroy :: proc(m: ^Sqlite_Mirror) {
 	mirror_close_file(m)
 	for _, table in m.tables do mirror_table_free(m, table)
 	delete(m.tables)
+	delete(m.handed_out)
 	for name in m.sequence do delete(name, m.alloc)
 	delete(m.sequence)
 	for page, bytes in m.dirty {
@@ -239,22 +246,45 @@ mirror_put_be32 :: proc(page: []u8, at: int, value: u32) {
 }
 
 // mirror_alloc_page hands out a page: from the free list first, then by growing
-// the image. The caller fills it and stages it.
+// the image. The caller fills it and stages it. A free list that does not
+// hold up, as SQLite's allocateBtreePage checks it, marks the mirror damaged
+// and hands out nothing: a trunk or a leaf that is page 1, past the end, a
+// table's or an index's root or a page already handed out (a cycle), or a
+// trunk that claims more leaves than a page holds. The engine used page 1 and
+// live pages as free, and wrote over them (SQF-8).
 @(private)
 mirror_alloc_page :: proc(m: ^Sqlite_Mirror) -> int {
-	// A free list that names page 1 or a page past the end is damaged: the
-	// file grows instead and the list is left as it is. Page 1 handed out as
-	// free was written over, header and all, and the file stopped being a
-	// database (SQF-8).
-	for m.freelist != 0 {
+	in_use :: proc(m: ^Sqlite_Mirror, page: int) -> bool {
+		if page < 2 || page > m.page_count || page in m.handed_out do return true
+		for row in m.master do if row.root == page do return true
+		return false
+	}
+	hand_out :: proc(m: ^Sqlite_Mirror, page: int) {
+		if m.handed_out == nil do m.handed_out = make(map[int]bool, 8, m.alloc)
+		m.handed_out[page] = true
+	}
+	if m.freelist != 0 {
 		trunk_page := m.freelist
-		if trunk_page < 2 || trunk_page > m.page_count do break
+		if in_use(m, trunk_page) {
+			m.damaged = true
+			return 0
+		}
 		trunk := mirror_page(m, trunk_page)
-		if trunk == nil do break
+		if trunk == nil {
+			m.damaged = true
+			return 0
+		}
 		count := int(sqlite_be32(trunk, 4))
+		if count > m.usable / 4 - 2 {
+			m.damaged = true
+			return 0
+		}
 		if count > 0 {
 			page := int(sqlite_be32(trunk, 8))
-			if page < 2 || page > m.page_count do break
+			if in_use(m, page) {
+				m.damaged = true
+				return 0
+			}
 			for i in 1 ..< count {
 				value := sqlite_be32(trunk, 8 + i * 4)
 				mirror_put_be32(trunk, 8 + (i - 1) * 4, value)
@@ -265,6 +295,7 @@ mirror_alloc_page :: proc(m: ^Sqlite_Mirror) -> int {
 				for i in 0 ..< len(block) do block[i] = 0
 			}
 			if !mirror_stage(m, trunk_page, trunk) do return 0
+			hand_out(m, page)
 			return page
 		}
 		// An empty trunk is a free page like any other; the head moves on.
@@ -273,6 +304,7 @@ mirror_alloc_page :: proc(m: ^Sqlite_Mirror) -> int {
 		m.freelist_free -= 1
 		block := mirror_page(m, trunk_page)
 		for i in 0 ..< len(block) do block[i] = 0
+		hand_out(m, trunk_page)
 		return trunk_page
 	}
 	m.page_count += 1
@@ -293,6 +325,8 @@ mirror_alloc_page :: proc(m: ^Sqlite_Mirror) -> int {
 @(private)
 mirror_free_page :: proc(m: ^Sqlite_Mirror, page: int) -> bool {
 	if page < 2 || page > m.page_count do return false
+	// Free again, it may be handed out again.
+	delete_key(&m.handed_out, page)
 	capacity := m.usable / 4 - 2
 	if m.freelist != 0 {
 		trunk := mirror_page(m, m.freelist)
@@ -485,6 +519,12 @@ mirror_build :: proc(store: ^Store, path: string, recover := false, alloc := con
 		}
 		m.tables[entry.name] = entry
 	}
+	// A free list SQLite would find damaged fails the commit before anything
+	// is patched or written whole (SQF-8).
+	if mirror_freelist_damaged(m) {
+		mirror_destroy(m)
+		return nil, errf(.Corrupt_Log, "database disk image is malformed")
+	}
 	if failed {
 		// Anything this writer cannot patch is best handled by starting from a
 		// file the writer produced.
@@ -494,6 +534,34 @@ mirror_build :: proc(store: ^Store, path: string, recover := false, alloc := con
 		return nil, errf(.Sql_Unsupported, "%s has a table this writer cannot patch", path)
 	}
 	return m, ERROR_NONE
+}
+
+// mirror_freelist_damaged walks the file's free list as SQLite's checks do:
+// each trunk and each leaf a page past 1 and within the file, none a root,
+// none twice, and no trunk claiming more leaves than a page holds.
+@(private)
+mirror_freelist_damaged :: proc(m: ^Sqlite_Mirror) -> bool {
+	limit := m.usable / 4 - 2
+	taken := make(map[int]bool, 16, context.temp_allocator)
+	for row in m.master do if row.root > 0 do taken[row.root] = true
+	bad :: proc(m: ^Sqlite_Mirror, taken: ^map[int]bool, page: int) -> bool {
+		if page < 2 || page > m.page_count || page in taken^ do return true
+		taken[page] = true
+		return false
+	}
+	trunk := m.freelist
+	for trunk != 0 {
+		if bad(m, &taken, trunk) do return true
+		block := mirror_page(m, trunk)
+		if block == nil do return true
+		count := int(sqlite_be32(block, 4))
+		if count > limit do return true
+		for i in 0 ..< count {
+			if bad(m, &taken, int(sqlite_be32(block, 8 + i * 4))) do return true
+		}
+		trunk = int(sqlite_be32(block, 0))
+	}
+	return false
 }
 
 // mirror_take_image makes `data` the image the mirror patches, and reads the
@@ -506,9 +574,13 @@ mirror_take_image :: proc(m: ^Sqlite_Mirror, data: []u8) {
 	}
 	copy(m.image, data)
 	header := mirror_page(m, 1)
-	count := int(sqlite_be32(header, 16))
+	// The header's page count holds when it is not zero and was written with
+	// the file's change counter (offsets 24 and 92), as SQLite reads it; the
+	// file's length otherwise. The engine fell back to the 32 bits at offset
+	// 16, the page size and the versions: 65 793 pages, written into the
+	// header at the next commit (SQF-6).
 	m.page_count = int(sqlite_be32(header, 28))
-	if m.page_count <= 0 do m.page_count = count
+	if m.page_count <= 0 || sqlite_be32(header, 24) != sqlite_be32(header, 92) do m.page_count = len(data) / m.page_size
 	m.freelist = int(sqlite_be32(header, 32))
 	m.freelist_free = int(sqlite_be32(header, 36))
 	m.change = sqlite_be32(header, 24)

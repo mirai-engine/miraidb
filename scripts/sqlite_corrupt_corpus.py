@@ -60,15 +60,6 @@ PS = 1024
 # gate is a ratchet: one of these that passes fails the gate until it is
 # taken off the list, and any other case that breaks a rule fails it.
 KNOWN = {
-    # The free list is used without checking it (SQF-8): SQLite finds it
-    # damaged when the commit needs a page.
-    "freelist_count_huge": "lax",
-    "freelist_leaf_is_index_root": "lax",
-    "freelist_leaf_is_live_root": "lax",
-    "freelist_leaf_is_page1": "lax",
-    "freelist_trunk_cycle": "lax",
-    "freelist_trunk_page1": "lax",
-    "freelist_trunk_past_end": "lax",
     # An index page typed as a table page, in an index the engine does not
     # walk when it opens the file.
     "index_leaf_as_table_leaf": "lax",

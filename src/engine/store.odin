@@ -1047,6 +1047,8 @@ store_sqlite_mirror_flush :: proc(store: ^Store, changes: ^Commit_Changes = nil,
 	if store.mirror == nil {
 		built, build_err := mirror_build(store, store.sqlite_mirror, true)
 		if build_err.kind != .None {
+			// Damage SQLite would refuse to write is not rewritten away.
+			if build_err.kind == .Corrupt_Log do return build_err
 			delete(store.mirror_reason)
 			store.mirror_reason = strings.clone(build_err.message)
 			build_kind := build_err.kind
@@ -1059,6 +1061,9 @@ store_sqlite_mirror_flush :: proc(store: ^Store, changes: ^Commit_Changes = nil,
 	before_pages := store.mirror.pages_written
 	before_bytes := store.mirror.bytes_written
 	needs_full, apply_err := mirror_apply_commit(store, store.mirror, changes)
+	// A damaged free list fails the commit, as SQLite's does: the rewrite of
+	// the whole file it fell back to made a file SQLite refuses whole again.
+	if store.mirror.damaged do return errf(.Corrupt_Log, "database disk image is malformed")
 	store.mirror_pages_written += store.mirror.pages_written - before_pages
 	store.mirror_bytes_written += store.mirror.bytes_written - before_bytes
 	if apply_err.kind != .None do return apply_err
