@@ -1245,11 +1245,11 @@ mirror_commit_pages :: proc(m: ^Sqlite_Mirror) -> Error {
 		// A truncation that may not hold leaves a journal that may roll the
 		// commit back: it goes instead, as it did before A4.4, and the commit
 		// stands once it is gone (the fault walk, D8, fails exactly this sync).
-		error_free(&truncate_err)
+		defer error_free(&truncate_err)
 		fs.ops.close(journal)
 		journal_open = false
 		if remove_err := fs.ops.remove(fs, path); remove_err.kind != .None {
-			return error_wrap(remove_err, .Io, "cannot remove %s: %s", path, remove_err.message)
+			return error_wrap(remove_err, .Io, "cannot truncate %s (%s) nor remove it: %s", path, truncate_err.message, remove_err.message)
 		}
 	}
 	return ERROR_NONE
