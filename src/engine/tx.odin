@@ -784,6 +784,12 @@ tx_begin_read_in :: proc(session: ^Session) -> ^Tx {
 // how a caller reads consistently at a snapshot it captured earlier; the row
 // versions still hold that view until store_prune_versions runs.
 tx_begin_read_at :: proc(store: ^Store, seq: u64) -> ^Tx {
+	// Announce the pin before any read lock: the write side prunes history
+	// while it holds the store's lock, and a pin nobody can see is history
+	// gone. Pinning takes the store's lock, which a store with paged tables
+	// holds shared from tx_begin_read on: pinned after it, the read waited on
+	// itself (CON-5).
+	store_pin_read(store, seq)
 	// A pinned read uses the live tables with versions instead of a snapshot.
 	tx := tx_begin_read(store)
 	// The shared tables are no longer needed: a pinned read walks the live ones
@@ -797,11 +803,13 @@ tx_begin_read_at :: proc(store: ^Store, seq: u64) -> ^Tx {
 	tx.pinned = true
 	tx.pinned_seq = seq
 	if seq < tx.read_seq do tx.read_seq = seq
-	// Announce the pin before taking the read lock: the write side prunes history
-	// while it holds the store's lock, and a pin nobody can see is history gone.
-	store_pin_read(store, seq)
-	sync.shared_lock(&store.mutex)
-	tx.locked = true
+	// A store with paged tables already holds the shared lock for the whole
+	// read (tx_begin_read): taking it a second time waited on itself once a
+	// writer queued for the lock (CON-5).
+	if !tx.locked {
+		sync.shared_lock(&store.mutex)
+		tx.locked = true
+	}
 	return tx
 }
 
