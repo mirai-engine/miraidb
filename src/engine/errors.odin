@@ -47,6 +47,9 @@ Error_Kind :: enum u8 {
 	// Trigger_Ignore is a trigger's RAISE(IGNORE): the row that fired it is
 	// skipped, and the statement goes on. It never reaches a caller.
 	Trigger_Ignore,
+	// Full is a table whose rowids, or whose AUTOINCREMENT, ran out: SQLite's
+	// "database or disk is full".
+	Full,
 }
 
 Error :: struct {
@@ -171,6 +174,8 @@ error_kind_name :: proc(kind: Error_Kind) -> string {
 		return "trigger_raise"
 	case .Trigger_Ignore:
 		return "trigger_ignore"
+	case .Full:
+		return "full"
 	}
 	return "unknown"
 }

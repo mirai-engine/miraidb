@@ -1258,7 +1258,7 @@ mirror_apply_commit :: proc(store: ^Store, m: ^Sqlite_Mirror, changes: ^Commit_C
 	for group in tables {
 		schema, known := store.tables[group.name]
 		if !known || schema.schema.auto_increment_column < 0 do continue
-		seq := max(schema.next_sequence - 1, 0)
+		seq := sequence_last(schema.next_sequence)
 		current, has_row := m.sequence[group.name]
 		if has_row && current.seq == seq do continue
 		if !m.has_sequence {

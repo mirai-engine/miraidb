@@ -120,6 +120,11 @@ QUERIES = [
     "SELECT 'é' GLOB '?', 'aéb' GLOB 'a?b', 'é' GLOB '[é]', 'ü' GLOB '[à-ý]', 'ü' GLOB '[^ü]', 'éé' GLOB '??'",
     "SELECT glob('?b', 'éb'), glob('*é', 'cé'), 'x' GLOB '[é-]'",
     "SELECT replace('abc', '', 'x'), replace('abc', 'b', ''), replace('', '', 'x')",
+    # avg and total past an i64 go on in floating point (SQL-17); a date is
+    # a Julian day from 0 to the end of 9999, or NULL (SQL-16).
+    "SELECT avg(x), total(x) FROM (SELECT 9223372036854775807 AS x UNION ALL SELECT 9223372036854775807)",
+    "SELECT julianday('2000-01-01', '-3000 years'), date('2000-01-01', '-3000 years'), julianday(-1), date(0.5)",
+    "SELECT datetime(-210866760001, 'unixepoch'), date('2000-01-01', '+8000 years'), datetime(1e20, 'unixepoch'), date('9999-12-31 23:59:59')",
     "SELECT a FROM tr_self ORDER BY a",
     "SELECT a FROM tr_ping ORDER BY a",
     "SELECT a FROM tr_pong ORDER BY a",

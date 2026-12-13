@@ -166,6 +166,13 @@ BLOCKS: list[list[str]] = [
         "SELECT g FROM w GROUP BY 3",
         "SELECT * FROM w GROUP BY 4",
     ],
+    # The math functions answer NULL where there is no number, mod is the real
+    # remainder, and iif and IS TRUE read truth as SQLite does (AUDIT-16
+    # SQL-4, SQL-5, SQL-18).
+    [
+        "SELECT sqrt(-1), mod(5, 0), mod(5.5, 2), mod(-7, 3), typeof(mod(7, 3)), mod('7', '3'), power(-8, 0.5), pow(0, -1), acos(2), asin(-2), ln(0), log(-1)",
+        "SELECT iif('0', 'yes', 'no'), iif('1x', 'yes', 'no'), 5 IS TRUE, 'abc' IS FALSE, NULL IS NOT TRUE",
+    ],
     # round as SQLite rounds (S-11).
     [
         "SELECT round(1234.5678, -2), round(9.95, 1), round(2.5), round(-2.5), round(0.125, 2), round(1.005, 2), round('2.5'), round(5, 1), typeof(round(5)), round(1e300, 2), round(3.14159, 40), round(2.675, 2), round(-0.4)",

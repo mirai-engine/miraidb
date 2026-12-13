@@ -449,7 +449,9 @@ sql_exec_insert :: proc(tx: ^Tx, stmt: Insert_Stmt, params: []Value) -> (Sql_Res
 			// replaces go, as SQLite chooses it: one past the largest there was.
 			if key, has_key := rowid_alias_column(&table.schema); has_key && len(conflicts) > 0 && !table.schema.columns[key].auto_increment {
 				if values[key].kind == .Default || values[key].kind == .Null {
-					values[key] = value_int(tx_next_int_key(table, tx.state.writes[stmt.table], key))
+					next, next_err := tx_next_int_key(table, tx.state.writes[stmt.table], key)
+					if next_err.kind != .None do return {}, next_err
+					values[key] = value_int(next)
 				}
 			}
 			for id in conflicts {

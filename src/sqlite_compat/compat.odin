@@ -34,6 +34,7 @@ SQLITE_INTERRUPT :: c.int(9)
 SQLITE_IOERR :: c.int(10)
 SQLITE_CORRUPT :: c.int(11)
 SQLITE_TOOBIG :: c.int(18)
+SQLITE_FULL :: c.int(13)
 SQLITE_CONSTRAINT :: c.int(19)
 // The extended constraint codes, which SQLite reports only when a caller turns
 // sqlite3_extended_result_codes on. Each is SQLITE_CONSTRAINT plus a small
@@ -451,6 +452,8 @@ sqlite_code :: proc(err: engine.Error) -> c.int {
 		return SQLITE_NOMEM
 	case .Quota_Exceeded:
 		return SQLITE_TOOBIG
+	case .Full:
+		return SQLITE_FULL
 	case .Cancelled:
 		return SQLITE_INTERRUPT
 	case .Locked:

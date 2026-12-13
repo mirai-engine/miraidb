@@ -1296,7 +1296,7 @@ sqlite_file_image :: proc(store: ^Store, alloc := context.allocator) -> (image: 
 		// SQLite stores the last rowid given out; the engine keeps the next.
 		values := make([]Value, 2, alloc)
 		values[0] = value_string(table.schema.name)
-		values[1] = value_int(max(table.next_sequence - 1, 0))
+		values[1] = value_int(sequence_last(table.next_sequence))
 		append(&sequence_rows, Sqlite_Export_Row{rowid = i64(len(sequence_rows) + 1), values = values})
 	}
 	if len(sequence_rows) > 0 {

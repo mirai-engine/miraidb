@@ -211,6 +211,8 @@ pg_error_from :: proc(err: Error) -> []u8 {
 // pg_sqlstate is the PostgreSQL error code closest to an engine error kind.
 pg_sqlstate :: proc(kind: Error_Kind) -> string {
 	#partial switch kind {
+	case .Full:
+		return "53100" // disk_full
 	case .Foreign_Key_Violation:
 		return "23503" // foreign_key_violation
 	case .Trigger_Raise:

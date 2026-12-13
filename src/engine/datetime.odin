@@ -75,8 +75,16 @@ db_time_parse :: proc(args: []Value, now_us: i64) -> (Db_Time, bool) {
 		// A modifier is read as written: SQLite refuses ' +1 day'.
 		if !db_time_apply_modifier(&moment, modifier.s) do return {}, false
 	}
+	// SQLite's dates run from 0000-01-01 to 9999-12-31: a moment outside them is
+	// no date, and the function answers NULL. It answered year 292272312, or a
+	// Julian day before the first (AUDIT-16 SQL-16).
+	if !(moment.jd >= 0 && moment.jd < DB_TIME_MAX_JD) do return {}, false
 	return moment, true
 }
+
+// DB_TIME_MAX_JD is the Julian day just past 9999-12-31 23:59:59.999, SQLite's
+// last moment.
+DB_TIME_MAX_JD :: 5373484.5
 
 // db_time_parse_text reads 'YYYY-MM-DD', 'YYYY-MM-DD HH:MM[:SS[.fff]]',
 // 'HH:MM[:SS]' (anchored at 2000-01-01, as SQLite does) and the 'T' separator,

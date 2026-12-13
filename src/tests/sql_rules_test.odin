@@ -101,3 +101,48 @@ test_names_that_need_quotes :: proc(t: ^testing.T) {
 	run_done(t, store, `INSERT INTO "my boxes" VALUES (1, 0, 1, 0, 1)`)
 	testing.expect_value(t, scalar(t, store, `SELECT count(*) FROM "my boxes"`).i, i64(1))
 }
+
+// The arithmetic of AUDIT-16's DE-63 that was left: avg and total go on in
+// floating point past an i64 (SQL-17), a date outside 0000-9999 is NULL
+// (SQL-16), the math functions answer NULL where SQLite does (SQL-18), and a
+// sequence or a rowid past i64 max is "database or disk is full", not ids
+// handed out again (SQL-20).
+@(test)
+test_arithmetic_at_its_edges :: proc(t: ^testing.T) {
+	store := fresh_db(t, "arith_edges")
+	if store == nil do return
+	defer cleanup_db(store, "arith_edges")
+	run_done(t, store, "CREATE TABLE big (x INTEGER)")
+	run_done(t, store, "INSERT INTO big VALUES (9223372036854775807), (9223372036854775807)")
+	testing.expect_value(t, scalar(t, store, "SELECT avg(x) FROM big").f, f64(9223372036854775807))
+	testing.expect_value(t, scalar(t, store, "SELECT total(x) FROM big").f, 2 * f64(9223372036854775807))
+	overflow := run_error(t, store, "SELECT sum(x) FROM big")
+	testing.expect_value(t, overflow.message, "integer overflow")
+
+	testing.expect(t, scalar(t, store, "SELECT datetime(1e20, 'unixepoch')").kind == .Null)
+	testing.expect(t, scalar(t, store, "SELECT julianday(-1)").kind == .Null)
+	testing.expect(t, scalar(t, store, "SELECT date('2000-01-01', '+8000 years')").kind == .Null)
+	testing.expect_value(t, scalar(t, store, "SELECT date('9999-12-31')").s, "9999-12-31")
+
+	run_done(t, store, "CREATE TABLE seq (id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT)")
+	run_done(t, store, "INSERT INTO seq VALUES (9223372036854775807, 'top')")
+	full := run_error(t, store, "INSERT INTO seq (v) VALUES ('next')")
+	testing.expect_value(t, full.kind, db.Error_Kind.Full)
+	testing.expect_value(t, scalar(t, store, "SELECT count(*) FROM seq").i, i64(1))
+	run_done(t, store, "CREATE TABLE ids (id INTEGER PRIMARY KEY, v TEXT)")
+	run_done(t, store, "INSERT INTO ids VALUES (9223372036854775807, 'top')")
+	ids_full := run_error(t, store, "INSERT INTO ids (v) VALUES ('next')")
+	testing.expect_value(t, ids_full.kind, db.Error_Kind.Full)
+
+	// Under SQLite's rules a math function with no answer is NULL; under the
+	// native (PostgreSQL) ones it is refused.
+	store.sqlite_rules = true
+	testing.expect(t, scalar(t, store, "SELECT sqrt(-1)").kind == .Null)
+	testing.expect(t, scalar(t, store, "SELECT mod(5, 0)").kind == .Null)
+	testing.expect_value(t, scalar(t, store, "SELECT mod(5.5, 2)").f, 1.5)
+	testing.expect(t, scalar(t, store, "SELECT power(-8, 0.5)").kind == .Null)
+	testing.expect(t, scalar(t, store, "SELECT acos(2)").kind == .Null)
+	store.sqlite_rules = false
+	refused := run_error(t, store, "SELECT acos(2)")
+	testing.expect_value(t, refused.kind, db.Error_Kind.Invalid_Argument)
+}

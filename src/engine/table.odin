@@ -799,8 +799,7 @@ table_touch_sequence :: proc(t: ^Table, values: []Value) {
 	if t.schema.auto_increment_column == NO_COLUMN do return
 	column := t.schema.auto_increment_column
 	if number, ok := value_to_i64(values[column]); ok {
-		next := number + t.schema.columns[column].sequence.increment
-		if next > t.next_sequence do t.next_sequence = next
+		t.next_sequence = sequence_advance(t.next_sequence, number, t.schema.columns[column].sequence.increment)
 	}
 }
 
@@ -850,8 +849,7 @@ table_insert :: proc(t: ^Table, id: Row_Id, values: []Value, validated := false)
 	if t.schema.auto_increment_column != NO_COLUMN {
 		column := t.schema.auto_increment_column
 		if number, ok := value_to_i64(stored[column]); ok {
-			next := number + t.schema.columns[column].sequence.increment
-			if next > t.next_sequence do t.next_sequence = next
+			t.next_sequence = sequence_advance(t.next_sequence, number, t.schema.columns[column].sequence.increment)
 		}
 	}
 	if at >= 0 {
@@ -950,8 +948,7 @@ table_update :: proc(t: ^Table, id: Row_Id, values: []Value, replaced: ^[]Value 
 	if t.schema.auto_increment_column != NO_COLUMN {
 		column := t.schema.auto_increment_column
 		if number, ok := value_to_i64(stored[column]); ok {
-			next := number + t.schema.columns[column].sequence.increment
-			if next > t.next_sequence do t.next_sequence = next
+			t.next_sequence = sequence_advance(t.next_sequence, number, t.schema.columns[column].sequence.increment)
 		}
 	}
 	rows_mut(&t.rows, at)^ = Row{

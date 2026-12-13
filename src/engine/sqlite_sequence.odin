@@ -49,7 +49,7 @@ tx_materialize_sqlite_sequence :: proc(tx: ^Tx, name: string) -> (^Table, Error)
 		counted := tx_table_probe(tx, table_name)
 		if counted == nil || strings.has_prefix(table_name, "_") || counted.schema.auto_increment_column < 0 do continue
 		next := sequence_next(tx, table_name, counted)
-		seq := next - 1
+		seq := sequence_last(next)
 		recorded, written := sequence_recorded(tx, table_name)
 		if seq <= 0 && !written do continue
 		// A deleted row stays away until the table hands out a value again.
@@ -102,7 +102,7 @@ sequence_set :: proc(tx: ^Tx, name: string, seq: i64, deleted := false) -> Error
 	table := tx_table_probe(tx, name)
 	if table == nil || table.schema.auto_increment_column < 0 do return ERROR_NONE
 	writes := tx_writes(tx, name, table)
-	writes.next_sequence = max(seq, sequence_largest(tx, name, table)) + 1
+	writes.next_sequence = sequence_advance(1, max(seq, sequence_largest(tx, name, table)), 1)
 	// A deleted row is kept as minus the next value, so it shows again once
 	// the table hands that value out.
 	recorded := deleted ? -writes.next_sequence : seq
@@ -132,7 +132,7 @@ store_apply_sequence :: proc(store: ^Store, values: []Value) {
 	table, found := store.tables[values[0].s]
 	if !found || table.schema.auto_increment_column < 0 do return
 	// A deleted row (a negative record) leaves the counter at the largest value.
-	table.next_sequence = max(max(values[1].i, 0), table_max_int(table, table.schema.auto_increment_column)) + 1
+	table.next_sequence = sequence_advance(1, max(max(values[1].i, 0), table_max_int(table, table.schema.auto_increment_column)), 1)
 }
 
 // sqlite_sequence_write runs an INSERT, UPDATE or DELETE on sqlite_sequence.

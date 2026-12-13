@@ -1830,7 +1830,7 @@ sqlite_import_finish :: proc(file: ^Sqlite_File, store: ^Store) {
 				if len(counter) < 2 || counter[0].kind != .String || counter[1].kind != .Int do continue
 				table, found := store.tables[counter[0].s]
 				if !found || table.schema.auto_increment_column < 0 do continue
-				if counter[1].i + 1 > table.next_sequence do table.next_sequence = counter[1].i + 1
+				table.next_sequence = sequence_advance(table.next_sequence, counter[1].i, 1)
 			}
 		} else {
 			error_free(&counters_err)

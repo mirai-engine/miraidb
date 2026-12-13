@@ -140,8 +140,16 @@ agg_stream_add :: proc(row_ctx: ^Eval_Ctx, stream: ^Agg_Stream) -> Error {
 			} else {
 				number, _ := value_to_i64(operand)
 				total, overflow := intrinsics.overflow_add(acc.sum_int, number)
-				if overflow do return integer_overflow_error()
-				acc.sum_int = total
+				if overflow && acc.name == "sum" do return integer_overflow_error()
+				if overflow {
+					// avg() and total() go on in floating point, as SQLite's
+					// do: the average of two i64 max was an overflow error
+					// (AUDIT-16 SQL-17).
+					acc.uses_float = true
+					acc.sum_float = f64(acc.sum_int) + f64(number)
+				} else {
+					acc.sum_int = total
+				}
 			}
 		case "array_agg":
 			append(&acc.list, value_clone(value, context.allocator))

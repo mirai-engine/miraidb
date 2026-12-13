@@ -1715,7 +1715,7 @@ tx_insert :: proc(tx: ^Tx, name: string, values: []Value) -> (Row_Id, Error) {
 // tx_next_int_key is the INTEGER PRIMARY KEY an omitted value gets: one past
 // the largest over the stored rows and the staged ones, as SQLite gives it,
 // negative too (after -5 comes -4), and 1 in a table with none.
-tx_next_int_key :: proc(table: ^Table, writes: ^Table_Writes, position: int) -> i64 {
+tx_next_int_key :: proc(table: ^Table, writes: ^Table_Writes, position: int) -> (i64, Error) {
 	largest: i64
 	found: bool
 	if table.paged != nil {
@@ -1749,7 +1749,38 @@ tx_next_int_key :: proc(table: ^Table, writes: ^Table_Writes, position: int) -> 
 		}
 		for _, values in writes.updates do weigh(values, position, &largest, &found)
 	}
-	return found ? largest + 1 : 1
+	// Past the largest rowid there is none: one past it wrapped to the most
+	// negative (AUDIT-16 SQL-20). SQLite tries random unused rowids here; this
+	// engine answers that the table is full (DE-nn in the plan).
+	if found && largest == max(i64) do return 0, tx_full_error()
+	return found ? largest + 1 : 1, ERROR_NONE
+}
+
+// SEQUENCE_EXHAUSTED is the next value of a sequence that has handed out its
+// last one: the following automatic value is refused.
+SEQUENCE_EXHAUSTED :: min(i64)
+
+// sequence_advance is a sequence's next value once `number` is taken: one
+// increment past it when that is further, SEQUENCE_EXHAUSTED when it would pass
+// what an i64 holds, and an exhausted sequence stays so.
+sequence_advance :: proc(next, number, increment: i64) -> i64 {
+	if next == SEQUENCE_EXHAUSTED do return next
+	after, wrapped := intrinsics.overflow_add(number, increment)
+	if wrapped do return SEQUENCE_EXHAUSTED
+	return after > next ? after : next
+}
+
+// sequence_last is the last value a sequence handed out, which sqlite_sequence
+// records, from the next one it would.
+sequence_last :: proc(next: i64) -> i64 {
+	if next == SEQUENCE_EXHAUSTED do return max(i64)
+	return max(next - 1, 0)
+}
+
+// tx_full_error is SQLite's answer when a table has no rowid or sequence value
+// left to give.
+tx_full_error :: proc() -> Error {
+	return errf(.Full, "database or disk is full")
 }
 
 @(private)
@@ -1818,7 +1849,14 @@ tx_insert_row :: proc(tx: ^Tx, name: string, values: []Value) -> (Row_Id, Error)
 		v := values[i]
 		if i == pk_position && v.kind != .Default && v.kind != .Null do rowid_named = true
 		if i == pk_position && !column.auto_increment && (v.kind == .Default || v.kind == .Null) {
-			v = value_int(tx_next_int_key(table, writes, i))
+			next, next_err := tx_next_int_key(table, writes, i)
+			if next_err.kind != .None do return 0, next_err
+			v = value_int(next)
+		}
+		// A sequence that handed out its last value has none for this row: it
+		// wrapped and handed out ids again (AUDIT-16 SQL-20).
+		if column.auto_increment && (v.kind == .Default || v.kind == .Null) && writes.next_sequence == SEQUENCE_EXHAUSTED {
+			return 0, tx_full_error()
 		}
 		if v.kind == .Default {
 			if column.auto_increment {
@@ -1851,8 +1889,7 @@ tx_insert_row :: proc(tx: ^Tx, name: string, values: []Value) -> (Row_Id, Error)
 			if number < column.sequence.min || number > column.sequence.max {
 				return 0, errf(.Invalid_Argument, "column %s.%s is outside its sequence range", name, column.name)
 			}
-			next := number + column.sequence.increment
-			if next > writes.next_sequence {
+			if next := sequence_advance(writes.next_sequence, number, column.sequence.increment); next != writes.next_sequence {
 				undo_note_counters(tx, writes)
 				writes.next_sequence = next
 			}
@@ -2000,7 +2037,9 @@ tx_update_row :: proc(tx: ^Tx, name: string, id: Row_Id, values: []Value) -> Err
 	for &column, i in table.schema.columns {
 		v := values[i]
 		if i == pk_position && !column.auto_increment && (v.kind == .Default || v.kind == .Null) {
-			v = value_int(tx_next_int_key(table, writes, i))
+			next, next_err := tx_next_int_key(table, writes, i)
+			if next_err.kind != .None do return next_err
+			v = value_int(next)
 		}
 		if v.kind == .Default {
 			default_value, default_err := column_default_for_row(tx, column)

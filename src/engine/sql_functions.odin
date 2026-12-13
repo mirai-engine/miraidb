@@ -515,7 +515,12 @@ eval_call_builtin :: proc(ctx: ^Eval_Ctx, call: Call_Expr, lowered: string, disp
 		if args[0].kind == .Null do return value_null(), ERROR_NONE
 		number, ok := value_to_f64(args[0])
 		if !ok do return {}, errf(.Invalid_Type, "sqrt() expects a number")
-		if number < 0 do return {}, errf(.Invalid_Argument, "sqrt() needs a non-negative number")
+		if number < 0 {
+			// SQLite answers NULL where there is no number (AUDIT-16 SQL-18);
+			// PostgreSQL, the native dialect, refuses.
+			if sqlite_rules_on() do return value_null(), ERROR_NONE
+			return {}, errf(.Invalid_Argument, "sqrt() needs a non-negative number")
+		}
 		return value_float(math.sqrt(number)), ERROR_NONE
 	case "sinh", "cosh", "tanh", "asinh", "acosh", "atanh":
 		// The hyperbolic family, one argument. Outside its domain acosh and atanh
@@ -604,9 +609,18 @@ eval_call_builtin :: proc(ctx: ^Eval_Ctx, call: Call_Expr, lowered: string, disp
 		base, base_ok := value_to_f64(args[0])
 		exponent, exponent_ok := value_to_f64(args[1])
 		if !base_ok || !exponent_ok do return {}, errf(.Invalid_Type, "pow() expects numbers")
-		return value_float(math.pow(base, exponent)), ERROR_NONE
+		return math_answer("pow", math.pow(base, exponent))
 	case "mod":
 		if len(args) != 2 do return {}, errf(.Invalid_Argument, "mod() takes two arguments")
+		// SQLite's mod is the real remainder, NULL by zero; PostgreSQL's, the
+		// native one, keeps integers and refuses zero (AUDIT-16 SQL-18).
+		if sqlite_rules_on() {
+			if args[0].kind == .Null || args[1].kind == .Null do return value_null(), ERROR_NONE
+			x, x_ok := value_to_f64(sqlite_sum_operand(args[0]))
+			y, y_ok := value_to_f64(sqlite_sum_operand(args[1]))
+			if !x_ok || !y_ok || y == 0 do return value_null(), ERROR_NONE
+			return math_answer("mod", math.mod(x, y))
+		}
 		left, left_ok := value_to_i64(args[0])
 		right, right_ok := value_to_i64(args[1])
 		if !left_ok || !right_ok do return {}, errf(.Invalid_Type, "mod() expects integers")
@@ -747,9 +761,9 @@ eval_call_builtin :: proc(ctx: ^Eval_Ctx, call: Call_Expr, lowered: string, disp
 		case "tan":
 			return value_float(math.tan(number)), ERROR_NONE
 		case "asin":
-			return value_float(math.asin(number)), ERROR_NONE
+			return math_answer("asin", math.asin(number))
 		case "acos":
-			return value_float(math.acos(number)), ERROR_NONE
+			return math_answer("acos", math.acos(number))
 		case "atan":
 			return value_float(math.atan(number)), ERROR_NONE
 		case "degrees":
@@ -1405,8 +1419,15 @@ eval_aggregate_named :: proc(ctx: ^Eval_Ctx, call: Call_Expr, name: string, buil
 				number, _ := value_to_i64(operand)
 				// A sum that leaves 64 bits is an error, as in SQLite: it used to wrap.
 				total, overflow := intrinsics.overflow_add(sum_int, number)
-				if overflow do return {}, integer_overflow_error()
-				sum_int = total
+				if overflow && name == "sum" do return {}, integer_overflow_error()
+				if overflow {
+					// avg() and total() go on in floating point, as SQLite's
+					// do (AUDIT-16 SQL-17).
+					uses_float = true
+					sum_float = f64(sum_int) + f64(number)
+				} else {
+					sum_int = total
+				}
 			}
 		}
 	}
@@ -1435,6 +1456,16 @@ aggregate_collation :: proc(ctx: ^Eval_Ctx, arg: ^Expr) -> string {
 	if name, ok := collate_name(arg); ok do return name
 	if name, ok := column_collation(ctx, arg); ok do return name
 	return ""
+}
+
+// math_answer is a math function's result: a number, or, where there is none
+// (NaN), NULL under SQLite's rules and an error under the native ones. A NaN
+// went out as a value (AUDIT-16 SQL-18).
+@(private)
+math_answer :: proc(name: string, number: f64) -> (Value, Error) {
+	if !math.is_nan(number) do return value_float(number), ERROR_NONE
+	if sqlite_rules_on() do return value_null(), ERROR_NONE
+	return {}, errf(.Invalid_Argument, "%s(): the argument is out of range", name)
 }
 
 // glob_match implements SQLite's GLOB: case sensitive, * matches any run, ?

@@ -852,8 +852,15 @@ eval_aggregate_values :: proc(ctx: ^Eval_Ctx, call: Call_Expr, values: []Value) 
 				number, _ := value_to_i64(operand)
 				// A sum that leaves 64 bits is an error, as in SQLite: it used to wrap.
 				total, overflow := intrinsics.overflow_add(sum_int, number)
-				if overflow do return {}, integer_overflow_error()
-				sum_int = total
+				if overflow && name == "sum" do return {}, integer_overflow_error()
+				if overflow {
+					// avg() and total() go on in floating point, as SQLite's
+					// do (AUDIT-16 SQL-17).
+					uses_float = true
+					sum_float = f64(sum_int) + f64(number)
+				} else {
+					sum_int = total
+				}
 			}
 		}
 	}
