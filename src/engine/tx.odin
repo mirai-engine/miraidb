@@ -3055,19 +3055,17 @@ tx_commit :: proc(tx: ^Tx) -> Error {
 	if sc.active {
 		if super_err := super_finish(&sc, store.super_crash); super_err.kind != .None do return super_err
 	}
-	// The deltas go out in commit order: the next commit cannot publish before
-	// this one, though it may begin as soon as the writer is let go
-	// (AUDIT-14 C-5). A subscriber that commits from its callback publishes
-	// inside this one.
-	if notify != nil do sync.recursive_mutex_lock(&store.publishing)
+	// The deltas go out in commit order: the commit joins the queue while it
+	// holds the writer, and the next commit may begin as soon as the writer is
+	// let go (AUDIT-14 C-5, DE-49). A subscriber that commits from its
+	// callback has its deltas handed out after that callback.
+	item: ^Publish_Item
+	if notify != nil do item = store_publish_enqueue(store, &changes)
 	if writer_kept {
 		writer_kept = false
 		sync.mutex_unlock(&store.writer)
 	}
-	if notify != nil {
-		store_publish(store, &changes)
-		sync.recursive_mutex_unlock(&store.publishing)
-	}
+	if item != nil do store_publish_finish(store, item)
 	// The history the retention no longer keeps goes now (D3).
 	store_retain(store)
 	return ERROR_NONE

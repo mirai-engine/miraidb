@@ -2,6 +2,7 @@ package engine
 
 import "core:os"
 import "core:fmt"
+import "base:runtime"
 import "core:sync"
 import "core:mem"
 import "core:mem/virtual"
@@ -93,10 +94,18 @@ Store :: struct {
 	// commit applies. Readers start and run while a write transaction is open,
 	// where an open BEGIN used to keep every new reader waiting (AUDIT-14 C-3).
 	writer:        sync.Mutex,
-	// publishing keeps the commits' deltas in commit order once the writer is
-	// let go; recursive, so a subscriber may commit from its callback
-	// (AUDIT-14 C-5).
-	publishing:    sync.Recursive_Mutex,
+	// The commits' deltas go out in commit order once the writer is let go
+	// (AUDIT-14 C-5), through a queue a commit joins while it still holds the
+	// writer (store_publish_enqueue): one thread at a time hands them out,
+	// `publish_drainer`, and a commit of another thread waits for its turn
+	// without the writer. A recursive mutex taken with the writer held put a
+	// subscriber that commits from its callback (it held the mutex and asked
+	// for the writer) against a writer waiting for the mutex: both hung
+	// (DE-49, CON-4).
+	publish_mutex:   sync.Mutex,
+	publish_cond:    sync.Cond,
+	publish_queue:   [dynamic]^Publish_Item,
+	publish_drainer: int,
 	// side guards what a statement changes outside its transaction, which a
 	// reader may walk at the same time: the connected virtual tables and the
 	// listeners.
@@ -654,6 +663,7 @@ store_close :: proc(store: ^Store) -> Error {
 	for cause in store.mirror_rewrite_causes do delete(cause)
 	delete(store.mirror_rewrite_causes)
 	delete(store.traded)
+	delete(store.publish_queue)
 	for name in store.mirror_touched do delete(name)
 	delete(store.mirror_touched)
 	delete(store.sqlite_mirror)
@@ -2521,14 +2531,79 @@ store_commit_prepared :: proc(store: ^Store, prepared: []^Prepared_Tx) -> (int, 
 		}
 	}
 	sync.unlock(&store.mutex)
-	sync.recursive_mutex_lock(&store.publishing)
-	sync.mutex_unlock(&store.writer)
-	defer sync.recursive_mutex_unlock(&store.publishing)
-	for group in prepared {
-		if group != nil do store_publish(store, &group.changes)
+	items := make([dynamic]^Publish_Item, 0, len(prepared), context.temp_allocator)
+	if store.on_commit != nil {
+		for group in prepared do if group != nil do append(&items, store_publish_enqueue(store, &group.changes))
 	}
+	sync.mutex_unlock(&store.writer)
+	for item in items do store_publish_finish(store, item)
 	store_retain(store)
 	return written, ERROR_NONE
+}
+
+// Publish_Item is one commit's changes waiting in the queue. `owned` says
+// the queue frees them: a commit made in a callback, on the thread that hands
+// the deltas out, cannot wait for its own turn there.
+Publish_Item :: struct {
+	changes: ^Commit_Changes,
+	owned:   bool,
+	done:    bool,
+}
+
+// store_publish_enqueue puts a commit's changes in the queue. The caller holds
+// the writer, so the queue is in commit order, and calls
+// store_publish_finish once the writer is let go.
+store_publish_enqueue :: proc(store: ^Store, changes: ^Commit_Changes) -> ^Publish_Item {
+	item := new(Publish_Item)
+	sync.lock(&store.publish_mutex)
+	defer sync.unlock(&store.publish_mutex)
+	if store.publish_drainer == sync.current_thread_id() {
+		owned := new(Commit_Changes)
+		owned^ = changes^
+		changes^ = {}
+		item.changes = owned
+		item.owned = true
+	} else {
+		item.changes = changes
+	}
+	if store.publish_queue == nil do store.publish_queue = make([dynamic]^Publish_Item, runtime.heap_allocator())
+	append(&store.publish_queue, item)
+	return item
+}
+
+// store_publish_finish sees a queued commit's deltas out: it hands out the
+// queue itself when nobody does, and otherwise waits until the thread that
+// does has handed this one out. A commit made in a callback returns at once;
+// the loop it runs under hands it out after the callback.
+store_publish_finish :: proc(store: ^Store, item: ^Publish_Item) {
+	sync.lock(&store.publish_mutex)
+	if item.owned {
+		sync.unlock(&store.publish_mutex)
+		return
+	}
+	if !item.done && store.publish_drainer != 0 {
+		for !item.done do sync.cond_wait(&store.publish_cond, &store.publish_mutex)
+	}
+	if !item.done {
+		store.publish_drainer = sync.current_thread_id()
+		for len(store.publish_queue) > 0 {
+			next := store.publish_queue[0]
+			remove_range(&store.publish_queue, 0, 1)
+			sync.unlock(&store.publish_mutex)
+			store_publish(store, next.changes)
+			sync.lock(&store.publish_mutex)
+			next.done = true
+			if next.owned {
+				commit_changes_free(next.changes)
+				free(next.changes)
+				free(next)
+			}
+			sync.cond_broadcast(&store.publish_cond)
+		}
+		store.publish_drainer = 0
+	}
+	sync.unlock(&store.publish_mutex)
+	free(item)
 }
 
 // store_op_changes_catalog says whether an op changes what a name in a
