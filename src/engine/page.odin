@@ -129,6 +129,14 @@ page_valid :: proc(data: []u8) -> bool {
 		if header.free_start < PAGE_HEADER_LEN || header.free_start > PAGE_SIZE do return false
 		if header.free_start > header.slot_start do return false
 		if int(header.slots) * PAGE_SLOT_LEN > PAGE_SIZE - int(header.slot_start) do return false
+		// Every cell a slot names lies in the cell area: a page whose checksum
+		// matched but whose slot pointed past the page sliced out of bounds
+		// and stopped the process (AUDIT-16 DUR-8).
+		for slot in 0 ..< int(header.slots) {
+			offset, length := page_slot_get(data, u16(slot))
+			if length == 0 do continue
+			if int(offset) < PAGE_HEADER_LEN || int(offset) + int(length) > int(header.free_start) do return false
+		}
 	}
 	return page_stamp(data) == get_u32_le(data[16:20])
 }
@@ -842,8 +850,10 @@ page_rows_open :: proc(vfs: ^Vfs, path: string, frames: int) -> (^Page_Rows, Err
 		rows.dir = ordered_attach(file, root, height, entries)
 		// Verify the root page verifies, so a torn directory is not trusted.
 		frame, load_err := page_load(file, root)
+		// page_rows_close releases the directory: releasing it here as well
+		// freed it twice (AUDIT-16 DUR-15).
 		if load_err.kind != .None {
-			ordered_release(rows.dir)
+			page_failure_clear()
 			page_rows_close(rows)
 			return nil, load_err
 		}
@@ -856,13 +866,15 @@ page_rows_open :: proc(vfs: ^Vfs, path: string, frames: int) -> (^Page_Rows, Err
 	}
 	rows.dir = ordered_attach(file, 0, 0, 0)
 	if reset_err := ordered_reset_tree(rows.dir); reset_err.kind != .None {
-		ordered_release(rows.dir)
 		page_rows_close(rows)
 		return nil, reset_err
 	}
 	for id in 1 ..< file.page_count {
 		frame, load_err := page_load(file, id)
 		if load_err.kind != .None {
+			// The open answers the failure itself: the copy page_load keeps for
+			// a statement has none to take it, and leaked (AUDIT-16 DUR-15).
+			page_failure_clear()
 			page_rows_close(rows)
 			return nil, load_err
 		}
@@ -906,13 +918,43 @@ row_cell_encode :: proc(row_id: Row_Id, values: []Value) -> []u8 {
 	return out
 }
 
+// PAGE_MAX_CELL is the largest row cell a page holds: a paged table keeps each
+// row in one page.
+PAGE_MAX_CELL :: PAGE_SIZE - PAGE_HEADER_LEN - PAGE_SLOT_LEN
+
+// page_row_fit refuses, when it is staged, a row of a paged table that no page
+// can hold. It was found out at commit, which then failed halfway and left the
+// database to be reopened (AUDIT-16, found by the DUR-4 test).
+page_row_fit :: proc(table: ^Table, values: []Value) -> Error {
+	if table == nil || table.paged == nil do return ERROR_NONE
+	size := 12
+	for value in values {
+		size += value_cell_size(value)
+		if size > PAGE_MAX_CELL do break
+	}
+	if size <= PAGE_MAX_CELL do return ERROR_NONE
+	return errf(.Quota_Exceeded, "a row of a paged table must fit in one page of %d bytes", PAGE_SIZE)
+}
+
+// value_cell_size is the bytes value_encode writes for a value.
+@(private)
+value_cell_size :: proc(value: Value) -> int {
+	w: Byte_Writer
+	value_encode(&w, value)
+	defer bw_destroy(&w)
+	return len(w.data)
+}
+
 @(private)
 row_cell_decode :: proc(cell: []u8, alloc: mem.Allocator) -> (row: Row, ok: bool) {
 	r: Byte_Reader
 	br_init(&r, cell)
 	row.id = Row_Id(br_read_u64(&r))
 	count := int(br_read_u32(&r))
-	if r.bad || count < 0 || count > 1024 do return {}, false
+	// Each value takes at least a byte, so the cell bounds the count. A fixed
+	// 1024 made a wider row, which CREATE and INSERT accept, invisible (AUDIT-16
+	// DUR-4).
+	if r.bad || count < 0 || count > len(cell) do return {}, false
 	row.values = make([]Value, count, alloc)
 	for i in 0 ..< count {
 		row.values[i] = value_decode(&r, alloc)

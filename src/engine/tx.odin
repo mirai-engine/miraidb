@@ -1902,6 +1902,7 @@ tx_insert_row :: proc(tx: ^Tx, name: string, values: []Value) -> (Row_Id, Error)
 			row_values[i] = coerced
 		}
 	}
+	if fit_err := page_row_fit(table, row_values); fit_err.kind != .None do return 0, fit_err
 
 	has_triggers := tx_system_table_exists(tx, TRIGGER_TABLE, &tx.trigger_probe)
 	// A BEFORE trigger runs first, as in SQLite: it sees the row that is about to
@@ -2065,6 +2066,7 @@ tx_update_row :: proc(tx: ^Tx, name: string, id: Row_Id, values: []Value) -> Err
 			row_values[i] = coerced
 		}
 	}
+	if fit_err := page_row_fit(table, row_values); fit_err.kind != .None do return fit_err
 	// The BEFORE trigger runs first, as in SQLite: before the row's constraints
 	// are checked, so a row that then breaks one has had it run (DE-01).
 	if !before_fired {
