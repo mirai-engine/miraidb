@@ -68,6 +68,8 @@ Waiter_State :: struct {
 	store:     ^db.Store,
 	read_seq:  u64,
 	committed: u64,
+	// waiting is set once the waiter found the write lock taken.
+	waiting:   bool,
 }
 
 @(private = "file")
@@ -77,7 +79,15 @@ begin_after_wait :: proc(data: rawptr) {
 	session: db.Session
 	db.session_init(&session, state.store)
 	defer db.session_destroy(&session)
-	tx := db.tx_begin_write_in(&session)
+	// The session's wait says when the lock was found taken, so the test commits
+	// while this thread waits instead of guessing with a sleep (DE-72).
+	session.writer_wait = proc(ctx: rawptr, count: int, started: time.Tick) -> bool {
+		sync.atomic_store(&(^Waiter_State)(ctx).waiting, true)
+		time.sleep(time.Millisecond)
+		return true
+	}
+	session.writer_wait_ctx = state
+	tx := db.tx_begin_write_in(&session, may_refuse = true)
 	state.read_seq = tx.read_seq
 	state.committed = state.store.commit_seq
 	db.tx_rollback(tx)
@@ -107,8 +117,10 @@ test_a_writer_that_waited_reads_the_commit_before_it :: proc(t: ^testing.T) {
 	testing.expectf(t, insert_err.kind == .None, "insert: %s", insert_err.message)
 	state := Waiter_State{store = store}
 	waiter := thread.create_and_start_with_data(&state, begin_after_wait)
-	// The waiter is blocked on the write lock by now.
-	time.sleep(100 * time.Millisecond)
+	// Commit only once the waiter is waiting for the write lock.
+	asked := time.tick_now()
+	for !sync.atomic_load(&state.waiting) && time.tick_since(asked) < 30 * time.Second do time.sleep(time.Millisecond)
+	testing.expect(t, sync.atomic_load(&state.waiting), "the waiter never waited for the write lock")
 	commit_err := db.tx_commit(tx)
 	testing.expectf(t, commit_err.kind == .None, "commit: %s", commit_err.message)
 	thread.join(waiter)
