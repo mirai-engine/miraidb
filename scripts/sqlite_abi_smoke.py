@@ -435,7 +435,7 @@ def main() -> int:
     assert lib.sqlite3_step(text_stmt) == DONE
     lib.sqlite3_finalize(text_stmt)
     lengths = ctypes.c_void_p()
-    assert lib.sqlite3_prepare_v2(text_db, b"SELECT length(a) FROM txt", -1, ctypes.byref(lengths), None) == OK
+    assert lib.sqlite3_prepare_v2(text_db, b"SELECT length(CAST(a AS BLOB)) FROM txt", -1, ctypes.byref(lengths), None) == OK
     seen = []
     while lib.sqlite3_step(lengths) == ROW:
         seen.append(lib.sqlite3_column_int64(lengths, 0))
