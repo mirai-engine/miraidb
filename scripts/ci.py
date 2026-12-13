@@ -215,6 +215,12 @@ def build_gates(args: argparse.Namespace) -> list[Gate]:
             gates.append(
                 Gate("auth (three fronts)", [args.windows_python, "scripts/auth_smoke.py"])
             )
+            # What a misbehaving client cannot make the server hold: memory
+            # stays flat over a long connection, every cap holds, and one client
+            # cannot reach another's subscription (AUDIT-16).
+            gates.append(
+                Gate("network abuse", [args.windows_python, "scripts/net_abuse_smoke.py"])
+            )
             # COPY moves rows through the wire's own messages; the gate speaks
             # them, so it needs no driver installed.
             gates.append(

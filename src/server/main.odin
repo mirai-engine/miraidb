@@ -756,6 +756,9 @@ serve_postgres :: proc(connection: ^Connection) {
 				_ = send(connection, response)
 				delete(response)
 			}
+			// What the message used on the thread's temp allocator is over with
+			// its answer: a long connection kept every message's (AUDIT-16 NET-4).
+			free_all(context.temp_allocator)
 			if close do return
 		}
 	}
@@ -849,6 +852,9 @@ serve_frames :: proc(connection: ^Connection, proved: bool) {
 			}
 		}
 		delete(payload)
+		// The message is answered: what it used on the thread's temp allocator
+		// goes, or a long WebSocket kept every message's (AUDIT-16 NET-4).
+		free_all(context.temp_allocator)
 		// A fresh connection delivers nothing until it is asked; block here when
 		// the buffer is empty rather than spinning on an empty read.
 		if held == 0 {

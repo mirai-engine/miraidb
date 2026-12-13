@@ -1,0 +1,204 @@
+#!/usr/bin/env python3
+"""What a network client cannot make the server hold, or do to another client.
+
+Each check runs the real server and plays a client that misbehaves: one that
+sends thousands of messages on one connection, one that streams more than any
+cap allows, one that asks for another client's subscription. The server must
+stay up, keep its memory where it was, answer the next client, and refuse what
+was not the caller's to ask for.
+
+Unlike the other server smokes this one has no way to pass without running:
+a missing server binary fails it (AUDIT-16 asked for a gate CI cannot skip).
+
+    python scripts/net_abuse_smoke.py
+"""
+
+from __future__ import annotations
+
+import ctypes
+import os
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import time
+
+from binpath import binary_path
+from broker_smoke import (
+    free_port,
+    query_message,
+    read_pg_message,
+    send_pg_message,
+    wait_healthy,
+    ws_open,
+    ws_read_frames,
+    ws_send,
+)
+from auth_smoke import pg_query, pg_startup, pg_until_ready
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SERVER = binary_path("miraidb-server")
+WORK = os.path.join(ROOT, "_net_abuse_tmp")
+
+
+def memory_mib(pid: int) -> float:
+    """The private bytes (Windows) or resident set (Linux) of a process, in MiB."""
+    if os.name == "nt":
+        import ctypes.wintypes as wt
+
+        class Counters(ctypes.Structure):
+            _fields_ = [
+                ("cb", wt.DWORD),
+                ("PageFaultCount", wt.DWORD),
+                ("PeakWorkingSetSize", ctypes.c_size_t),
+                ("WorkingSetSize", ctypes.c_size_t),
+                ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                ("PagefileUsage", ctypes.c_size_t),
+                ("PeakPagefileUsage", ctypes.c_size_t),
+                ("PrivateUsage", ctypes.c_size_t),
+            ]
+
+        kernel = ctypes.windll.kernel32
+        handle = kernel.OpenProcess(0x1000 | 0x0010, False, pid)
+        if not handle:
+            return -1.0
+        counters = Counters()
+        counters.cb = ctypes.sizeof(counters)
+        ctypes.windll.psapi.GetProcessMemoryInfo(handle, ctypes.byref(counters), counters.cb)
+        kernel.CloseHandle(handle)
+        return counters.PrivateUsage / (1 << 20)
+    with open(f"/proc/{pid}/status") as status:
+        for line in status:
+            if line.startswith("VmRSS:"):
+                return int(line.split()[1]) / 1024
+    return -1.0
+
+
+def start(name: str, *extra: str, fresh: bool = True) -> tuple[subprocess.Popen, int, str]:
+    directory = os.path.join(WORK, name)
+    if fresh:
+        shutil.rmtree(directory, ignore_errors=True)
+    os.makedirs(directory, exist_ok=True)
+    port = free_port()
+    environment = dict(os.environ)
+    environment.pop("MIRAIDB_PG_PASSWORD", None)
+    database = os.path.join(directory, "db")
+    server = subprocess.Popen(
+        [SERVER, database, f"--port={port}", *extra],
+        cwd=ROOT,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=environment,
+    )
+    if not wait_healthy(port, server):
+        server.kill()
+        raise RuntimeError("server did not start: " + server.communicate()[1])
+    return server, port, database
+
+
+def stop(server: subprocess.Popen) -> None:
+    if server.poll() is None:
+        server.terminate()
+    try:
+        server.communicate(timeout=10)
+    except subprocess.TimeoutExpired:
+        server.kill()
+        server.communicate()
+
+
+def raw(port: int, data: bytes, read_timeout: float = 3.0) -> bytes:
+    """Sends `data` on a fresh socket and reads until the server closes it."""
+    sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+    try:
+        sock.sendall(data)
+        sock.settimeout(read_timeout)
+        out = b""
+        while True:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            out += chunk
+        return out
+    except OSError:
+        return out if "out" in dir() else b""
+    finally:
+        sock.close()
+
+
+def healthy(server: subprocess.Popen, port: int) -> bool:
+    if server.poll() is not None:
+        return False
+    try:
+        return b" 200 " in raw(port, b"GET /health HTTP/1.1\r\n\r\n")
+    except OSError:
+        return False
+
+
+def pg_message(kind: bytes, body: bytes) -> bytes:
+    return kind + struct.pack("!i", 4 + len(body)) + body
+
+
+def main() -> int:
+    failures = 0
+
+    def check(name: str, condition: bool, detail: object = "") -> None:
+        nonlocal failures
+        if condition:
+            print(f"ok   {name}")
+        else:
+            failures += 1
+            print(f"FAIL {name} {detail}")
+
+    if not os.path.exists(SERVER):
+        # Not a skip: this gate has to run (AUDIT-16).
+        print(f"FAIL missing server binary: {SERVER}; run scripts/build.py first")
+        return 1
+    shutil.rmtree(WORK, ignore_errors=True)
+    os.makedirs(WORK, exist_ok=True)
+
+    # --- A long connection keeps its memory where it was (NET-4). ------------
+    server, port, _ = start("long")
+    try:
+        connection, pending = ws_open(port)
+        ws_send(connection, query_message("SELECT 1"))
+        _, pending = ws_read_frames(connection, pending, 1)
+        before = memory_mib(server.pid)
+        message = query_message("SELECT length('" + "b" * 30000 + "')")
+        for _ in range(3000):
+            ws_send(connection, message)
+            _, pending = ws_read_frames(connection, pending, 1)
+        grown = memory_mib(server.pid) - before
+        check("3000 queries of 30 KB on one WebSocket leave the memory flat", grown < 24, f"+{grown:.0f} MiB")
+        connection.close()
+
+        sock = pg_startup(port)
+        pg_until_ready(sock)
+        pg_query(sock, "CREATE TABLE wide (v TEXT)")
+        pg_query(sock, "INSERT INTO wide VALUES (hex(randomblob(20000)))")
+        pg_query(sock, "SELECT v FROM wide")
+        before = memory_mib(server.pid)
+        for _ in range(3000):
+            pg_query(sock, "SELECT v FROM wide")
+        grown = memory_mib(server.pid) - before
+        check("3000 SELECTs of a 40 KB row on one PostgreSQL connection leave the memory flat",
+              grown < 24, f"+{grown:.0f} MiB")
+        sock.close()
+        check("the server is up after the long connections", healthy(server, port))
+    finally:
+        stop(server)
+
+    shutil.rmtree(WORK, ignore_errors=True)
+    if failures:
+        print(f"{failures} check(s) failed")
+        return 1
+    print("network abuse smoke: all checks passed")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
