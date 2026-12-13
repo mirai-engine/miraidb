@@ -114,6 +114,8 @@ def build_gates(args: argparse.Namespace) -> list[Gate]:
         # The suite is the next gate; the build does not run it a second time.
         gates.append(Gate("build (binaries)", [sys.executable, "scripts/build.py", "--no-tests"], odin_env))
     gates.append(Gate("unit tests", [args.odin, "test", "src/tests"], refuse=("+++ bad free", "+++ leak"), timeout=900))
+    # Every test removes what it wrote at the root (AUDIT-16 QA-15, QA-16).
+    gates.append(Gate("suite leaves the root clean", [sys.executable, "scripts/root_clean.py"]))
     gates.append(
         Gate("conformance (20 cases)", [sys.executable, "scripts/conformance.py", "--bin", cli])
     )
