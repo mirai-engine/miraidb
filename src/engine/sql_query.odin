@@ -266,12 +266,73 @@ sql_run_query :: proc(tx: ^Tx, statement: Statement, params: []Value, query: ^Qu
 	// statement must see the table of that name again, not this query.
 	scope := cte_scope_begin(tx)
 	defer cte_scope_end(tx, &scope)
+	// A query that only filters and projects the rows of its one recursive
+	// CTE, with a LIMIT, reads a prefix of it: the recursion stops once that
+	// prefix gives the LIMIT's rows, as SQLite's, which hands the rows over
+	// as it makes them. It ran to RECURSION_LIMIT first, and a recursion that
+	// does not end answered "interrupted" whatever the LIMIT (SQL-12, DE-65).
+	if with_stmt.recursive && len(with_stmt.ctes) == 1 && cte_prefix_query(with_stmt.select_stmt, with_stmt.ctes[0].name) {
+		cte := with_stmt.ctes[0]
+		if cte.select_stmt.compound != nil && len(cte.select_stmt.compound) == 1 {
+			probe := Cte_Prefix_Probe{outer = with_stmt.select_stmt, params = params, next_check = 16}
+			table, cte_err := tx_materialize_recursive_cte(tx, cte, params, &probe)
+			if cte_err.kind != .None {
+				sql_result_destroy(&probe.result)
+				return {}, cte_err
+			}
+			if probe.done do return probe.result, ERROR_NONE
+			cte_scope_bind(tx, &scope, cte.name, table)
+			return sql_exec_select(tx, with_stmt.select_stmt, params)
+		}
+	}
 	for cte in with_stmt.ctes {
 		table, cte_err := tx_materialize_cte(tx, cte, params, with_stmt.recursive)
 		if cte_err.kind != .None do return {}, cte_err
 		cte_scope_bind(tx, &scope, cte.name, table)
 	}
 	return sql_exec_select(tx, with_stmt.select_stmt, params)
+}
+
+// Cte_Prefix_Probe is the outer query a recursive CTE runs, now and then, on
+// the rows it made so far: `done` once it answered the LIMIT's rows, with
+// that answer in `result`.
+@(private)
+Cte_Prefix_Probe :: struct {
+	outer:      Select_Stmt,
+	params:     []Value,
+	next_check: int,
+	result:     Sql_Result,
+	done:       bool,
+}
+
+// cte_prefix_query says the query reads `name` alone, row by row, with a
+// LIMIT: a prefix of the CTE's rows gives a prefix of its answer. No ORDER
+// BY, grouping, aggregate, DISTINCT, window, join, compound or subquery.
+@(private)
+cte_prefix_query :: proc(stmt: Select_Stmt, name: string) -> bool {
+	if stmt.limit == nil || stmt.is_distinct || len(stmt.order_by) > 0 || len(stmt.group_by) > 0 || stmt.having != nil do return false
+	if len(stmt.joins) > 0 || len(stmt.compound) > 0 || stmt.from.subquery != nil || len(stmt.from.args) > 0 || stmt.from.as_of != nil do return false
+	if len(stmt.from.schema) > 0 || !strings.equal_fold(stmt.from.name, name) do return false
+	plain :: proc(expr: ^Expr, user: rawptr) -> bool {
+		bad := cast(^bool)user
+		#partial switch e in expr^ {
+		case Subquery_Expr, Window_Expr:
+			bad^ = true
+		case In_Expr:
+			if e.subquery != nil do bad^ = true
+		case Call_Expr:
+			if expr_is_aggregate(expr) do bad^ = true
+		}
+		return !bad^
+	}
+	bad := false
+	for item in stmt.projections {
+		if item.expr != nil do expr_walk(item.expr, plain, &bad)
+	}
+	expr_walk(stmt.where_clause, plain, &bad)
+	expr_walk(stmt.limit, plain, &bad)
+	expr_walk(stmt.offset, plain, &bad)
+	return !bad
 }
 
 @(private)
@@ -318,7 +379,7 @@ cte_scope_end :: proc(tx: ^Tx, scope: ^Cte_Scope) {
 @(private)
 tx_materialize_cte :: proc(tx: ^Tx, cte: Cte, params: []Value, recursive: bool) -> (^Table, Error) {
 	if recursive && len(cte.select_stmt.compound) == 1 {
-		return tx_materialize_recursive_cte(tx, cte, params)
+		return tx_materialize_recursive_cte(tx, cte, params, nil)
 	}
 	result, exec_err := sql_exec_select(tx, cte.select_stmt, params)
 	if exec_err.kind != .None do return nil, exec_err
@@ -690,6 +751,21 @@ sql_exec_compound :: proc(tx: ^Tx, stmt: Select_Stmt, params: []Value) -> (Sql_R
 	return result, ERROR_NONE
 }
 
+// cte_prefix_enough says the outer query answered as many rows as its LIMIT
+// asks for.
+@(private)
+cte_prefix_enough :: proc(tx: ^Tx, probe: ^Cte_Prefix_Probe, rows: int) -> bool {
+	ctx := eval_context(Eval_Ctx{tx = tx, params = probe.params})
+	value, value_err := eval_expr(&ctx, probe.outer.limit)
+	if value_err.kind != .None {
+		error_free(&value_err)
+		return false
+	}
+	limit, ok := value_to_i64(value)
+	// A negative LIMIT is none: the whole CTE is read.
+	return ok && limit >= 0 && i64(rows) >= limit
+}
+
 // RECURSION_LIMIT bounds WITH RECURSIVE: a query that never stops adding rows
 // fails after taking that many rows from its queue instead of running forever.
 // SQLite has no bound. A connection can lower it (Session.recursion_limit). It was a
@@ -715,7 +791,7 @@ Recursive_Queued :: struct {
 // accumulated so far, at every step: counting to 3000 read 4.5 million rows
 // (50 s), and UNION ALL dropped its duplicates.
 @(private)
-tx_materialize_recursive_cte :: proc(tx: ^Tx, cte: Cte, params: []Value) -> (^Table, Error) {
+tx_materialize_recursive_cte :: proc(tx: ^Tx, cte: Cte, params: []Value, probe: ^Cte_Prefix_Probe) -> (^Table, Error) {
 	base := cte.select_stmt
 	parts := base.compound
 	order_by := base.order_by
@@ -851,6 +927,21 @@ tx_materialize_recursive_cte :: proc(tx: ^Tx, cte: Cte, params: []Value) -> (^Ta
 				return nil, insert_err
 			}
 			added += 1
+			// The outer query on the rows so far, at twice as many rows each
+			// time: once it gives its LIMIT's rows, the rest cannot change them.
+			if probe != nil && added >= probe.next_check {
+				probe.next_check *= 2
+				tx.cte_tables[key] = table
+				answer, answer_err := sql_exec_select(tx, probe.outer, probe.params)
+				tx.cte_tables[key] = current
+				if answer_err.kind != .None do return nil, answer_err
+				if cte_prefix_enough(tx, probe, len(answer.rows)) {
+					probe.result = answer
+					probe.done = true
+					return table, ERROR_NONE
+				}
+				sql_result_destroy(&answer)
+			}
 		}
 		table_truncate(current)
 		if insert_err := table_insert(current, 1, row.values); insert_err.kind != .None do return nil, insert_err

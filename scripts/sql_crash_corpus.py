@@ -32,8 +32,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CASES = os.path.join(ROOT, "scripts", "sql_crash_cases")
 CHUNK = 400
 # A chunk takes ~45 s on the slowest file: printf('%999999999d') builds a
-# 1 GB string (27 s, its length is what is printed) and an unbounded recursive CTE under LIMIT runs to its cap
-# (~6 s each, DE-65). The limit leaves room for a slower machine.
+# 1 GB string (27 s, its length is what is printed). An unbounded recursive
+# CTE under LIMIT stops at the LIMIT now (DE-65). The limit leaves room for a
+# slower machine.
 TIMEOUT_S = 300
 PROMPT = re.compile(r"miraidb\*?> ")
 
