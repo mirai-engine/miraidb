@@ -22,6 +22,15 @@ fault_exec :: proc(store: ^db.Store, sql: string) -> bool {
 	return db.error_ok(err)
 }
 
+// fault_close closes a store a fault may have left with a log whose last sync
+// fails; that error is the close's to report (DUR-12), and the walk only
+// counts what reopens.
+@(private = "file")
+fault_close :: proc(store: ^db.Store) {
+	err := db.store_close(store)
+	db.error_free(&err)
+}
+
 // fault_count reopens path on the plain file system and counts t; -1 when the
 // database does not open or has no table t.
 @(private = "file")
@@ -71,7 +80,7 @@ test_snapshot_and_compaction_faults :: proc(t: ^testing.T) {
 				reached := db.vfs_fault_calls(fault) >= nth
 				if db.vfs_fault_fired(fault) do fired += 1
 				db.vfs_fault_arm(fault, .None, 0)
-				db.store_close(store)
+				fault_close(store)
 				got := fault_count(memory, path)
 				testing.expectf(t, got == landed, "%s: %d rows after reopening, %d commits reported success", path, got, landed)
 				if !reached || testing.failed(t) do break
@@ -112,7 +121,7 @@ test_log_rotation_faults :: proc(t: ^testing.T) {
 			if db.vfs_fault_fired(fault) do fired += 1
 			db.vfs_fault_arm(fault, .None, 0)
 			if db.store_log_bytes(store) > 2 * 256 * 1024 do rotated = true
-			db.store_close(store)
+			fault_close(store)
 			got := fault_count(memory, path)
 			testing.expectf(t, got == landed, "%s: %d rows after reopening, %d commits reported success", path, got, landed)
 			if !reached || testing.failed(t) do break
@@ -164,7 +173,7 @@ test_page_flush_kill :: proc(t: ^testing.T) {
 				testing.expect(t, fault_exec(store, setup))
 				testing.expect(t, fault_exec(model, setup))
 			}
-			db.store_close(store)
+			fault_close(store)
 		}
 		store, open_err := db.store_open(path, options)
 		if !testing.expectf(t, db.error_ok(open_err), "%s: reopen: %s", path, open_err.message) do return
@@ -173,7 +182,7 @@ test_page_flush_kill :: proc(t: ^testing.T) {
 			if fault_exec(store, sql) do testing.expect(t, fault_exec(model, sql))
 		}
 		// The close flushes the pages; the fault, armed through it, is the kill.
-		db.store_close(store)
+		fault_close(store)
 		reached := db.page_fault_calls() >= nth
 		db.page_fault_arm(0)
 		if reached do killed += 1
@@ -183,7 +192,7 @@ test_page_flush_kill :: proc(t: ^testing.T) {
 			return
 		}
 		got, want := page_kill_summary(reopened), page_kill_summary(model)
-		db.store_close(reopened)
+		fault_close(reopened)
 		testing.expectf(t, got == want, "%s: got %s, want %s", path, got, want)
 		if !reached || testing.failed(t) do break
 	}

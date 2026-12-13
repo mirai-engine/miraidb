@@ -529,7 +529,7 @@ store_open :: proc(path: string, options: Store_Options) -> (^Store, Error) {
 	log, log_err := log_open(open_path, settings.create, durability, checksum, settings.vfs)
 	if log_err.kind != .None {
 		// What the open got as far as (its path, at least) goes with it.
-		log_close(&log)
+		error_drop(log_close(&log))
 		db_lock_release(&store.lock)
 		store_discard_unopened(store)
 		return nil, log_err
@@ -1989,7 +1989,7 @@ store_compact :: proc(store: ^Store, waiter: ^Session = nil) -> Error {
 	}
 	// The live handle must be closed before replacing the file: Windows cannot
 	// rename over an open file.
-	log_close(&store.log)
+	error_drop(log_close(&store.log))
 	// The later segments and every sidecar go, the last one first; segment 0 is
 	// replaced below. Removed from the first up, a crash left a hole after
 	// segment 0, the open stopped there, and the commits after it went behind a
@@ -2023,7 +2023,7 @@ store_compact :: proc(store: ^Store, waiter: ^Session = nil) -> Error {
 	delete(index_path)
 	reopened, open_err := log_open(store.path, false, durability, store.log.checksum, store.vfs)
 	if open_err.kind != .None {
-		log_close(&reopened)
+		error_drop(log_close(&reopened))
 		// The log stays closed, and its commits are refused until it reopens.
 		store.log.directory = store.path
 		return open_err
@@ -2072,7 +2072,7 @@ reopen_after_failure :: proc(store: ^Store, durability: Durability) {
 		store.log = reopened
 		store.log.segment_max = store.log_segment_bytes
 	} else {
-		log_close(&reopened)
+		error_drop(log_close(&reopened))
 		error_free(&open_err)
 		// The log stays closed, and its commits are refused until it reopens.
 		store.log.directory = store.path
