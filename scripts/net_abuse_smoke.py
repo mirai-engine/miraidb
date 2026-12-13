@@ -422,6 +422,17 @@ def main() -> int:
         check("a subscriber that does not read holds the commits once, not each", spent < 15, f"{spent:.1f} s")
         check("the subscriber that did not read is cut off", closed_within(silent, 5))
         silent.close()
+        # NOTIFY is written to PostgreSQL connections only (NET-14).
+        listener, listener_pending = ws_open(port)
+        ws_send(listener, query_message("LISTEN news"))
+        _, listener_pending = ws_read_frames(listener, listener_pending, 1)
+        raw(port, http_post("/query", query_message("NOTIFY news, 'payload'")))
+        time.sleep(0.3)
+        ws_send(listener, query_message("SELECT 7"))
+        listener.settimeout(5)
+        first = listener_pending or listener.recv(1)
+        check("a NOTIFY writes no PostgreSQL bytes into a WebSocket", first[:1] == b"\x82", first[:20])
+        listener.close()
         check("the server is up after the subscription checks", healthy(server, port))
     finally:
         stop(server)

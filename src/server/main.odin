@@ -338,6 +338,9 @@ Connection :: struct {
 	// its subscriptions, and no commit waits on it again. A subscriber that did
 	// not read held every commit for the send timeout, for good (AUDIT-16 NET-5).
 	dead:         bool,
+	// postgres marks a connection that speaks the PostgreSQL protocol: the only
+	// one a NOTIFY can be written to.
+	postgres:     bool,
 }
 
 // recv_bounded reads as net.recv does, except that before the client has proved
@@ -688,7 +691,9 @@ server_deliver_notification :: proc(ctx: rawptr, owner: u64, channel, payload: s
 	sync.mutex_lock(&server.registry)
 	connection, found := server.connections[owner]
 	sync.mutex_unlock(&server.registry)
-	if !found do return
+	// A notification is a PostgreSQL message: written to a WebSocket it was
+	// bytes the client could not read as a frame (AUDIT-16 NET-14).
+	if !found || !connection.postgres do return
 	message := db.pg_notification_response(channel, payload)
 	defer delete(message)
 	// A notification is not the answer to a message; it goes out on its own, under
@@ -700,6 +705,7 @@ server_deliver_notification :: proc(ctx: rawptr, owner: u64, channel, payload: s
 @(private)
 serve_postgres :: proc(connection: ^Connection) {
 	host := connection.port.host
+	connection.postgres = true
 	// A configured password is checked before the session exists: SCRAM proves
 	// it without sending it, and the connection is refused until it does.
 	auth := Pg_Auth.Ready

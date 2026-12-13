@@ -42,3 +42,20 @@ test_only_its_owner_ends_a_subscription :: proc(t: ^testing.T) {
 	testing.expect_value(t, ends(host, id, 1), i64(1))
 	testing.expect_value(t, db.host_subscription_owner(host, id), u64(0))
 }
+
+// A connection's LISTEN goes with the connection: the channels of every client
+// that ever listened stayed registered.
+@(test)
+test_a_connection_s_listens_go_with_it :: proc(t: ^testing.T) {
+	store, host := fresh_host(t, "listenowner")
+	if store == nil do return
+	defer destroy_host(store, host, "listenowner")
+	testing.expect(t, db.host_client_connect(host, 7))
+	listen := db.wire_encode_query("LISTEN news", nil)
+	defer delete(listen)
+	answer := db.wire_request_owned(host, listen, 7)
+	delete(answer)
+	testing.expect_value(t, len(store.listeners), 1)
+	db.host_client_disconnect(host, 7)
+	testing.expect_value(t, len(store.listeners), 0)
+}

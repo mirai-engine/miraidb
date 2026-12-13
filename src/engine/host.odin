@@ -3159,6 +3159,9 @@ host_client_disconnect :: proc(host: ^Host, owner: u64) {
 	delete_key(&host.clients, owner)
 	sync.mutex_unlock(&host.clients_mutex)
 	host_drop_owned(host, owner)
+	// What it listened on goes with it: the channels a closed connection had
+	// asked for stayed registered, and each NOTIFY looked for it again.
+	store_unlisten(host.store, owner, "", true)
 }
 
 // host_client_get copies one registry entry under the lock, so a caller outside
