@@ -31,6 +31,7 @@ from broker_smoke import (
     free_port,
     query_message,
     read_pg_message,
+    scram_login,
     send_pg_message,
     subscribe_message,
     wait_healthy,
@@ -288,6 +289,15 @@ def main() -> int:
         sock.sendall(b"p" + struct.pack("!i", 16 * 1024 * 1024 - 1) + b"z" * 1000)
         check("an unauthenticated 16 MiB message is cut off at once", closed_within(sock, 3))
         sock.close()
+        started = time.time()
+        try:
+            scram_login(port, "a-wrong-guess")
+            refused = False
+        except AssertionError:
+            refused = True
+        spent = time.time() - started
+        check("a wrong password is refused after a pause", refused and spent >= 0.9, f"{spent:.2f} s")
+        check("the right password still opens a session", bool(scram_login(port, "not-a-real-secret")))
         check("the server is up after the unauthenticated message", healthy(server, port))
     finally:
         stop(server)

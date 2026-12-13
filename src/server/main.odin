@@ -786,6 +786,10 @@ serve_postgres :: proc(connection: ^Connection) {
 				// Authentication runs outside the statement lock, so a client can
 				// connect and prove itself while another one is mid-transaction.
 				response, next := pg_authenticate(&scram, auth, pending[:total])
+				// A failed proof is answered after a pause, as PostgreSQL's auth_delay
+				// does: guessing passwords was as fast as the socket (AUDIT-16
+				// NET-24). The pause holds no lock, only this connection.
+				if next == .Failed do time.sleep(PG_AUTH_FAILURE_DELAY)
 				auth = next
 				remove_range(&pending, 0, total)
 				if len(response) > 0 {
@@ -836,6 +840,9 @@ PG_MAX_MESSAGE :: 16 * 1024 * 1024
 // PG_MAX_AUTH_MESSAGE bounds a message before authentication, as PostgreSQL
 // bounds its startup packet to 10000 bytes.
 PG_MAX_AUTH_MESSAGE :: 10_000
+
+// PG_AUTH_FAILURE_DELAY is how long a failed authentication waits for its answer.
+PG_AUTH_FAILURE_DELAY :: time.Second
 
 // policy_send queues `bytes` in the client's outbox and writes them. When the
 // outbox budget is exceeded the message is discarded and the connection is
