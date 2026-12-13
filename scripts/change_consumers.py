@@ -36,6 +36,11 @@ SITES = [
 ]
 BASELINE = 2
 
+# Calls of the same procedures that recompute no commit, and why.
+ELSEWHERE = {
+    ("host.odin", "host_subscribe_many_owned"): "a new subscription's first snapshot",
+}
+
 
 def body(path: str, proc: str) -> str:
     with open(path, encoding="utf-8") as handle:
@@ -62,9 +67,40 @@ def count(engine: str = ENGINE):
     return found
 
 
+def unlisted(engine: str = ENGINE) -> list[str]:
+    """Every call of a recomputing procedure outside the places listed: a
+    count over listed places alone never saw a new one (AUDIT-16 QA-19, DE-17).
+    """
+    listed = {(name, proc) for name, proc, _, _ in SITES} | set(ELSEWHERE)
+    calls = {call for _, _, call, _ in SITES}
+    out = []
+    for file in sorted(os.listdir(engine)):
+        if not file.endswith(".odin"):
+            continue
+        with open(os.path.join(engine, file), encoding="utf-8") as handle:
+            text = handle.read().replace("\r\n", "\n")
+        current = ""
+        for line in text.split("\n"):
+            header = re.match(r"^([a-z_][a-z0-9_]*) :: (?:#[a-z_]+ )?proc", line)
+            if header:
+                current = header.group(1)
+                continue
+            code = line.split("//", 1)[0]
+            for call in calls:
+                if re.search(call, code) and (file, current) not in listed:
+                    out.append(f"{file}:{current}: {code.strip()}")
+    return out
+
+
 def main() -> int:
     found = count()
     if any(n < 0 for *_, n in found):
+        return 1
+    new_sites = unlisted()
+    if new_sites:
+        print("change consumers: a commit's changes are recomputed where SITES does not list it:")
+        for site in new_sites:
+            print(f"  {site}")
         return 1
     total = sum(n for *_, n in found)
     if "--list" in sys.argv:
