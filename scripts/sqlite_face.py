@@ -370,13 +370,18 @@ def main() -> int:
         library = os.path.join(directory, "lib")
         os.makedirs(library)
         stage(os.path.abspath(facade), library)
+        # A last block, not compared, names the library each side loaded: the
+        # gate passed when both sides were SQLite itself (AUDIT-16 QA-3).
         with open(os.path.join(directory, "blocks.json"), "w", encoding="utf-8") as handle:
-            json.dump(BLOCKS, handle)
+            json.dump(BLOCKS + [["SELECT sqlite_source_id()"]], handle)
         with open(os.path.join(directory, "runner.py"), "w", encoding="utf-8") as handle:
             handle.write(RUNNER)
         theirs = run_blocks(directory, None)
         mine = run_blocks(directory, library)
     failures: list[str] = []
+    if len(theirs) != len(BLOCKS) + 1 or len(mine) != len(BLOCKS) + 1 or theirs[-1] == mine[-1]:
+        print(f"sqlite face: the facade side did not load the facade ({json.dumps(mine[-1:])})")
+        return 1
     compared = 0
     for block, their_block, my_block in zip(BLOCKS, theirs, mine):
         for statement, their_answer, my_answer in zip(block, their_block, my_block):

@@ -82,6 +82,25 @@ def run_module(directory: str, module: str, timeout: int = 300) -> tuple[dict[st
     return outcomes, problem
 
 
+# MIN_PASSED is how many of CPython's tests must pass: a run that loaded no
+# module, or the wrong one, passed with none (AUDIT-16 QA-3).
+MIN_PASSED = 390
+
+
+def loaded_source_id(directory: str) -> str:
+    """The sqlite_source_id() a Python started in `directory` answers: the
+    facade's when the staging worked, the system SQLite's when it did not."""
+    env = dict(os.environ)
+    env["PYTHONPATH"] = directory + os.pathsep + env.get("PYTHONPATH", "")
+    if os.name != "nt":
+        env["LD_LIBRARY_PATH"] = directory + os.pathsep + env.get("LD_LIBRARY_PATH", "")
+    done = subprocess.run(
+        [sys.executable, "-c", "import sqlite3; print(sqlite3.connect(':memory:').execute('SELECT sqlite_source_id()').fetchone()[0])"],
+        cwd=directory, env=env, capture_output=True, text=True, timeout=60,
+    )
+    return done.stdout.strip()
+
+
 def main() -> int:
     facade = sys.argv[1] if len(sys.argv) > 1 else os.path.join("bin", "sqlite3_miraidb.dll")
     if not os.path.exists(facade):
@@ -91,6 +110,12 @@ def main() -> int:
     passed = 0
     with tempfile.TemporaryDirectory() as directory:
         stage(os.path.abspath(facade), directory)
+        import sqlite3
+        system = sqlite3.connect(":memory:").execute("SELECT sqlite_source_id()").fetchone()[0]
+        loaded = loaded_source_id(directory)
+        if not loaded or loaded == system:
+            print(f"python sqlite3: the tests would not run on the facade (they load {loaded or 'nothing'})")
+            return 1
         for module in suite_modules():
             outcomes, problem = run_module(directory, module)
             if problem:
@@ -105,6 +130,9 @@ def main() -> int:
                     passed += 1
     for line in failures:
         print(line)
+    if passed < MIN_PASSED:
+        failures.append(f"only {passed} tests passed, fewer than {MIN_PASSED}")
+        print(failures[-1])
     print(f"python sqlite3: {passed} tests pass, {len(KNOWN)} known differences, {len(failures)} problem(s)")
     return 1 if failures else 0
 
