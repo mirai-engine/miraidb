@@ -1193,6 +1193,12 @@ res_link_compare :: proc(walk: ^Res_Walk, id: Node_Id, left_expr, right_expr: ^E
 			out.explicit, out.collated = collate.name, true
 			operand = collate.operand
 		}
+		if cast_expr, is_cast := operand^.(Cast_Expr); is_cast {
+			if len(cast_expr.type_name) > 0 && walk.tx.store != nil && walk.tx.store.sqlite_rules {
+				out.affinity = declared_affinity(sqlite_affinity_type(cast_expr.type_name))
+			}
+			return out, true
+		}
 		column, is_column := operand^.(Column_Expr)
 		if !is_column do return out, true
 		bindings := walk.bindings

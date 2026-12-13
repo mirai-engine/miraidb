@@ -1568,6 +1568,11 @@ column_affinity :: proc(ctx: ^Eval_Ctx, expr: ^Expr) -> Column_Affinity {
 	if expr == nil do return .None
 	operand := expr
 	if collate, ok := operand^.(Collate_Expr); ok do operand = collate.operand
+	// Under SQLite's rules CAST(x AS type) has the affinity a column of that
+	// declared type has.
+	if cast_expr, is_cast := operand^.(Cast_Expr); is_cast && len(cast_expr.type_name) > 0 && sqlite_rules_on() {
+		return declared_affinity(sqlite_affinity_type(cast_expr.type_name))
+	}
 	column, ok := operand^.(Column_Expr)
 	if !ok do return .None
 	if source, index, bound := column_bound(ctx, column.id); bound {

@@ -99,6 +99,10 @@ BLOCKS: list[list[str]] = [
         "SELECT ix.id FROM ix WHERE d IN (SELECT a FROM iy) ORDER BY 1",
         "SELECT ix.id FROM ix WHERE d IN (SELECT iy.a FROM iy AS iy) ORDER BY 1",
     ],
+    # CAST(x AS type) has the affinity of a column of that type.
+    [
+        "SELECT 5 > CAST('4' AS TEXT), CAST('10' AS INTEGER) = '10', CAST(3 AS TEXT) = 3, CAST(1 AS BLOB) = 1, CAST('4' AS TEXT) < 5",
+    ],
 ]
 
 RUNNER = r'''
