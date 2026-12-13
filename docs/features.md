@@ -91,7 +91,7 @@ rather than hidden in this table.
 
 | ID | Feature | Status | Gap | Test |
 |---|---|---|---|---|
-| D1 | Segments with a maximum size | done | 256 KiB segments, header per segment, rotation on append | test_log_segments |
+| D1 | Segments with a maximum size | done | 64 MiB segments by default (`log_segment_bytes`), header per segment, rotation on append | test_log_segments |
 | D2 | Offset index per segment | done | `log.index` sidecar, validated lookup, rebuilt on demand | test_log_offset_index |
 | D3 | Negotiated format version | done | strict version check | test_log_format_is_negotiated |
 | D4 | Pluggable checksum algorithm | done | header records the algorithm: CRC32C (default) or none | test_checksum_modes |

@@ -5,7 +5,7 @@
 > Status: the engine, the server, snapshots, compaction, the SQLite reader and
 > writer, the C ABI and the Python SDK are implemented and covered by tests
 > (`docs/status.md` is the honest measurement; `docs/features.md` is the closed
-> 94-row parity matrix). What is deliberately not claimed is listed at the end of
+> 101-row parity matrix). What is deliberately not claimed is listed at the end of
 > that document. The interfaces below are the ones the code implements.
 
 miraidb is a small database engine meant to be linked into a program. It gives you:
@@ -40,8 +40,10 @@ SQL surface, but never links SQLite and never needs it to run.
 
 ## Design principles
 
-1. **One writer, many readers.** A write transaction takes the store's write
-   lock; readers take the read lock. There is no lock upgrade and no deadlock.
+1. **One writer, many readers.** A write transaction holds the store's writer
+   from BEGIN and takes the store's lock only while its commit applies, so
+   readers start and run while it is open; a second writer waits for the first,
+   and on a server it gives up with "database is locked" after its wait.
 2. **Durable before visible.** A commit appends its record to the log and syncs
    it before the in-memory state changes. If applying a logged transaction ever
    failed, the log record is rewound so the file always matches the live state.
@@ -82,7 +84,7 @@ miraidb/
 │   ├── architecture.md    modules, invariants, transaction and subscription model
 │   ├── file-format.md     commit log and snapshot layout, records, recovery
 │   ├── sql.md             the supported SQL subset
-│   ├── features.md        the parity matrix (closed, 94/94)
+│   ├── features.md        the parity matrix (closed, 101 rows)
 │   ├── roadmap.md         the one list of open work, in priority order
 │   ├── backlog.md         the detail of each open item: today, cost, done when
 │   ├── closing-plan.md    the record of what was closed, with its evidence
@@ -248,7 +250,7 @@ multi-query and incremental for plain queries, joins and aggregates) and a
 module ABI v1/v2 for out-of-process extensions.
 
 **Network.** `miraidb-server` over HTTP (`/call`, `/query`, `/subscribe`,
-`/unsubscribe`, `/wire`, `/health`, `/metrics`), WebSocket binary frames and the
+`/unsubscribe`, `/wire`, `/health`, `/metrics`, `/schema`), WebSocket binary frames and the
 PostgreSQL wire protocol (`psql` and psycopg 3 work against it: transactions
 across messages, pipelined extended queries, command tags, SQLSTATE codes);
 HMAC-hashed session tokens, HS256 JWTs, per-connection
@@ -282,7 +284,7 @@ missing), [sqlite-roadmap.md](docs/sqlite-roadmap.md) and
 
 Status and planning:
 [status.md](docs/status.md) (measurements, what is deliberately not claimed),
-[features.md](docs/features.md) (the parity matrix, 94 rows),
+[features.md](docs/features.md) (the parity matrix, 101 rows),
 [roadmap.md](docs/roadmap.md) (the one list of open work, in priority order),
 [backlog.md](docs/backlog.md) (the detail and cost of each open item) and
 [closing-plan.md](docs/closing-plan.md) (what was closed, with its evidence).
@@ -308,8 +310,8 @@ them, recovery time grows with the log and range queries scan the table.
 
 What comes next is in [docs/roadmap.md](docs/roadmap.md), split by the two goals:
 **match or beat the reference model** on its own benchmark suite (the engine is
-faster on an empty transaction and still 1.6–4× slower elsewhere,
-[RESULTS.md](benchmarks/parity/RESULTS.md)), and **bring SQLite's features**
+at or under the reference on all 11 workloads, 0.48–0.94×,
+[RESULTS.md](benchmarks/parity/RESULTS.md), held by `scripts/parity.py --require-target`), and **bring SQLite's features**
 (measured by `scripts/sqlite_gaps.py`; the counts are in
 [sqlite-roadmap.md](docs/sqlite-roadmap.md)), plus the hardening a release needs.
 

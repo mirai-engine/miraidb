@@ -59,10 +59,10 @@ with peer-to-peer sync; its networked phases build on items 27 and 28.
 
 ## Suggested order
 
-1. **R2**: the largest gap left against the reference (inserts and updates),
-   starting from a profile of the write path. The parity gate
-   (`scripts/parity.py`) records its gain with `--record` so it cannot slip back,
-   and holds a workload that reached the reference under 1.10x of it.
+1. **Correctness and hardening first**: the findings of the project's latest deep
+   audit (durability of the log, network input bounds, authorization of the
+   internal catalogs, the C facade's handle lifetimes, crash interplay with
+   SQLite on a shared file) come before new surface.
 2. **S8**, then **D37**.
 3. **D39**, then **D40**.
 4. The disk workloads and the depth items of track C.
@@ -72,12 +72,10 @@ with peer-to-peer sync; its networked phases build on items 27 and 28.
 ## Efficiency contract and current baseline
 
 The contract is that the engine stays **equal or better** than the reference
-model in every measurable dimension. **It does not meet that today**: on the
-reference's own suite ([RESULTS.md](../benchmarks/parity/RESULTS.md)) this engine
-is at or under it on an empty transaction, the index filters and one of the two
-256-row scans, at it on the other scan, and behind on the writes: inserts
-0.76–1.6× in memory, updates 1.05–1.3×.
-Track A is the plan to close it.
+model in every measurable dimension. On the reference's own suite
+([RESULTS.md](../benchmarks/parity/RESULTS.md)) it is at or under the reference on
+all 11 workloads (0.48–0.94×), held there by `scripts/parity.py --require-target`
+in CI.
 
 The rows below are this engine against its own recorded baseline, which is what
 the CI gate checks; they are not a comparison with the reference.
@@ -94,7 +92,8 @@ the CI gate checks; they are not a comparison with the reference.
 | Ordered read | `ORDER BY <index key>` walks the index; `LIMIT 5` reads five rows | an ordered query costs the rows it returns |
 | Subscription delta | O(rows touched), for a join too: an equi-join is indexed by its key | O(rows touched) for the table the commit changed |
 
-Every row of this table is met today and gated by `scripts/bench.py`, the read
-and commit numbers by `bench-read`, and the subscription row by
+Every row of this table is met today. `scripts/bench.py` gates bytes per row and
+the commit with a read open; its timings are reported, not enforced, unless
+`--strict-time` is given. The read and commit numbers come from `bench-read`, and the subscription row by
 `test_join_subscription_probes_the_join_key`. The engineering gates are listed in
 `docs/status.md` and run by `scripts/ci.py` (45 gates).

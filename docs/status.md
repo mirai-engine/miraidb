@@ -1,7 +1,7 @@
 # Status
 
 What the engine does today, what is partial, and what it does not attempt. The
-feature matrix is closed (94/94); [roadmap.md](roadmap.md) orders what is left
+feature matrix is closed (101 rows); [roadmap.md](roadmap.md) orders what is left
 and [backlog.md](backlog.md) carries the detail of every item. This file is the
 honest measurement: every number here was produced by a command in this tree, and
 the gaps are named rather than left to be discovered.
@@ -11,11 +11,11 @@ the gaps are named rather than left to be discovered.
 ### Storage and recovery
 
 - Typed rows in one slice per table, in id order, one table per relation.
-- Ordered indexes (red-black trees) with equality, prefix and range scans.
+- Ordered indexes (B-trees) with equality, prefix and range scans.
 - Primary keys (single or composite), named multi-column `UNIQUE`, `NOT NULL`,
   `DEFAULT` and `AUTOINCREMENT` with start/increment/range, independent of the
   row id.
-- Segmented append-only commit log (256 KiB per segment), one record per
+- Segmented append-only commit log (64 MiB per segment by default, configurable), one record per
   transaction, CRC32C per record.
 - In-memory log (`in_memory_log`): the same append path writes to a buffer, for
   simulation and tests without a disk.
@@ -162,8 +162,8 @@ the gaps are named rather than left to be discovered.
   and checks both).
 - `miraidb sql --json <db> <statement>` prints a result as one JSON array of
   rows, which is how `scripts/differential.py` compares answers against SQLite:
-  one schema, one set of rows and 128 queries through both engines, with 2
-  refusals and 6 intentional differences listed in the script. SQLite is asked
+  one schema, one set of rows and 260 queries through both engines, with the
+  rejections and intentional differences listed in the script. SQLite is asked
   through Python's `sqlite3` module, which hands back typed values: the
   `sqlite3 -json` shell used before prints `90.0` as `90`, and with the
   type-aware comparison below that read as thirteen false differences. A row is compared
@@ -173,10 +173,10 @@ the gaps are named rather than left to be discovered.
   audit pass measured both defects, `AUDIT-10` P-B4/P-B5). `--json` keeps the
   `.0` on a real, so the type survives even before the comparison sees it.
 - `scripts/build.py` builds both binaries and the shared libraries with `-o:speed` (what CI times and `scripts/package.py` ships) and runs the suite.
-- Every package passes `odin check` for `windows_amd64`, `linux_amd64`,
-  `linux_arm64` and `darwin_arm64`. The POSIX lock is the reason it is checked:
-  it carried a missing `core:sys/posix` import and two wrong integer types until
-  this round, so the code that a Linux build would run had never been compiled.
+- Every package passes `odin check -vet` on Windows, and the suite runs on Linux
+  under WSL (`scripts/ci.py`). Other targets (`linux_arm64`, `darwin_arm64`) are
+  not checked by any gate. The POSIX lock carried a missing `core:sys/posix`
+  import and two wrong integer types until the Linux build ran it.
 - 611 integration tests covering CRUD, recovery, constraints, transactions,
   aggregates, indexes, joins, window functions, triggers, bind parameters,
   snapshots, compaction, migrations, reducers, subscriptions, the scheduler,

@@ -24,13 +24,14 @@ All integers are little-endian. CRC32C is the Castagnoli polynomial
 | Offset | Size | Field |
 |---|---|---|
 | 0 | 8 | magic `MIRADB01` |
-| 8 | 4 | format version (currently `15`) |
-| 12 | 4 | reserved, zero |
+| 8 | 4 | format version (currently `16`) |
+| 12 | 4 | record checksum: `1` none, `2` CRC32C |
 | 16 | 8 | `base_seq`: last sequence folded into a snapshot |
 
-`base_seq` is zero for a log that was never compacted. Replay expects its first
-record to have sequence `base_seq + 1`, so a compaction keeps the commit numbers
-of the transactions that survive it.
+`base_seq` is zero for a log that was never compacted. A compaction keeps the
+commit numbers of the transactions that survive it. Across segments, each
+header's `base_seq` must equal the last record before it; the first record of
+segment 0 is not yet checked against its header.
 
 A file with a different magic is not a miraidb log. A file with a higher version
 than the build understands is rejected instead of being guessed at.
@@ -47,7 +48,7 @@ Every record is:
 | 16 | N | payload |
 
 A record is accepted only when the payload fits in the file, its checksum
-matches and its sequence is exactly one more than the previous accepted record.
+matches (when the log carries one) and its sequence is exactly one more than the previous accepted record.
 Replay stops at the first record that fails any of those checks. The valid
 length is then the end of the last accepted record; the file is truncated there
 so the next append starts on a clean boundary.
@@ -189,7 +190,7 @@ byte order.
 
 ## Segments
 
-The log is split into segments of at most 256 KiB:
+The log is split into segments of at most 64 MiB by default (`log_segment_bytes`):
 
 - segment 0 is `<database>/log`, later segments are `<database>/log.<n>`;
 - each segment carries the normal 24-byte header, whose `base_seq` is the commit
