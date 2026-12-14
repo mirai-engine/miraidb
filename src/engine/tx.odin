@@ -118,6 +118,9 @@ Tx :: struct {
 	// vtabs_written are the program's virtual tables this transaction wrote
 	// to; they hear its commit or its rollback (vtab_transaction_step).
 	vtabs_written: [dynamic]^Vtab,
+	// vtabs_held are the program's virtual tables this transaction found;
+	// they stay alive until it ends, even past a DROP (vtab_release_held).
+	vtabs_held:    [dynamic]^Vtab,
 	// keep_partial says the failing statement's rows before the failing one
 	// stay (a constraint's ON CONFLICT FAIL), and rollback_requested that it
 	// ends the transaction (ON CONFLICT ROLLBACK).
@@ -839,6 +842,7 @@ tx_discard :: proc(tx: ^Tx) {
 		tx.vtabs_done = true
 		error_drop(vtab_transaction_step(tx, .Rollback))
 	}
+	vtab_release_held(tx)
 	tx.active = false
 	// Cursors, their rows and their column names live in the transaction's arena:
 	// dropping the map is the whole cleanup.

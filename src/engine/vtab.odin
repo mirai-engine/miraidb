@@ -83,6 +83,15 @@ Vtab :: struct {
 	module:  string,
 	handle:  rawptr,
 	columns: []Column,
+	// refs counts the transactions that found this table (vtab_find): a
+	// reader keeps using it after a writer's DROP or a program's unregister
+	// takes it off the store's list (DE-47). listed says it is still on that
+	// list; the struct is freed when it is not and no transaction holds it.
+	// destroy_pending says DROP TABLE ran while others held it: the module
+	// destroys the table when the last of them lets it go.
+	refs:            int,
+	listed:          bool,
+	destroy_pending: bool,
 }
 
 VTAB_ROWID_COLUMN :: "_vtab_rowid"
@@ -109,8 +118,11 @@ store_unregister_vtab_module :: proc(store: ^Store, name: string) -> bool {
 			vtab := store.vtabs[i]
 			if !strings.equal_fold(vtab.module, key) do continue
 			if module.disconnect != nil do error_drop(module.disconnect(module.ctx, vtab.handle, false))
-			vtab_free(vtab)
+			// The handle is gone with the module; a reader that still holds
+			// the table finds no module for it and says so.
+			vtab.destroy_pending = false
 			vtab_list_remove(&store.vtabs, i)
+			vtab_unlist(vtab)
 		}
 		delete_key(&store.vtab_modules, key)
 		delete(key, runtime.heap_allocator())
@@ -141,6 +153,7 @@ store_vtab_close :: proc(store: ^Store) {
 	// What is left belongs to the engine's own modules.
 	sync.recursive_mutex_lock(&store.side)
 	defer sync.recursive_mutex_unlock(&store.side)
+	// No transaction is open when the store closes.
 	for vtab in store.vtabs do vtab_free(vtab)
 	delete(store.vtabs)
 	store.vtabs = nil
@@ -196,7 +209,10 @@ vtab_find :: proc(tx: ^Tx, name: string) -> (^Vtab, bool, Error) {
 	sync.recursive_mutex_lock(&store.side)
 	defer sync.recursive_mutex_unlock(&store.side)
 	for vtab in store.vtabs {
-		if strings.equal_fold(vtab.name, name) do return vtab, true, ERROR_NONE
+		if strings.equal_fold(vtab.name, name) {
+			vtab_hold(tx, vtab)
+			return vtab, true, ERROR_NONE
+		}
 	}
 	module_name, args, recorded := vtab_catalog_entry(tx, name)
 	if !recorded {
@@ -204,12 +220,56 @@ vtab_find :: proc(tx: ^Tx, name: string) -> (^Vtab, bool, Error) {
 		module, key, registered := vtab_module(store, name)
 		if !registered || !module.eponymous do return nil, false, ERROR_NONE
 		vtab, err := vtab_connect(store, module, key, name, nil, false)
+		if err.kind == .None do vtab_hold(tx, vtab)
 		return vtab, err.kind == .None, err
 	}
 	module, key, registered := vtab_module(store, module_name)
 	if !registered do return nil, false, errf(.Sql_Unsupported, "no such module: %s", module_name)
 	vtab, err := vtab_connect(store, module, key, name, args, false)
+	if err.kind == .None do vtab_hold(tx, vtab)
 	return vtab, err.kind == .None, err
+}
+
+// vtab_hold records that `tx` uses `vtab` until it ends; the caller holds
+// store.side.
+@(private)
+vtab_hold :: proc(tx: ^Tx, vtab: ^Vtab) {
+	for held in tx.vtabs_held do if held == vtab do return
+	if tx.vtabs_held == nil do tx.vtabs_held = make([dynamic]^Vtab, 0, 2, runtime.heap_allocator())
+	append(&tx.vtabs_held, vtab)
+	vtab.refs += 1
+}
+
+// vtab_release_held lets go of every table the transaction found. The last
+// holder of a dropped table has the module destroy it and frees it.
+vtab_release_held :: proc(tx: ^Tx) {
+	if len(tx.vtabs_held) == 0 {
+		delete(tx.vtabs_held)
+		tx.vtabs_held = nil
+		return
+	}
+	store := tx.store
+	sync.recursive_mutex_lock(&store.side)
+	defer sync.recursive_mutex_unlock(&store.side)
+	for vtab in tx.vtabs_held {
+		vtab.refs -= 1
+		if vtab.refs > 0 || vtab.listed do continue
+		if vtab.destroy_pending {
+			module, _, registered := vtab_module(store, vtab.module)
+			if registered && module.disconnect != nil do error_drop(module.disconnect(module.ctx, vtab.handle, true))
+		}
+		vtab_free(vtab)
+	}
+	delete(tx.vtabs_held)
+	tx.vtabs_held = nil
+}
+
+// vtab_unlist marks a table taken off the store's list, freeing it when no
+// transaction holds it. The caller holds store.side.
+@(private)
+vtab_unlist :: proc(vtab: ^Vtab) {
+	vtab.listed = false
+	if vtab.refs == 0 do vtab_free(vtab)
 }
 
 @(private)
@@ -229,6 +289,7 @@ vtab_connect :: proc(store: ^Store, module: Vtab_Module, module_name: string, na
 		module  = strings.clone(module_name, alloc),
 		handle  = handle,
 		columns = columns,
+		listed  = true,
 	}
 	sync.recursive_mutex_lock(&store.side)
 	defer sync.recursive_mutex_unlock(&store.side)
@@ -320,17 +381,25 @@ vtab_drop :: proc(tx: ^Tx, name: string) -> (bool, Error) {
 	if find_err.kind != .None do return true, find_err
 	if found {
 		module, _, _ := vtab_module(tx.store, vtab.module)
-		if module.disconnect != nil {
-			if err := module.disconnect(module.ctx, vtab.handle, true); err.kind != .None do return true, err
-		}
 		sync.recursive_mutex_lock(&tx.store.side)
+		// Another transaction may be reading it: the module destroys the
+		// table when the last one ends (vtab_release_held). This transaction
+		// holds it too, from vtab_find.
+		shared := vtab.refs > 1
+		if !shared && module.disconnect != nil {
+			if err := module.disconnect(module.ctx, vtab.handle, true); err.kind != .None {
+				sync.recursive_mutex_unlock(&tx.store.side)
+				return true, err
+			}
+		}
+		vtab.destroy_pending = shared
 		for candidate, i in tx.store.vtabs {
 			if candidate != vtab do continue
 			vtab_list_remove(&tx.store.vtabs, i)
 			break
 		}
+		vtab_unlist(vtab)
 		sync.recursive_mutex_unlock(&tx.store.side)
-		vtab_free(vtab)
 	}
 	drop_row := strings.concatenate({"DELETE FROM ", VIRTUAL_TABLE, " WHERE name = ?"}, tx.alloc)
 	return true, fts_run(tx, drop_row, []Value{value_string(strings.clone(name, tx.alloc))})
@@ -672,9 +741,12 @@ vtab_rename :: proc(tx: ^Tx, name: string, new_name: string) -> (bool, Error) {
 	if err := fts_run(tx, rename_row, []Value{value_string(strings.clone(new_name, tx.alloc)), value_string(strings.clone(name, tx.alloc))}); err.kind != .None {
 		return true, err
 	}
+	// vtab_find compares names under store.side.
 	alloc := runtime.heap_allocator()
+	sync.recursive_mutex_lock(&tx.store.side)
 	delete(vtab.name, alloc)
 	vtab.name = strings.clone(new_name, alloc)
+	sync.recursive_mutex_unlock(&tx.store.side)
 	return true, ERROR_NONE
 }
 

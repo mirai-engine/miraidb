@@ -153,3 +153,55 @@ test_program_virtual_tables :: proc(t: ^testing.T) {
 	testing.expect(t, db.error_drop(db.embed_exec(conn, "DROP TABLE words")))
 	testing.expect(t, !db.error_drop(db.embed_exec(conn, "SELECT * FROM words")))
 }
+
+@(private = "file")
+Drops :: struct {
+	destroyed: int,
+}
+
+@(private = "file")
+drops_connect :: proc(ctx: rawptr, create: bool, table: string, args: []string) -> (rawptr, string, db.Error) {
+	return ctx, strings.clone("CREATE TABLE x(n)"), db.ERROR_NONE
+}
+
+@(private = "file")
+drops_disconnect :: proc(ctx: rawptr, handle: rawptr, destroy: bool) -> db.Error {
+	if destroy do (^Drops)(handle).destroyed += 1
+	return db.ERROR_NONE
+}
+
+@(private = "file")
+drops_scan :: proc(ctx: rawptr, handle: rawptr, constraints: []db.Vtab_Constraint, values: []db.Value, order: []db.Vtab_Order, columns: int, rows: ^[dynamic]db.Vtab_Row) -> db.Error {
+	return db.ERROR_NONE
+}
+
+// A reader that found a program's virtual table keeps it through a writer's
+// DROP TABLE: the module destroys the table when the reader ends, not under it
+// (DE-47; the table used to be freed while the reader held it).
+@(test)
+test_a_dropped_virtual_table_lives_until_its_readers_end :: proc(t: ^testing.T) {
+	conn, open_err := db.embed_open(":memory:")
+	if !testing.expectf(t, db.error_ok(open_err), "open: %s", open_err.message) do return
+	defer db.embed_close(conn)
+	drops := Drops{}
+	testing.expect(t, db.error_drop(db.store_register_vtab_module(conn.store, "drops", db.Vtab_Module {
+		ctx = &drops, connect = drops_connect, disconnect = drops_disconnect, scan = drops_scan,
+	})))
+	testing.expect(t, db.error_drop(db.embed_exec(conn, "CREATE VIRTUAL TABLE gone USING drops")))
+
+	reader := db.tx_begin_read(conn.store)
+	vtab, found, find_err := db.vtab_find(reader, "gone")
+	testing.expect(t, found && db.error_drop(find_err))
+	testing.expect(t, db.error_drop(db.embed_exec(conn, "DROP TABLE gone")), db.embed_error(conn))
+	testing.expect_value(t, drops.destroyed, 0)
+	// What the reader holds is still the table it found.
+	if found do testing.expect_value(t, vtab.name, "gone")
+	db.tx_end(reader)
+	testing.expect_value(t, drops.destroyed, 1)
+	testing.expect(t, !db.error_drop(db.embed_exec(conn, "SELECT * FROM gone")))
+
+	// With no reader, DROP destroys it at once, and a failure reaches DROP.
+	testing.expect(t, db.error_drop(db.embed_exec(conn, "CREATE VIRTUAL TABLE again USING drops")))
+	testing.expect(t, db.error_drop(db.embed_exec(conn, "DROP TABLE again")))
+	testing.expect_value(t, drops.destroyed, 2)
+}
