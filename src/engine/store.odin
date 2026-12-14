@@ -1349,11 +1349,11 @@ store_clear_cancel :: proc(store: ^Store) {
 // own session (Store.default_session). A connection sets its own
 // (session_set_identity).
 store_set_identity :: proc(store: ^Store, identity: Identity) {
-	store.default_session.identity = identity
+	session_set_identity(&store.default_session, identity)
 }
 
 store_identity :: proc(store: ^Store) -> Identity {
-	return store.default_session.identity
+	return session_identity(&store.default_session)
 }
 
 // --- Replay ----------------------------------------------------------------

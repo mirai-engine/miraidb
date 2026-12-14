@@ -240,7 +240,7 @@ sql_exec_grant :: proc(tx: ^Tx, stmt: Grant_Stmt) -> (Sql_Result, Error) {
 has_role :: proc(tx: ^Tx, role: string) -> (bool, Error) {
 	if tx == nil do return false, ERROR_NONE
 	if tx_table_probe(tx, ROLE_TABLE) == nil do return false, ERROR_NONE
-	identity := identity_text(tx_session(tx).identity)
+	identity := identity_text(session_identity(tx_session(tx)))
 	defer delete(identity)
 	return roles_row_exists(
 		tx,
@@ -287,7 +287,7 @@ permission_allows_as :: proc(tx: ^Tx, table_name, action: string, untrusted: boo
 	// The host reads everything, as PostgreSQL's superuser does; its writes
 	// keep asking the grants, as they always have.
 	if action == "select" && !untrusted do return true, ERROR_NONE
-	identity := identity_text(tx_session(tx).identity)
+	identity := identity_text(session_identity(tx_session(tx)))
 	defer delete(identity)
 	// A table's owner has every right on it, as in PostgreSQL.
 	if untrusted && table_owned_by(tx, table_name, identity) do return true, ERROR_NONE
@@ -337,7 +337,7 @@ OWNER_SCHEMA_SQL :: `
 @(private)
 owner_record :: proc(tx: ^Tx, table_name: string) -> Error {
 	if !client_untrusted(tx.store) || len(table_name) == 0 || table_name[0] == '_' do return ERROR_NONE
-	identity := identity_text(tx_session(tx).identity)
+	identity := identity_text(session_identity(tx_session(tx)))
 	defer delete(identity)
 	catalog_scope()
 	created, create_err := sql_execute_in_tx(tx, OWNER_SCHEMA_SQL)
@@ -383,7 +383,7 @@ tx_check_ddl :: proc(tx: ^Tx, table_name, what: string) -> Error {
 	if len(table_name) == 0 || table_name[0] == '_' do return ERROR_NONE
 	if tx_table_probe(tx, table_name) == nil do return ERROR_NONE
 	if !grants_active(tx) && !table_has_policy(tx, table_name) do return ERROR_NONE
-	identity := identity_text(tx_session(tx).identity)
+	identity := identity_text(session_identity(tx_session(tx)))
 	defer delete(identity)
 	if table_owned_by(tx, table_name, identity) do return ERROR_NONE
 	return errf(.Permission_Denied, "only the owner of %s may %s it", table_name, what)

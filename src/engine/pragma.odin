@@ -266,7 +266,10 @@ pragma_text :: proc(value: string) -> Value {
 // pragma_attached splits `schema.rest` off a PRAGMA body when `schema` names
 // a database the connection attached; main and temp were taken off before.
 @(private)
-pragma_attached :: proc(databases: map[string]^Store, body: string) -> (schema, rest: string, attached: ^Store) {
+pragma_attached :: proc(session: ^Session, body: string) -> (schema, rest: string, attached: ^Store) {
+	sync.rw_mutex_shared_lock(&session.guard)
+	defer sync.rw_mutex_shared_unlock(&session.guard)
+	databases := session.attached
 	if len(databases) == 0 do return "", body, nil
 	end := len(body)
 	if open := strings.index_any(body, "(="); open >= 0 do end = open
@@ -285,8 +288,9 @@ pragma_attached :: proc(databases: map[string]^Store, body: string) -> (schema, 
 		schema = strings.trim_space(body[:dot])
 		rest = strings.trim_space(body[dot + 1:])
 	}
+	// The name is copied: a DETACH on another thread frees the key.
 	for name, candidate in databases {
-		if strings.equal_fold(name, schema) do return name, rest, candidate
+		if strings.equal_fold(name, schema) do return strings.clone(name, context.temp_allocator), rest, candidate
 	}
 	return "", body, nil
 }
@@ -322,8 +326,7 @@ sql_exec_pragma :: proc(store: ^Store, body: string, locked: bool, tx: ^Tx = nil
 	// `PRAGMA aux.name` asks the attached database: through the transaction
 	// that writes it, when there is one, as SQLite reads it there.
 	// The databases attached are the connection's.
-	databases := pragma_session(store, tx, session).attached
-	if schema, rest, attached := pragma_attached(databases, body); attached != nil {
+	if schema, rest, attached := pragma_attached(pragma_session(store, tx, session), body); attached != nil {
 		if tx != nil {
 			if writer, open := tx.attached_txs[schema]; open do return sql_exec_pragma(attached, rest, writer.locked, writer)
 		}
@@ -494,6 +497,8 @@ sql_exec_pragma :: proc(store: ^Store, body: string, locked: bool, tx: ^Tx = nil
 	case "database_list":
 		result := Sql_Result{kind = .Rows, commit_seq = store.commit_seq}
 		result.columns = pragma_columns("seq", "name", "file")
+		// A copy: another thread's ATTACH or DETACH changes the map (CON-8).
+		databases := session_attached_list(pragma_session(store, tx, session))
 		rows := make([dynamic][]Value, 0, 2 + len(databases))
 		file := store.path
 		if len(file) == 0 do file = store.sqlite_mirror
@@ -515,11 +520,9 @@ sql_exec_pragma :: proc(store: ^Store, body: string, locked: bool, tx: ^Tx = nil
 				temp_row[2] = pragma_text("")
 				append(&rows, temp_row)
 			}
-			names := make([dynamic]string, 0, len(databases), context.temp_allocator)
-			for attached_name in databases do append(&names, attached_name)
-			slice_sort_strings(names[:])
-			for attached_name, k in names {
-				attached := databases[attached_name]
+			slice.sort_by(databases, proc(a, b: Session_Attached) -> bool { return a.name < b.name })
+			for database, k in databases {
+				attached_name, attached := database.name, database.store
 				path := attached.path
 				if len(path) == 0 do path = attached.sqlite_mirror
 				if len(path) > 0 {

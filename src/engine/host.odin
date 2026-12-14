@@ -2585,7 +2585,7 @@ host_on_commit :: proc(ctx: rawptr, store: ^Store, changes: ^Commit_Changes) {
 				continue
 			}
 		}
-		reader.identity = subscriber.identity
+		reader.identity = session_identity(subscriber)
 		reader.owner = subscriber.owner
 		host.session = &reader
 		if grants_changed || len(policy_tables) > 0 {

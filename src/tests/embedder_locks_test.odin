@@ -368,3 +368,64 @@ test_pragma_reads_while_the_header_changes :: proc(t: ^testing.T) {
 	testing.expect_value(t, sync.atomic_load(&state.wrong), i32(0))
 }
 
+@(private = "file")
+Session_Readers :: struct {
+	store: ^db.Store,
+	stop:  i32,
+	reads: i32,
+	wrong: i32,
+}
+
+// The store's default session is every sql_execute(store, ...)'s, from any
+// thread: one thread's ATTACH, DETACH and store_set_identity meet another's
+// statement, which reads the attached map and the identity under the
+// session's guard (CON-8). A torn identity would mix the two bytes.
+@(test)
+test_the_default_session_changes_while_other_threads_read_it :: proc(t: ^testing.T) {
+	context = locks_shared_context()
+	store, err := db.store_open("", {persistent = false})
+	if !testing.expectf(t, db.error_ok(err), "open: %s", err.message) do return
+	defer db.store_close(store)
+	state := Session_Readers{store = store}
+	readers: [3]^thread.Thread
+	for &reader in readers {
+		reader = thread.create_and_start_with_data(&state, proc(data: rawptr) {
+			state := (^Session_Readers)(data)
+			context = db.oom_context()
+			for sync.atomic_load(&state.stop) == 0 {
+				result, err := db.sql_execute(state.store, "SELECT current_identity()")
+				if db.error_ok(err) && len(result.rows) == 1 && result.rows[0][0].kind == .Identity {
+					seen := db.value_identity_of(result.rows[0][0])
+					for b in seen do if b != seen[0] do sync.atomic_add(&state.wrong, 1)
+				} else {
+					sync.atomic_add(&state.wrong, 1)
+				}
+				db.sql_result_destroy(&result)
+				db.error_free(&err)
+				// The name is looked up, never read: a DETACH may close it.
+				probe, probe_err := db.sql_execute(state.store, "PRAGMA aux.page_size")
+				db.sql_result_destroy(&probe)
+				db.error_free(&probe_err)
+				sync.atomic_add(&state.reads, 1)
+			}
+		})
+	}
+	one, two: db.Identity
+	for i in 0 ..< len(one) {
+		one[i] = 0x11
+		two[i] = 0x22
+	}
+	deadline := time.tick_add(time.tick_now(), time.Second)
+	for n := 0; time.tick_diff(time.tick_now(), deadline) > 0; n += 1 {
+		db.store_set_identity(store, n % 2 == 0 ? one : two)
+		run_done(t, store, "ATTACH ':memory:' AS other")
+		run_done(t, store, "DETACH other")
+	}
+	sync.atomic_store(&state.stop, 1)
+	for reader in readers {
+		thread.join(reader)
+		thread.destroy(reader)
+	}
+	testing.expect(t, sync.atomic_load(&state.reads) > 0, "the readers read")
+	testing.expect_value(t, sync.atomic_load(&state.wrong), i32(0))
+}

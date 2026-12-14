@@ -22,8 +22,13 @@ import "core:time"
 Session :: struct {
 	store:     ^Store,
 	// identity is who the connection runs as: what the policies and grants
-	// see, and what a token or SET identity changes.
+	// see, and what a token or SET identity changes. Read it with
+	// session_identity: guard covers it.
 	identity:  Identity,
+	// guard covers identity and attached. A store's default session is the
+	// connection of every sql_execute(store, ...), from any thread, so one
+	// thread's ATTACH or store_set_identity met another's read (CON-8).
+	guard:     sync.RW_Mutex,
 	// owner is the connection on the server (Client.owner): LISTEN and NOTIFY
 	// name it. 0 for a connection with no server.
 	owner:     u64,
@@ -125,11 +130,57 @@ session_destroy :: proc(session: ^Session) {
 // --- Identity ----------------------------------------------------------------
 
 session_set_identity :: proc(session: ^Session, identity: Identity) {
+	sync.rw_mutex_lock(&session.guard)
 	session.identity = identity
+	sync.rw_mutex_unlock(&session.guard)
 }
 
 session_identity :: proc(session: ^Session) -> Identity {
+	sync.rw_mutex_shared_lock(&session.guard)
+	defer sync.rw_mutex_shared_unlock(&session.guard)
 	return session.identity
+}
+
+// --- Attached databases ------------------------------------------------------
+
+// session_attached_get answers the database attached as `name` (the exact
+// name ATTACH gave), under the session's guard.
+session_attached_get :: proc(session: ^Session, name: string) -> ^Store {
+	sync.rw_mutex_shared_lock(&session.guard)
+	defer sync.rw_mutex_shared_unlock(&session.guard)
+	return session.attached[name]
+}
+
+// session_attached_find answers the database attached under `schema`,
+// compared without case, as SQLite names a schema.
+session_attached_find :: proc(session: ^Session, schema: string) -> (^Store, bool) {
+	sync.rw_mutex_shared_lock(&session.guard)
+	defer sync.rw_mutex_shared_unlock(&session.guard)
+	for name, attached in session.attached {
+		if strings.equal_fold(name, schema) do return attached, true
+	}
+	return nil, false
+}
+
+// Session_Attached is one database a session attached, as
+// session_attached_list copies it.
+Session_Attached :: struct {
+	name:  string,
+	store: ^Store,
+}
+
+// session_attached_list copies the session's attached databases, with their
+// names, into `alloc`.
+session_attached_list :: proc(session: ^Session, alloc := context.temp_allocator) -> []Session_Attached {
+	sync.rw_mutex_shared_lock(&session.guard)
+	defer sync.rw_mutex_shared_unlock(&session.guard)
+	out := make([]Session_Attached, len(session.attached), alloc)
+	i := 0
+	for name, attached in session.attached {
+		out[i] = Session_Attached{strings.clone(name, alloc), attached}
+		i += 1
+	}
+	return out
 }
 
 // --- Variables ---------------------------------------------------------------

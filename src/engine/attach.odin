@@ -123,7 +123,7 @@ statement_attached_split :: proc(statement: Statement) -> (schema: string, local
 @(private)
 tx_attached :: proc(tx: ^Tx, schema: string) -> (^Tx, Error) {
 	if attached, open := tx.attached_txs[schema]; open do return attached, ERROR_NONE
-	store := tx_session(tx).attached[schema]
+	store := session_attached_get(tx_session(tx), schema)
 	if store == nil do return nil, errf(.Table_Not_Found, "unknown database %s", schema)
 	if tx.read_only do return nil, errf(.Transaction_Read_Only, "cannot write %s in a read transaction", schema)
 	attached := tx_begin_write(store)
@@ -173,7 +173,7 @@ tx_attached_rollback :: proc(tx: ^Tx) {
 @(private)
 session_attach_add :: proc(session: ^Session, name, path: string) -> Error {
 	store := session.store
-	if _, exists := session.attached[name]; exists {
+	if session_attached_get(session, name) != nil {
 		return errf(.Invalid_Argument, "database %s is already attached", name)
 	}
 	if strings.equal_fold(path, store.path) {
@@ -194,8 +194,10 @@ session_attach_add :: proc(session: ^Session, name, path: string) -> Error {
 @(private)
 attach_keep :: proc(session: ^Session, name: string, attached: ^Store) {
 	attached.default_session.foreign_keys_off = session.foreign_keys_off
+	sync.rw_mutex_lock(&session.guard)
 	if session.attached == nil do session.attached = make(map[string]^Store)
 	session.attached[strings.clone(name)] = attached
+	sync.rw_mutex_unlock(&session.guard)
 	attached.catalog_parent = session.store
 	store_catalog_changed(session.store)
 }
@@ -255,10 +257,15 @@ attach_inherit_rules :: proc(parent, attached: ^Store) {
 // session_attach_remove closes a database the connection attached and
 // forgets it.
 session_attach_remove :: proc(session: ^Session, name: string) -> Error {
+	sync.rw_mutex_lock(&session.guard)
 	attached, exists := session.attached[name]
-	if !exists do return errf(.Table_Not_Found, "database %s is not attached", name)
+	if !exists {
+		sync.rw_mutex_unlock(&session.guard)
+		return errf(.Table_Not_Found, "database %s is not attached", name)
+	}
 	// The key is the copy ATTACH made of the name.
 	key, _ := delete_key(&session.attached, name)
+	sync.rw_mutex_unlock(&session.guard)
 	delete(key)
 	attached.catalog_parent = nil
 	if session.store != nil do store_catalog_changed(session.store)
@@ -269,14 +276,17 @@ session_attach_remove :: proc(session: ^Session, name: string) -> Error {
 // session_detach_all closes every database the connection attached, as
 // closing a SQLite connection does.
 session_detach_all :: proc(session: ^Session) {
-	for name, attached in session.attached {
+	sync.rw_mutex_lock(&session.guard)
+	databases := session.attached
+	session.attached = nil
+	sync.rw_mutex_unlock(&session.guard)
+	for name, attached in databases {
 		delete(name)
 		attached.catalog_parent = nil
 		store_close(attached)
 	}
-	if len(session.attached) > 0 && session.store != nil do store_catalog_changed(session.store)
-	delete(session.attached)
-	session.attached = nil
+	if len(databases) > 0 && session.store != nil do store_catalog_changed(session.store)
+	delete(databases)
 }
 
 // tx_parent_source resolves, in the transaction of an attached database, a
@@ -332,7 +342,7 @@ tx_materialize_attached :: proc(tx: ^Tx, schema, name: string) -> (^Table, Error
 		if collect_err := tx_collect(writer, name, &rows); collect_err.kind != .None do return nil, collect_err
 		return attach_copy_table(tx, schema, name, source, rows[:])
 	}
-	attached := tx_session(tx).attached[schema]
+	attached := session_attached_get(tx_session(tx), schema)
 	if attached == nil {
 		return nil, errf(.Table_Not_Found, "database %s is not attached", schema)
 	}
@@ -415,7 +425,7 @@ sql_exec_attach :: proc(session: ^Session, stmt: Attach_Stmt) -> (Sql_Result, Er
 	// ':memory:' (or an empty path) attaches a new, empty database in memory, as
 	// in SQLite.
 	if store_path_is_memory(stmt.path) {
-		if _, exists := session.attached[stmt.name]; exists {
+		if session_attached_get(session, stmt.name) != nil {
 			return {}, errf(.Invalid_Argument, "database %s is already in use", stmt.name)
 		}
 		memory, open_err := store_open("", {persistent = false})

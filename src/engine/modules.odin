@@ -274,7 +274,7 @@ module_delete_range :: proc(host: ^Host, table: string, from_id, to_id: Row_Id) 
 
 // module_identity is the identity policies see for this call.
 module_identity :: proc(host: ^Host) -> Identity {
-	return host_session(host).identity
+	return session_identity(host_session(host))
 }
 
 // module_authenticate resolves a session token or JWT exactly like the
