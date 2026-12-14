@@ -955,6 +955,22 @@ sqlite_master_visit :: proc(user: rawptr, rowid: i64, payload: []u8) -> bool {
 		return true
 	}
 	if strings.has_prefix(name.s, "sqlite_") do return true
+	// A virtual table has no b-tree (its rootpage is 0): its rows live in its
+	// shadow tables, which are tables of their own here. The entry is text the
+	// file keeps, as a view the engine cannot read is (D27); walking page 0 as
+	// a tree refused every file SQLite wrote with FTS or R*Tree (T9, DE-80).
+	if sql.kind == .String && strings.has_prefix(strings.to_upper(strings.trim_space(sql.s), context.temp_allocator), "CREATE VIRTUAL") {
+		append(
+			&ctx.others,
+			Sqlite_Object {
+				kind = strings.clone("virtual table", ctx.file.alloc),
+				name = strings.clone(name.s, ctx.file.alloc),
+				table = values[2].kind == .String ? strings.clone(values[2].s, ctx.file.alloc) : "",
+				sql = strings.clone(sql.s, ctx.file.alloc),
+			},
+		)
+		return true
+	}
 	table := Sqlite_Table {
 		name      = strings.clone(name.s, ctx.file.alloc),
 		root_page = u32(values[3].i),
@@ -1412,6 +1428,7 @@ sqlite_schema_check :: proc(file: ^Sqlite_File) -> (bad: string, detail: string)
 		if len(created) > 0 && !strings.equal_fold(created, table.name) && strings.to_lower(created, context.temp_allocator) in names do return table.name, ""
 	}
 	for object in file.others {
+		if object.kind == "virtual table" do continue
 		if problem := sqlite_object_sql_problem(object.kind, object.sql); len(problem) > 0 do return object.name, problem
 	}
 	for &table in file.tables {

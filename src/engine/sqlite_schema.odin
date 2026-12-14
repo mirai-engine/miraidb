@@ -287,6 +287,13 @@ catalog_object_rows :: proc(store: ^Store, views: [][2]string, triggers: []Sqlit
 	sync.rw_mutex_shared_lock(&store.mirror_kept_lock)
 	defer sync.rw_mutex_shared_unlock(&store.mirror_kept_lock)
 	for kept in store.mirror_kept {
+		// A virtual table the file had goes back as SQLite lists it: a table
+		// with no root page, beside its shadow tables (DE-80).
+		if kept.kind == "virtual table" {
+			if _, engine := store.tables[kept.name]; engine do continue
+			append(out, Sqlite_Schema_Row{type = "table", name = strings.clone(kept.name, alloc), tbl_name = strings.clone(kept.table, alloc), sql = strings.clone(kept.sql, alloc)})
+			continue
+		}
 		if kept.kind != "view" && kept.kind != "trigger" do continue
 		if kept.modelled do continue
 		modelled := false
@@ -490,7 +497,9 @@ tx_materialize_sqlite_schema :: proc(tx: ^Tx, name: string, temp: bool) -> (^Tab
 		values[0] = value_string(row.type)
 		values[1] = value_string(row.name)
 		values[2] = value_string(row.tbl_name)
-		if row.type == "table" || row.type == "index" {
+		// A virtual table has no b-tree, as in SQLite: its rootpage is 0.
+		virtual := row.type == "table" && strings.has_prefix(strings.to_upper(strings.trim_space(row.sql), context.temp_allocator), "CREATE VIRTUAL")
+		if (row.type == "table" || row.type == "index") && !virtual {
 			values[3] = value_int(page)
 			page += 1
 		} else {
