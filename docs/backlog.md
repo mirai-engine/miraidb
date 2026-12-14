@@ -49,7 +49,7 @@ Rules for this file:
 | D18 | a read-only open replays | a reader that trusts the pages of a quiescent writer | M |
 | D23 | closed: a refused allocation fails its statement with `.Out_Of_Memory` (`SQLITE_NOMEM`); `test_allocation_failure_walk` | — | — |
 | D24 | closed: `scripts/mirror_fuzz.py` passes 20 seeds of 400 statements against SQLite, a CI gate | — | — |
-| D34 | the threaded suite is green on Linux and Windows; the sanitizer covers the Windows CLI, not the suite | run the suite sanitized on every platform, in CI | S |
+| D34 | the threaded suite is green on Linux and Windows, and runs under AddressSanitizer on Windows in CI (`scripts/asan_suite.py`); the Linux CI machine's musl has no sanitizer runtime | the sanitized suite on a glibc Linux | S |
 | D36 | closed: the planner reads a partial index the query implies and an expression index for an equality with its expression; `test_partial_and_expression_indexes_answer_as_sqlite`, `scripts/plan_check.py` | — | — |
 | D37 | `multiwrite01` is 1.5–1.7× SQLite (speed only, traced for a later audit): a writer holds the lock ~9 ms where SQLite holds it ~3 | cheaper leaf repacking, schema changes the mirror patches, time it in CI | M |
 | S8 | the `sqlite3_*` facade exports 265 of the 307 functions SQLite's `sqlite.h.in` declares | the other 42: statements, WAL and snapshots, legacy and platform calls | M |

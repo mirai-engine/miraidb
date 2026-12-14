@@ -240,6 +240,11 @@ def build_gates(args: argparse.Namespace) -> list[Gate]:
             gates.append(
                 Gate("PostgreSQL wire fuzz", [args.windows_python, "scripts/pg_fuzz.py", "--cases", "250", "--seconds", "90"])
             )
+            # The whole suite under AddressSanitizer, threads included (D34,
+            # DE-19): the Linux machine's musl has no sanitizer runtime.
+            gates.append(
+                Gate("unit tests (sanitized)", [args.windows_python, "scripts/asan_suite.py", "--odin", args.odin], timeout=3000)
+            )
             gates.append(
                 Gate("Python SDK smoke", [args.windows_python, "scripts/sdk_smoke.py"])
             )

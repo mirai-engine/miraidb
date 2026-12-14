@@ -13,8 +13,10 @@ import "base:intrinsics"
 // it overflows.
 
 // STACK_RESERVE is the stack a level must leave for the work after it: the
-// statement it runs and the error it may unwind with.
-STACK_RESERVE :: 128 * 1024
+// statement it runs and the error it may unwind with. AddressSanitizer pads
+// every frame with redzones, so a sanitized build leaves four times as much: a
+// chain of triggers overflowed 128 KiB there (DE-19, the sanitized suite).
+STACK_RESERVE :: 512 * 1024 when .Address in ODIN_SANITIZER_FLAGS else 128 * 1024
 
 // stack_room_low reports whether the calling thread has less than STACK_RESERVE
 // of its stack left. A platform that does not say where the stack ends answers
