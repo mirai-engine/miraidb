@@ -239,11 +239,12 @@ view_args :: proc(
 
 @(private)
 tx_materialize_view :: proc(tx: ^Tx, name, sql: string, args: []Value) -> (^Table, Error) {
-	if tx.view_depth >= VIEW_MAX_DEPTH || (tx.view_depth > 0 && stack_room_low()) {
+	depth := len(tx.view_stack)
+	if depth >= VIEW_MAX_DEPTH || (depth > 0 && stack_room_low()) {
 		return nil, errf(.Sql_Unsupported, "view %s nests deeper than %d levels", name, VIEW_MAX_DEPTH)
 	}
-	for i in 0 ..< tx.view_depth {
-		if tx.view_stack[i] == name {
+	for outer in tx.view_stack {
+		if outer == name {
 			return nil, errf(.Sql_Unsupported, "view %s refers to itself", name)
 		}
 	}
@@ -260,10 +261,10 @@ tx_materialize_view :: proc(tx: ^Tx, name, sql: string, args: []Value) -> (^Tabl
 	}
 	// The stack holds the requested names, not the SQL, so a cycle through two
 	// views is caught as well.
-	tx.view_stack[tx.view_depth] = name
-	tx.view_depth += 1
+	if tx.view_stack == nil do tx.view_stack = make([dynamic]string, 0, 4, tx.alloc)
+	append(&tx.view_stack, name)
 	result, exec_err := sql_exec_select(tx, select_stmt, args)
-	tx.view_depth -= 1
+	pop(&tx.view_stack)
 	if exec_err.kind != .None do return nil, exec_err
 	defer sql_result_destroy(&result)
 

@@ -130,8 +130,11 @@ Tx :: struct {
 	savepoints:  [dynamic]Savepoint,
 	// Views materialize into temporary tables owned by the transaction.
 	temp_tables: [dynamic]^Table,
-	view_depth:  int,
-	view_stack:  [VIEW_MAX_DEPTH]string,
+	// view_stack names the views materializing now, outermost first. It grows
+	// in the transaction's arena: a fixed array of VIEW_MAX_DEPTH names made
+	// every transaction 1.5 KiB larger to zero, which an empty commit paid
+	// (DE-74).
+	view_stack:  [dynamic]string,
 	// Trigger firing state: the rows NEW and OLD name, the schema they belong to
 	// and the nesting depth.
 	trigger_active:      bool,
