@@ -27,7 +27,8 @@ db_time_now :: proc(now_us: i64) -> Db_Time {
 // or 'now') and applies the modifiers that follow. It reports whether a usable
 // instant came out; a NULL or unparsable input yields false, as in SQLite.
 db_time_parse :: proc(args: []Value, now_us: i64) -> (Db_Time, bool) {
-	if len(args) == 0 do return {}, false
+	// No time at all is now, as in SQLite: date(), time(), strftime('%Y').
+	if len(args) == 0 do return db_time_now(now_us), true
 	input := args[0]
 	#partial switch input.kind {
 	case .Null, .Default:

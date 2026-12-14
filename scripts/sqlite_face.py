@@ -249,6 +249,30 @@ BLOCKS: list[list[str]] = [
         "SELECT n FROM f WHERE n LIKE 'É%' ORDER BY rowid",
         "INSERT INTO f(n) VALUES ('école')",
     ],
+    # Small functions as SQLite answers them (DE-83): date() and time() with no
+    # argument are now, like() with an escape, a JSON path without its $, and
+    # a compound whose leftmost term reads a subquery's column, which has a
+    # collation (BINARY) a later COLLATE does not override. 24:00 and %f near a
+    # whole second changed after the SQLite Python links (3.45): the Odin test
+    # test_times_at_the_end_of_a_day_answer_as_sqlite_3_54 holds 3.54's answer.
+    [
+        "SELECT date() = date('now'), time() = time('now') OR time() > time('now', '-2 seconds'), datetime() IS NOT NULL",
+        "SELECT like('a!%', 'a%', '!'), like('a!%', 'ab', '!'), like('%', 'x', '!')",
+        "SELECT json_extract('{\"a\":1}', 'a'), json_extract('{\"a\":1}', '$.a')",
+        "SELECT x FROM (SELECT 'a' AS x UNION ALL SELECT 'B') INTERSECT SELECT 'A' COLLATE NOCASE UNION ALL SELECT 'b' ORDER BY 1",
+        "SELECT 'a' COLLATE NOCASE INTERSECT SELECT 'A'",
+        "SELECT 'a' INTERSECT SELECT 'A' COLLATE NOCASE",
+        "SELECT x FROM (SELECT 'a' AS x) INTERSECT SELECT 'A' COLLATE NOCASE",
+        "SELECT x FROM (SELECT 'a' COLLATE NOCASE AS x) INTERSECT SELECT 'A'",
+        "CREATE TABLE ic(x TEXT, y TEXT COLLATE NOCASE)",
+        "INSERT INTO ic VALUES ('a', 'a')",
+        "SELECT x FROM ic INTERSECT SELECT 'A' COLLATE NOCASE",
+        "SELECT CAST(x AS TEXT) FROM ic INTERSECT SELECT 'A' COLLATE NOCASE",
+        "SELECT x || '' FROM ic INTERSECT SELECT 'A' COLLATE NOCASE",
+        "SELECT y FROM ic INTERSECT SELECT 'A'",
+        "SELECT 'A' UNION SELECT x FROM ic ORDER BY 1",
+        "SELECT strftime('%Y') = strftime('%Y', 'now'), like('a_c', 'abc', '!'), like(NULL, 'x', '!')",
+    ],
     # min() and max() compare under their argument's collation (S-13).
     [
         "CREATE TABLE c(n TEXT COLLATE NOCASE, b TEXT)",

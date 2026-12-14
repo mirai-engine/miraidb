@@ -468,19 +468,54 @@ compound_collations :: proc(tx: ^Tx, stmt: Select_Stmt) -> []string {
 				collations[i] = name
 				continue
 			}
-			column, is_column := item.expr^.(Column_Expr)
+			// A CAST keeps its operand's collation, as SQLite's does.
+			expr := item.expr
+			for {
+				cast_expr, is_cast := expr^.(Cast_Expr)
+				if !is_cast || cast_expr.operand == nil do break
+				expr = cast_expr.operand
+			}
+			column, is_column := expr^.(Column_Expr)
 			if !is_column do continue
 			refs := make([dynamic]Table_Ref, 0, 1 + len(select.joins), context.temp_allocator)
 			append(&refs, select.from)
 			for join in select.joins do append(&refs, join.table)
+			found_in_subquery := false
 			for ref in refs {
-				if ref.subquery != nil || len(ref.name) == 0 do continue
+				// A column of a subquery in FROM has a collation in SQLite even
+				// when nothing names one: its own, or BINARY. So a leftmost term
+				// that reads it decides the compound's comparison, and a later
+				// COLLATE does not (DE-83).
+				if ref.subquery != nil {
+					if len(column.table) > 0 && !qualifier_names(column.table, ref.alias, ref.alias) do continue
+					inner := compound_collations(tx, ref.subquery^)
+					for projection, k in ref.subquery.projections {
+						if projection.star || projection.expr == nil do continue
+						name := projection.alias
+						if len(name) == 0 {
+							inner_column, inner_is_column := projection.expr^.(Column_Expr)
+							if !inner_is_column do continue
+							name = inner_column.name
+						}
+						if !strings.equal_fold(name, column.name) do continue
+						collations[i] = k < len(inner) && len(inner[k]) > 0 ? inner[k] : "BINARY"
+						found_in_subquery = true
+						break
+					}
+					if found_in_subquery do break
+					continue
+				}
+				if len(ref.name) == 0 do continue
 				if len(column.table) > 0 && !qualifier_names(column.table, ref.name, ref.alias) do continue
 				table := tx_table_probe(tx, ref.name)
 				if table == nil do continue
 				index, found := schema_column_index(&table.schema, column.name)
 				if !found do continue
+				// A column has a collation even when none is declared: BINARY,
+				// SQLite's default. So a leftmost term that reads a column
+				// decides the comparison and a later COLLATE does not (DE-83).
 				collations[i] = table.schema.columns[index].collation
+				if len(collations[i]) == 0 do collations[i] = "BINARY"
 				break
 			}
 		}

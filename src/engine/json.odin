@@ -525,6 +525,13 @@ json_to_value :: proc(value: Json_Value, alloc: mem.Allocator) -> Value {
 // --- Paths -----------------------------------------------------------------
 
 // json_path_find resolves a JSON path such as `$.a[0].b` against a value.
+// json_path_valid reports a path SQLite reads; one it does not is an error
+// ("bad JSON path"), not a value that is not there.
+json_path_valid :: proc(path: string) -> bool {
+	_, ok := json_path_segments(path)
+	return ok
+}
+
 json_path_find :: proc(root: Json_Value, path: string) -> (Json_Value, bool) {
 	segments, ok := json_path_segments(path)
 	if !ok do return {}, false
@@ -556,13 +563,14 @@ json_member :: proc(object: Json_Value, name: string) -> int {
 }
 
 // json_path_segments reads a path into its steps: `.key`, `."any key"`,
-// `[N]`, `[#]`, `[#-N]` (and `["key"]`), after an optional `$`. `start` of each
-// is where it begins in the trimmed path.
+// `[N]`, `[#]`, `[#-N]` (and `["key"]`), after the `$` every path starts with,
+// as SQLite requires (`->` adds it to a bare key). `start` of each is where it
+// begins in the trimmed path.
 json_path_segments :: proc(path: string) -> (segments: []Json_Segment, ok: bool) {
 	trimmed := strings.trim_space(path)
 	out := make([dynamic]Json_Segment, 0, 4, context.temp_allocator)
-	at := 0
-	if len(trimmed) > 0 && trimmed[0] == '$' do at = 1
+	if len(trimmed) == 0 || trimmed[0] != '$' do return nil, false
+	at := 1
 	for at < len(trimmed) {
 		start := at
 		switch trimmed[at] {
@@ -718,6 +726,7 @@ json_call :: proc(name: string, given: []Value) -> (Value, bool, Error) {
 		target := doc
 		if len(args) == 2 {
 			if args[1].kind != .String do return value_null(), true, ERROR_NONE
+			if !json_path_valid(args[1].s) do return {}, true, errf(.Invalid_Argument, "bad JSON path: '%s'", args[1].s)
 			found: bool
 			target, found = json_path_find(doc, args[1].s)
 			if !found do return value_null(), true, ERROR_NONE
@@ -731,6 +740,7 @@ json_call :: proc(name: string, given: []Value) -> (Value, bool, Error) {
 		defer json_destroy(doc, context.allocator)
 		if len(args) == 2 {
 			if args[1].kind != .String do return value_null(), true, ERROR_NONE
+			if !json_path_valid(args[1].s) do return {}, true, errf(.Invalid_Argument, "bad JSON path: '%s'", args[1].s)
 			target, found := json_path_find(doc, args[1].s)
 			if !found do return value_null(), true, ERROR_NONE
 			// An array or an object comes back as JSON text with the subtype.
@@ -742,6 +752,7 @@ json_call :: proc(name: string, given: []Value) -> (Value, bool, Error) {
 		items := make([dynamic]Json_Value, 0, len(args) - 1, context.temp_allocator)
 		for path in args[1:] {
 			if path.kind != .String do return value_null(), true, ERROR_NONE
+			if !json_path_valid(path.s) do return {}, true, errf(.Invalid_Argument, "bad JSON path: '%s'", path.s)
 			target, found := json_path_find(doc, path.s)
 			append(&items, Json_Value{kind = .Null} if !found else target)
 		}
@@ -778,6 +789,7 @@ json_call :: proc(name: string, given: []Value) -> (Value, bool, Error) {
 		target := doc
 		if len(args) == 2 {
 			if args[1].kind != .String do return value_null(), true, ERROR_NONE
+			if !json_path_valid(args[1].s) do return {}, true, errf(.Invalid_Argument, "bad JSON path: '%s'", args[1].s)
 			found: bool
 			target, found = json_path_find(doc, args[1].s)
 			if !found do return value_null(), true, ERROR_NONE

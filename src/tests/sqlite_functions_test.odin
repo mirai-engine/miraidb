@@ -299,3 +299,21 @@ test_reindex_and_index_hints :: proc(t: ^testing.T) {
 	testing.expect_value(t, plain.rows[0][0].i, i64(2))
 	db.sql_result_destroy(&plain)
 }
+
+// The end of a day and the last millisecond, as SQLite 3.54 answers them: 24:00
+// is midnight of the next day, and a fraction past .999 is cut to .999, not
+// rounded up to the next second (date.c, parseHhMmSs). The SQLite Python links
+// (3.45) answered 24:00:00 and 01.000, so `scripts/sqlite_face.py` cannot hold
+// these; the values here are 3.54.1's shell's (DE-83).
+@(test)
+test_times_at_the_end_of_a_day_answer_as_sqlite_3_54 :: proc(t: ^testing.T) {
+	store, err := db.store_open("", {persistent = false})
+	if !testing.expectf(t, err.kind == .None, "open: %s", err.message) do return
+	defer db.store_close(store)
+	testing.expect_value(t, scalar(t, store, "SELECT time('24:00')").s, "00:00:00")
+	testing.expect_value(t, scalar(t, store, "SELECT datetime('2024-01-31 24:00:00')").s, "2024-02-01 00:00:00")
+	testing.expect_value(t, scalar(t, store, "SELECT strftime('%f', '2024-01-01 00:00:00.9999')").s, "00.999")
+	testing.expect_value(t, scalar(t, store, "SELECT strftime('%S.%f', '2024-01-01 00:00:59.9999')").s, "59.59.999")
+	// No time at all is the statement's now.
+	testing.expect_value(t, scalar(t, store, "SELECT date() = date('now') AND time() = time('now') AND strftime('%Y') = strftime('%Y', 'now')").i, 1)
+}

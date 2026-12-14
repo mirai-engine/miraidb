@@ -230,7 +230,7 @@ eval_call_json :: proc(call: Call_Expr, args: []Value) -> (Value, Error) {
 @(private)
 eval_call_time :: proc(ctx: ^Eval_Ctx, call: Call_Expr, args: []Value) -> (Value, Error) {
 	if strings.equal_fold(call.name, "strftime") {
-		if len(args) < 2 {
+		if len(args) < 1 {
 			return {}, errf(.Invalid_Argument, "strftime() takes a format and a time")
 		}
 		if args[0].kind != .String {
@@ -852,12 +852,21 @@ eval_call_builtin :: proc(ctx: ^Eval_Ctx, call: Call_Expr, lowered: string, disp
 		}
 		return value_string(strings.clone(strings.to_string(builder))), ERROR_NONE
 	case "like":
-		if len(args) != 2 do return {}, errf(.Invalid_Argument, "like() takes two arguments")
+		// like(pattern, text[, escape]) is `text LIKE pattern ESCAPE escape`.
+		if len(args) != 2 && len(args) != 3 do return {}, errf(.Invalid_Argument, "like() takes two or three arguments")
 		if args[0].kind == .Null || args[1].kind == .Null do return value_null(), ERROR_NONE
 		if args[0].kind != .String || args[1].kind != .String {
 			return {}, errf(.Invalid_Type, "like() expects text")
 		}
-		return value_bool(like_match(args[1].s, args[0].s, true, 0)), ERROR_NONE
+		escape: u8 = 0
+		if len(args) == 3 {
+			if args[2].kind == .Null do return value_null(), ERROR_NONE
+			if args[2].kind != .String || len(args[2].s) != 1 {
+				return {}, errf(.Invalid_Argument, "ESCAPE expression must be a single character")
+			}
+			escape = args[2].s[0]
+		}
+		return value_bool(like_match(args[1].s, args[0].s, true, escape)), ERROR_NONE
 	case "glob":
 		if len(args) != 2 do return {}, errf(.Invalid_Argument, "glob() takes two arguments")
 		if args[0].kind == .Null || args[1].kind == .Null do return value_null(), ERROR_NONE
