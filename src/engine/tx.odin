@@ -7,6 +7,7 @@ import "core:strings"
 import "core:sync"
 import "core:time"
 import "base:intrinsics"
+import "base:runtime"
 
 // A Tx is one transaction. A write transaction holds the store's write lock for
 // its whole life: one writer at a time, readers never see partial work. A read
@@ -619,44 +620,55 @@ tx_forget_catalog_cache :: proc(tx: ^Tx) {
 	tx.insert_committed = nil
 }
 
-// TX_ARENA_POOL is how many emptied arenas a store keeps: one per transaction
-// that can be open at once in practice (a writer and a few readers). An arena
-// that grew past its first block gives the extra blocks back when it is emptied,
-// so the pool holds at most this many first blocks.
-TX_ARENA_POOL :: 4
+// TX_POOL is how many closed transactions a store keeps for the next ones: one
+// per transaction that can be open at once in practice (a writer and a few
+// readers). An arena that grew past its first block gives the extra blocks back
+// when it is emptied, so the pool holds at most this many first blocks. A build
+// with AddressSanitizer keeps none, so a transaction used after it ended is
+// still reported there instead of reading the next one.
+TX_POOL :: 0 when .Address in ODIN_SANITIZER_FLAGS else 4
 
-// tx_arena_take gives a transaction an empty arena: one a closed transaction
-// returned when there is one, a new one otherwise.
+// tx_take gives a transaction its Tx, zeroed, with an empty arena and its
+// allocator: one a closed transaction returned when there is one, a new one
+// otherwise.
 @(private)
-tx_arena_take :: proc(store: ^Store, arena: ^virtual.Arena) {
+tx_take :: proc(store: ^Store) -> ^Tx {
+	tx: ^Tx
 	sync.mutex_lock(&store.arena_mutex)
-	if len(store.arenas) > 0 {
-		arena^ = pop(&store.arenas)
-		sync.mutex_unlock(&store.arena_mutex)
-		return
-	}
+	if len(store.spare_txs) > 0 do tx = pop(&store.spare_txs)
 	sync.mutex_unlock(&store.arena_mutex)
-	if arena_err := virtual.arena_init_growing(arena); arena_err != .None {
-		panic("miraidb: cannot allocate the transaction arena")
+	if tx != nil {
+		arena := tx.arena
+		tx^ = {}
+		tx.arena = arena
+	} else {
+		// The heap, not the context's allocator: a pooled Tx may be begun on one
+		// thread and freed by another, or by store_close.
+		tx = new(Tx, runtime.heap_allocator())
+		if arena_err := virtual.arena_init_growing(&tx.arena); arena_err != .None {
+			panic("miraidb: cannot allocate the transaction arena")
+		}
 	}
+	tx.alloc = arena_allocator_owned(&tx.arena)
+	return tx
 }
 
-// tx_arena_give empties a transaction's arena and keeps it for the next one, or
-// releases it when the pool is full. Emptying frees every block but the first
-// and zeroes what the transaction used of it, so nothing of one transaction is
-// readable by the next.
+// tx_give empties a closed transaction's arena and keeps the Tx for the next
+// one, or releases both when the pool is full. Emptying frees every block but
+// the first and zeroes what the transaction used of it, so nothing of one
+// transaction is readable by the next.
 @(private)
-tx_arena_give :: proc(store: ^Store, arena: ^virtual.Arena) {
-	virtual.arena_free_all(arena)
+tx_give :: proc(store: ^Store, tx: ^Tx) {
+	virtual.arena_free_all(&tx.arena)
 	sync.mutex_lock(&store.arena_mutex)
-	if len(store.arenas) < TX_ARENA_POOL {
-		append(&store.arenas, arena^)
+	if len(store.spare_txs) < TX_POOL {
+		append(&store.spare_txs, tx)
 		sync.mutex_unlock(&store.arena_mutex)
-		arena^ = {}
 		return
 	}
 	sync.mutex_unlock(&store.arena_mutex)
-	virtual.arena_destroy(arena)
+	virtual.arena_destroy(&tx.arena)
+	free(tx, runtime.heap_allocator())
 }
 
 tx_begin_write :: proc(store: ^Store) -> ^Tx {
@@ -669,15 +681,13 @@ tx_begin_write :: proc(store: ^Store) -> ^Tx {
 // waits as the connection that called it.
 tx_begin_write_in :: proc(session: ^Session, may_refuse := false, waiter: ^Session = nil) -> ^Tx {
 	store := session.store
-	tx := new(Tx)
+	tx := tx_take(store)
 	tx.session = session
 	// A read-only store writes its TEMP tables: every write path asks
 	// tx_write_refused, which refuses any other table with the read error.
 	tx.temp_only = store.read_only
 	tx.store = store
 	tx.active = true
-	tx_arena_take(store, &tx.arena)
-	tx.alloc = arena_allocator_owned(&tx.arena)
 	tx.read_tables = make(map[string]bool)
 	tx.cte_tables = make(map[string]^Table)
 	tx.cursors = make(map[string]^Cursor)
@@ -743,13 +753,11 @@ tx_begin_read :: proc(store: ^Store) -> ^Tx {
 // tx_begin_read_in begins a read transaction in a connection's session.
 tx_begin_read_in :: proc(session: ^Session) -> ^Tx {
 	store := session.store
-	tx := new(Tx)
+	tx := tx_take(store)
 	tx.session = session
 	tx.store = store
 	tx.active = true
 	tx.read_only = true
-	tx_arena_take(store, &tx.arena)
-	tx.alloc = arena_allocator_owned(&tx.arena)
 	// A read's maps live in its arena, as everything it keeps does: they are
 	// made by bumping a pointer and go with the arena, where a statement made
 	// and freed five of them in the heap (A1.9).
@@ -893,7 +901,6 @@ tx_discard :: proc(tx: ^Tx) {
 	for table in tx.frozen_list do table_release(table)
 	delete(tx.frozen_list)
 	delete(tx.frozen)
-	tx_arena_give(tx.store, &tx.arena)
 	pinned := tx.pinned
 	pinned_seq := tx.pinned_seq
 	// How much row history stays is the store's retention, applied after each
@@ -907,7 +914,7 @@ tx_discard :: proc(tx: ^Tx) {
 		}
 	}
 	if tx.writer_held && !tx.keep_writer do sync.mutex_unlock(&store.writer)
-	free(tx)
+	tx_give(store, tx)
 	if pinned do store_unpin_read(store, pinned_seq)
 }
 

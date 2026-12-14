@@ -111,12 +111,14 @@ Store :: struct {
 	// listeners.
 	side:          sync.Recursive_Mutex,
 	tables:        map[string]^Table,
-	// arenas are transaction arenas a closed transaction handed back, emptied
-	// and ready. Opening an arena maps and commits fresh pages (VirtualAlloc on
-	// Windows), which was most of the cost of a small transaction: an empty write
-	// transaction took 14 us. arena_mutex guards the list, not the store, since
-	// readers open transactions concurrently.
-	arenas:        [dynamic]virtual.Arena,
+	// spare_txs are closed transactions handed back with their arenas emptied,
+	// ready for the next one. Opening an arena maps and commits fresh pages
+	// (VirtualAlloc on Windows), which was most of the cost of a small
+	// transaction: an empty write transaction took 14 us. Keeping the Tx with it
+	// saves its heap allocation too, ~110 ns of a ~490 ns empty commit (T10b).
+	// arena_mutex guards the list, not the store, since readers open
+	// transactions concurrently.
+	spare_txs:     [dynamic]^Tx,
 	arena_mutex:   sync.Mutex,
 	// expr_cache holds the parsed CHECK and per-row DEFAULT expressions, keyed by
 	// their text (store_expression).
@@ -685,8 +687,11 @@ store_close :: proc(store: ^Store) -> Error {
 	delete(store.listeners)
 	delete(store.pinned_reads)
 	delete(store.commit_times)
-	for &arena in store.arenas do virtual.arena_destroy(&arena)
-	delete(store.arenas)
+	for tx in store.spare_txs {
+		virtual.arena_destroy(&tx.arena)
+		free(tx, runtime.heap_allocator())
+	}
+	delete(store.spare_txs)
 	for text, entry in store.expr_cache {
 		delete(text)
 		query_destroy(&entry.query)
