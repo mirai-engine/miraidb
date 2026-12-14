@@ -317,7 +317,8 @@ Store :: struct {
 	mirror_kept:          [dynamic]Mirror_Kept,
 	// mirror_kept_lock guards mirror_kept: a rewrite rebuilds it while it
 	// holds the store's lock shared, which readers of sqlite_schema hold too,
-	// and they read freed or another table's text (CON-3).
+	// and they read freed or another table's text (CON-3). It guards
+	// mirror_rewrite_causes too, which PRAGMA stats reads.
 	mirror_kept_lock:     sync.RW_Mutex,
 	// mirror_kept_indexes counts the entries of mirror_kept that are an index
 	// the engine could not build, so a write to a table without one pays a
@@ -1193,11 +1194,14 @@ store_sqlite_mirror_rewrite :: proc(store: ^Store, cause: string) -> Error {
 	if store == nil || len(store.sqlite_mirror) == 0 do return ERROR_NONE
 	store.mirror_full_writes += 1
 	named := len(cause) > 0 ? cause : "unnamed"
+	// PRAGMA stats reads the causes from other connections (CON-3).
+	sync.rw_mutex_lock(&store.mirror_kept_lock)
 	if _, counted := store.mirror_rewrite_causes[named]; counted {
 		store.mirror_rewrite_causes[named] += 1
 	} else {
 		store.mirror_rewrite_causes[strings.clone(named)] = 1
 	}
+	sync.rw_mutex_unlock(&store.mirror_kept_lock)
 	mirror_destroy(store.mirror)
 	store.mirror = nil
 	image, _, _, image_err := sqlite_file_image(store)

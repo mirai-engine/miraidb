@@ -374,9 +374,13 @@ sql_exec_pragma :: proc(store: ^Store, body: string, locked: bool, tx: ^Tx = nil
 		if client_untrusted(store) do return {}, client_authority_refusal("PRAGMA page_size")
 		return pragma_page_size_set(store, tx, argument, session)
 	}
+	// This waits out a commit that holds the store's lock, and no more: a
+	// `defer` in the block let it go at the block's end. A read below that
+	// needs the lock takes it itself (pragma_page_size_read,
+	// pragma_durability_read); the others take a transaction (DE-47).
 	if !locked {
 		sync.shared_lock(&store.mutex)
-		defer sync.shared_unlock(&store.mutex)
+		sync.shared_unlock(&store.mutex)
 	}
 	switch name {
 	case "table_info", "table_xinfo":
@@ -556,7 +560,7 @@ sql_exec_pragma :: proc(store: ^Store, body: string, locked: bool, tx: ^Tx = nil
 	case "page_size":
 		// The engine is a log, not a page file; this is the page size its SQLite
 		// form uses: the file's, or the one a VACUUM set (pragma_page_size_set).
-		return pragma_single("page_size", value_int(i64(store_sqlite_page_size(store))), store.commit_seq), ERROR_NONE
+		return pragma_single("page_size", value_int(i64(pragma_page_size_read(store, locked))), store.commit_seq), ERROR_NONE
 	case "encoding":
 		return pragma_single("encoding", pragma_text("UTF-8"), store.commit_seq), ERROR_NONE
 	case "journal_mode":
@@ -591,7 +595,7 @@ sql_exec_pragma :: proc(store: ^Store, body: string, locked: bool, tx: ^Tx = nil
 		}
 		return pragma_single(
 			"synchronous",
-			value_int(pragma_sync_number(store.log.durability)),
+			value_int(pragma_sync_number(pragma_durability_read(store, locked))),
 			store.commit_seq,
 		), ERROR_NONE
 	case "cache_size":
@@ -605,7 +609,7 @@ sql_exec_pragma :: proc(store: ^Store, body: string, locked: bool, tx: ^Tx = nil
 		return pragma_single("mmap_size", value_int(0), store.commit_seq), ERROR_NONE
 	case "page_count":
 		bytes := store_log_bytes(store)
-		size := u64(store_sqlite_page_size(store))
+		size := u64(pragma_page_size_read(store, locked))
 		pages := (bytes + size - 1) / size
 		return pragma_single("page_count", value_int(i64(pages)), store.commit_seq), ERROR_NONE
 	case "freelist_count":
@@ -784,6 +788,24 @@ sql_exec_pragma :: proc(store: ^Store, body: string, locked: bool, tx: ^Tx = nil
 	return {}, errf(.Sql_Unsupported, "unknown pragma %s", name)
 }
 
+// pragma_page_size_read reads the header table under the store's lock: a
+// commit replaces that table, and a reader walked it unlocked (DE-47).
+@(private)
+pragma_page_size_read :: proc(store: ^Store, locked: bool) -> int {
+	if !locked do sync.shared_lock(&store.mutex)
+	defer if !locked do sync.shared_unlock(&store.mutex)
+	return store_sqlite_page_size(store)
+}
+
+// pragma_durability_read reads the level PRAGMA synchronous sets, which that
+// set writes under the store's lock (DE-47).
+@(private)
+pragma_durability_read :: proc(store: ^Store, locked: bool) -> Durability {
+	if !locked do sync.shared_lock(&store.mutex)
+	defer if !locked do sync.shared_unlock(&store.mutex)
+	return store.log.durability
+}
+
 // pragma_sync_level maps a PRAGMA synchronous word to the durability it means.
 pragma_sync_level :: proc(word: string) -> (Durability, bool) {
 	switch strings.to_lower(strings.trim_space(word), context.temp_allocator) {
@@ -871,11 +893,21 @@ pragma_stats :: proc(store: ^Store) -> Sql_Result {
 	// Why they re-encoded it, one row per cause, and the index entries commits
 	// patched in place.
 	append_counts(&rows, "mirror_index_patches", u64(store.mirror_index_patches))
-	causes := make([dynamic]string, 0, len(store.mirror_rewrite_causes), context.temp_allocator)
-	for cause in store.mirror_rewrite_causes do append(&causes, cause)
-	slice.sort(causes[:])
+	// A commit's rewrite counts its cause under the kept catalog's lock
+	// (CON-3); the names are copied, as a later cause grows the map.
+	Rewrite_Cause :: struct {
+		name:  string,
+		count: int,
+	}
+	causes := make([dynamic]Rewrite_Cause, 0, 8, context.temp_allocator)
+	sync.rw_mutex_shared_lock(&store.mirror_kept_lock)
+	for cause, count in store.mirror_rewrite_causes {
+		append(&causes, Rewrite_Cause{strings.clone(cause, context.temp_allocator), count})
+	}
+	sync.rw_mutex_shared_unlock(&store.mirror_kept_lock)
+	slice.sort_by(causes[:], proc(a, b: Rewrite_Cause) -> bool { return a.name < b.name })
 	for cause in causes {
-		append_counts(&rows, fmt.tprintf("mirror_rewrite:%s", cause), u64(store.mirror_rewrite_causes[cause]))
+		append_counts(&rows, fmt.tprintf("mirror_rewrite:%s", cause.name), u64(cause.count))
 	}
 	bound: u64 = 1
 	for bucket in 0 ..< LATENCY_BUCKETS {

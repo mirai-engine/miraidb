@@ -316,3 +316,55 @@ test_queries_plan_while_analyze_replaces_the_statistics :: proc(t: ^testing.T) {
 	testing.expect(t, sync.atomic_load(&state.reads) > 0, "the readers read")
 	testing.expect_value(t, sync.atomic_load(&state.errors), i32(0))
 }
+
+@(private = "file")
+Pragma_Readers :: struct {
+	store:  ^db.Store,
+	stop:   i32,
+	reads:  i32,
+	wrong:  i32,
+}
+
+// PRAGMA page_size, page_count and synchronous read the header table and the
+// log's level while a writer changes the header: they read under the store's
+// lock, which a `defer` inside an `if` used to let go before the read (DE-47).
+@(test)
+test_pragma_reads_while_the_header_changes :: proc(t: ^testing.T) {
+	context = locks_shared_context()
+	store, err := db.store_open("", {persistent = false})
+	if !testing.expectf(t, db.error_ok(err), "open: %s", err.message) do return
+	defer db.store_close(store)
+	run_done(t, store, "CREATE TABLE t (a INTEGER PRIMARY KEY)")
+	state := Pragma_Readers{store = store}
+	readers: [3]^thread.Thread
+	for &reader in readers {
+		reader = thread.create_and_start_with_data(&state, proc(data: rawptr) {
+			state := (^Pragma_Readers)(data)
+			context = db.oom_context()
+			for sync.atomic_load(&state.stop) == 0 {
+				for sql in ([]string{"PRAGMA page_size", "PRAGMA page_count", "PRAGMA synchronous"}) {
+					result, err := db.sql_execute(state.store, sql)
+					ok := db.error_ok(err) && len(result.rows) == 1 && len(result.rows[0]) == 1 && result.rows[0][0].kind == .Int
+					if ok && sql == "PRAGMA page_size" do ok = result.rows[0][0].i == 4096
+					if !ok do sync.atomic_add(&state.wrong, 1)
+					db.sql_result_destroy(&result)
+					db.error_free(&err)
+				}
+				sync.atomic_add(&state.reads, 1)
+			}
+		})
+	}
+	deadline := time.tick_add(time.tick_now(), time.Second)
+	for n := 0; time.tick_diff(time.tick_now(), deadline) > 0; n += 1 {
+		run_done(t, store, fmt.tprintf("PRAGMA user_version = %d", n))
+		run_done(t, store, n % 2 == 0 ? "PRAGMA synchronous = FULL" : "PRAGMA synchronous = NORMAL")
+	}
+	sync.atomic_store(&state.stop, 1)
+	for reader in readers {
+		thread.join(reader)
+		thread.destroy(reader)
+	}
+	testing.expect(t, sync.atomic_load(&state.reads) > 0, "the readers read")
+	testing.expect_value(t, sync.atomic_load(&state.wrong), i32(0))
+}
+
