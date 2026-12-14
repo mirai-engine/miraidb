@@ -131,6 +131,19 @@ def build_gates(args: argparse.Namespace) -> list[Gate]:
     gates.append(
         Gate("differential vs sqlite3", [sys.executable, "scripts/differential.py", "--bin", cli])
     )
+    # Fuzzing with a fixed seed and a time budget (AUDIT-14 Q6, DE-40): random
+    # SQL through the CLI, damaged native files (log, snapshot, pages) opened
+    # by the CLI, and damaged PostgreSQL message streams against the server.
+    # Each may refuse what it is given; none may crash, hang or panic.
+    gates.append(
+        Gate("SQL fuzz", [sys.executable, "scripts/fuzz.py", "--bin", cli, "--statements", "3000", "--seconds", "60"])
+    )
+    gates.append(
+        Gate("native file fuzz", [sys.executable, "scripts/file_fuzz.py", "--bin", cli, "--cases", "300", "--seconds", "90"])
+    )
+    gates.append(
+        Gate("PostgreSQL wire fuzz", [sys.executable, "scripts/pg_fuzz.py", "--cli", cli, "--cases", "250", "--seconds", "90"])
+    )
     # The compatibility matrix is a table this runs: a claim in docs/sqlite.md that
     # stops being true fails here, which is what keeps the document honest (D26).
     gates.append(
