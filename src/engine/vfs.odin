@@ -163,8 +163,19 @@ vfs_os_rename :: proc(vfs: ^Vfs, from, to: string) -> Error {
 	return ERROR_NONE
 }
 
+// vfs_os_dir_watch names a directory and vfs_os_dir_watch_syncs counts, per
+// thread, the syncs the OS backend was asked for it, including on Windows
+// where the sync itself is nothing: a test reads it to see that creating a
+// database makes its name durable in its parent (DE-48), which no file a test
+// can look at shows.
+@(thread_local)
+vfs_os_dir_watch: string
+@(thread_local)
+vfs_os_dir_watch_syncs: int
+
 @(private)
 vfs_os_sync_dir :: proc(vfs: ^Vfs, path: string) -> Error {
+	if len(vfs_os_dir_watch) > 0 && path == vfs_os_dir_watch do vfs_os_dir_watch_syncs += 1
 	// Windows has no directory fsync: NTFS journals its metadata, and SQLite's
 	// own Windows VFS does not sync a directory either.
 	when ODIN_OS == .Windows {
