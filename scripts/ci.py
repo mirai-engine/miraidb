@@ -281,6 +281,12 @@ def build_gates(args: argparse.Namespace) -> list[Gate]:
             gates.append(
                 Gate("LISTEN/NOTIFY over the wire", [args.windows_python, "scripts/pg_notify_smoke.py"])
             )
+            # How much of PostgreSQL's surface the wire answers (D39): the
+            # counts docs/backlog.md states must be the counts measured, so a
+            # regression fails and so does a gain nobody wrote down.
+            gates.append(
+                Gate("PostgreSQL surface", [args.windows_python, "scripts/pg_gaps.py", "--check"])
+            )
         else:
             print(f"ci: no Windows Python at {args.windows_python}; skipping the DLL smokes")
     if args.list or (args.linux_odin and sys.platform.startswith("linux")):

@@ -147,7 +147,7 @@ the gaps are named rather than left to be discovered.
 ### Tooling
 
 - `python3 scripts/ci.py` runs every gate in one command and reports each one;
-  it is what "green" means. 55 gates (`--list` prints them): the suite (also under
+  it is what "green" means. 56 gates (`--list` prints them): the suite (also under
   AddressSanitizer), the corpus, the fuzzers (SQL, damaged native files,
   damaged PostgreSQL streams), the smokes, CPython's own sqlite3 tests on the
   facade, the SQLite face against SQLite statement by statement, the
