@@ -144,7 +144,9 @@ subscription kept receiving the rows a revoked grant no longer allowed
   (`max_rows_per_query`, `--row-quota` on the CLI) has no server flag yet.
 - **Memory.** Expression depth is bounded (100 levels, refused by the parser and
   the evaluator), and so are nested SELECTs (20), compound terms (500) and the
-  nesting of a stored value (64); and an allocation the system refuses fails its statement with
+  nesting of a stored value (64). SQLite's own limits hold with its messages:
+  2000 columns in a table, an index, a result set and a SET list, 2000 terms
+  in an ORDER BY or a GROUP BY, 32766 parameters; and an allocation the system refuses fails its statement with
   `out of memory` instead of ending the process (backlog D23): a 4 MiB ballast
   carries the statement to its next checkpoint. The temporary allocator and a
   few registries are outside that guard.

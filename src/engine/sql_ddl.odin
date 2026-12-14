@@ -128,6 +128,9 @@ sql_exec_alter_table :: proc(tx: ^Tx, stmt: Alter_Table_Stmt) -> (Sql_Result, Er
 			)
 		}
 	}
+	if len(table.schema.columns) >= SQL_MAX_COLUMN {
+		return {}, errf(.Sql_Syntax, "too many columns on %s", stmt.table)
+	}
 	columns := make([]Column, len(table.schema.columns) + 1, tx.alloc)
 	copy(columns, table.schema.columns)
 	columns[len(columns) - 1] = stmt.column

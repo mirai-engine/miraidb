@@ -110,10 +110,20 @@ sql_parse :: proc(source: string) -> (Query, Error) {
 // SQLITE_MAX_VARIABLE_NUMBER.
 SQL_MAX_PARAMETER :: 32766
 
+// SQL_MAX_COLUMN is SQLite's default SQLITE_MAX_COLUMN: the most columns a
+// table, an index, a result set or a SET list has, and the most terms an
+// ORDER BY or a GROUP BY has (DE-32). A CREATE TABLE with 20 000 columns took
+// seconds before it was refused.
+SQL_MAX_COLUMN :: 2000
+
 // p_param_slot records that the statement binds parameter `index` (0-based),
 // under `name` when it has one, and grows the count to cover it.
 @(private)
 p_param_slot :: proc(p: ^Parser, index: int, name: string) {
+	if index >= SQL_MAX_PARAMETER {
+		p_fail(p, .Sql_Syntax, "too many SQL variables")
+		return
+	}
 	for len(p.param_names) <= index do append(&p.param_names, "")
 	if len(name) > 0 do p.param_names[index] = strings.clone(name, p.alloc)
 	if index + 1 > p.param_count do p.param_count = index + 1
@@ -781,7 +791,13 @@ parse_group_by :: proc(p: ^Parser, select: ^Select_Stmt) {
 	current := make([dynamic][dynamic]int, 0, 8, p.alloc)
 	append(&current, make([dynamic]int, 0, 4, p.alloc))
 	grouping := false
+	terms := 0
 	for {
+		terms += 1
+		if terms > SQL_MAX_COLUMN {
+			p_fail(p, .Sql_Syntax, "too many terms in GROUP BY clause")
+			return
+		}
 		if p_is_keyword(p, "rollup") || p_is_keyword(p, "cube") {
 			grouping = true
 			cube := p_is_keyword(p, "cube")
@@ -1054,6 +1070,10 @@ parse_select :: proc(p: ^Parser, term := false) -> Statement {
 		}
 		append(&projections, item)
 		if !p_match_punct(p, ",") do break
+		if len(projections) >= SQL_MAX_COLUMN {
+			p_fail(p, .Sql_Syntax, "too many columns in result set")
+			break
+		}
 	}
 	select.projections = projections[:]
 	// FROM is optional: without it the projections evaluate once, as in
@@ -1822,6 +1842,10 @@ parse_update :: proc(p: ^Parser) -> Statement {
 		assignment.value = parse_expression(p)
 		append(&assignments, assignment)
 		if !p_match_punct(p, ",") do break
+		if len(assignments) >= SQL_MAX_COLUMN {
+			p_fail(p, .Sql_Syntax, "too many columns in set list")
+			break
+		}
 	}
 	update.assignments = assignments[:]
 	if p_match_keyword(p, "from") {
@@ -2729,6 +2753,7 @@ parse_create_table :: proc(p: ^Parser, ephemeral: bool, event: bool) -> Statemen
 		append(&columns, column)
 		if !p_match_punct(p, ",") do break
 	}
+	if len(columns) > SQL_MAX_COLUMN do p_fail(p, .Sql_Syntax, "too many columns on %s", stmt.name)
 	stmt.constraints = constraints[:]
 	p_expect_punct(p, ")")
 	stmt.columns = columns[:]
@@ -2880,6 +2905,10 @@ parse_create_index :: proc(p: ^Parser, unique: bool) -> Statement {
 		// every ORDER BY is applied by the executor or matched to the walk.
 		if !p_match_keyword(p, "asc") do p_match_keyword(p, "desc")
 		if !p_match_punct(p, ",") do break
+		if len(columns) >= SQL_MAX_COLUMN {
+			p_fail(p, .Sql_Syntax, "too many columns in index")
+			break
+		}
 	}
 	p_expect_punct(p, ")")
 	stmt.columns = columns[:]
@@ -3935,6 +3964,10 @@ parse_order_items :: proc(p: ^Parser) -> []Order_Item {
 		item.nulls = parse_nulls_order(p)
 		append(&items, item)
 		if !p_match_punct(p, ",") do break
+		if len(items) >= SQL_MAX_COLUMN {
+			p_fail(p, .Sql_Syntax, "too many terms in ORDER BY clause")
+			break
+		}
 	}
 	return items[:]
 }

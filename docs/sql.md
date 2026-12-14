@@ -58,7 +58,7 @@ outer join left it NULL, the right side's.
 
 Placeholders are SQLite's: `?` takes one past the largest number used so far
 (so a run of them is numbered left to right), `?NNN` binds the n-th value and
-may repeat (1 to 32766), and `:name`, `@name` and `$name` take the next number
+may repeat (1 to 32766, and at most 32766 in all: `too many SQL variables`), and `:name`, `@name` and `$name` take the next number
 the first time a name appears and the same number every time after. `$1`, `$2`,
 … are PostgreSQL's numbered form. Pass the values by position to
 `sql_execute_params` / `sql_execute_in_tx_params`; the plain entry points reject
