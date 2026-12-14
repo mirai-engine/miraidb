@@ -89,8 +89,12 @@ test_a_table_that_references_itself_loads_in_linear_time :: proc(t: ^testing.T) 
 	took := time.tick_since(started)
 	testing.expect_value(t, scalar(t, store, "SELECT count(*) FROM node").i, 20000)
 	testing.expect_value(t, scalar(t, store, "SELECT count(*) FROM tag").i, 20000)
-	// Quadratic, these took minutes; by key, well under a second each.
-	testing.expectf(t, took < 10 * time.Second, "loading took %v", took)
+	// Quadratic, these took minutes (62 s in all); by key, well under a second
+	// each. A build with AddressSanitizer runs several times slower and took
+	// 10.05 s beside the rest of the suite, so it gets 30 s: still far under the
+	// quadratic time, which it multiplies too.
+	limit := 30 * time.Second when .Address in ODIN_SANITIZER_FLAGS else 10 * time.Second
+	testing.expectf(t, took < limit, "loading took %v", took)
 	// A missing parent is still refused, by either path.
 	testing.expect(t, !db.error_ok(run_error(t, store, "INSERT INTO node VALUES (30000, 29999)")))
 	testing.expect(t, !db.error_ok(run_error(t, store, "INSERT INTO tag VALUES ('x', 'nope')")))
