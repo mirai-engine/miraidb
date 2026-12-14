@@ -47,6 +47,21 @@ def module_binary() -> str:
     return sys.modules["_sqlite3"].__file__
 
 
+def reference_library() -> str:
+    """SQLite's library of the release the facade answers as (3.54.1, the
+    source tree sqlite_shell.py builds from), built once into bin/shell_compare.
+    The sqlite3 module Python ships links an older SQLite (3.45), whose answers
+    differ where SQLite changed since: 24:00, a fraction past .999 and when a
+    failed statement is taken back (DE-106). A gate that compares with SQLite
+    stages this one instead."""
+    import sqlite_shell
+    source = sqlite_shell.default_source()
+    missing = sqlite_shell.missing_tools(source)
+    if missing:
+        raise SystemExit(f"no reference SQLite to compare with: missing {', '.join(missing)}")
+    return sqlite_shell.build_reference(source)[1]
+
+
 def stage(facade: str, directory: str) -> None:
     binary = module_binary()
     shutil.copy(binary, directory)

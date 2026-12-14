@@ -40,7 +40,7 @@ from contextlib import closing
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-from python_sqlite3 import stage  # noqa: E402
+from python_sqlite3 import reference_library, stage  # noqa: E402
 from sqlite_processes import Side, facade_libversion  # noqa: E402
 
 # The run CI makes, and what its commits cost the file (2026-11-28, A4.1):
@@ -226,15 +226,19 @@ def run_seed(args: argparse.Namespace, seed: int, costs: dict[str, int]) -> list
     Adds what the seed's commits cost the facade's file to `costs`."""
     staged = tempfile.mkdtemp(prefix="mirror_fuzz_")
     reference_dir = tempfile.mkdtemp(prefix="mirror_fuzz_sqlite_")
+    reference_lib = tempfile.mkdtemp(prefix="mirror_fuzz_ref_")
     failures: list[str] = []
     try:
         stage(os.path.abspath(args.facade), staged)
+        # The SQLite side is the release the facade answers as, not the older
+        # one Python ships (DE-106).
+        stage(args.reference, reference_lib)
         ours = os.path.join(staged, "ours.sqlite")
         # Not in the staged directory: a process started there loads the
         # facade as its SQLite (Windows searches the working directory).
         theirs = os.path.join(reference_dir, "theirs.sqlite")
         facade = Side("facade", ours, staged)
-        sqlite = Side("sqlite", theirs, None)
+        sqlite = Side("sqlite", theirs, reference_lib)
         if facade.version != facade_libversion(args.facade):
             print(f"mirror fuzz: the facade side loaded SQLite {facade.version}, not the facade")
             return None
@@ -278,6 +282,7 @@ def run_seed(args: argparse.Namespace, seed: int, costs: dict[str, int]) -> list
     finally:
         shutil.rmtree(staged, ignore_errors=True)
         shutil.rmtree(reference_dir, ignore_errors=True)
+        shutil.rmtree(reference_lib, ignore_errors=True)
     return failures
 
 
@@ -289,6 +294,7 @@ def main() -> int:
     parser.add_argument("--statements", type=int, default=600)
     parser.add_argument("--chunk", type=int, default=40)
     args = parser.parse_args()
+    args.reference = reference_library()
     if not os.path.isfile(args.facade):
         print(f"mirror fuzz: no facade at {args.facade}")
         return 2

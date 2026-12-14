@@ -302,9 +302,9 @@ test_reindex_and_index_hints :: proc(t: ^testing.T) {
 
 // The end of a day and the last millisecond, as SQLite 3.54 answers them: 24:00
 // is midnight of the next day, and a fraction past .999 is cut to .999, not
-// rounded up to the next second (date.c, parseHhMmSs). The SQLite Python links
-// (3.45) answered 24:00:00 and 01.000, so `scripts/sqlite_face.py` cannot hold
-// these; the values here are 3.54.1's shell's (DE-83).
+// rounded up to the next second (date.c, parseHhMmSs). The SQLite Python ships
+// (3.45) answers 24:00:00 and 01.000; the values here are 3.54.1's, which
+// `scripts/sqlite_face.py` also compares with since DE-106 (DE-83).
 @(test)
 test_times_at_the_end_of_a_day_answer_as_sqlite_3_54 :: proc(t: ^testing.T) {
 	store, err := db.store_open("", {persistent = false})

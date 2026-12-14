@@ -5,8 +5,10 @@
 keeps some answers of its own on purpose. A database opened from a SQLite file
 answers with SQLite's rules instead, and this gate holds it to them: each block
 of `BLOCKS` runs on a fresh file through Python's sqlite3 module twice, once
-linked against SQLite and once against the facade (staged as
-`python_sqlite3.py` stages it). Every statement opens the file again, so what
+linked against SQLite and once against the facade (both staged as
+`python_sqlite3.py` stages a library). The SQLite is the release the facade
+answers as, built from its source tree (`reference_library`), not the older
+one Python ships (DE-106). Every statement opens the file again, so what
 the facade wrote is what the next statement reads.
 
 Each statement must give the same rows, with the same types, or be refused by
@@ -26,7 +28,7 @@ import subprocess
 import sys
 import tempfile
 
-from python_sqlite3 import stage
+from python_sqlite3 import reference_library, stage
 
 BLOCKS: list[list[str]] = [
     # What already answered as SQLite does when the gate came: each storage
@@ -252,12 +254,13 @@ BLOCKS: list[list[str]] = [
     # Small functions as SQLite answers them (DE-83): date() and time() with no
     # argument are now, like() with an escape, a JSON path without its $, and
     # a compound whose leftmost term reads a subquery's column, which has a
-    # collation (BINARY) a later COLLATE does not override. 24:00 and %f near a
-    # whole second changed after the SQLite Python links (3.45): the Odin test
-    # test_times_at_the_end_of_a_day_answer_as_sqlite_3_54 holds 3.54's answer.
+    # collation (BINARY) a later COLLATE does not override; 24:00 is midnight
+    # of the next day and a fraction past .999 is cut, as 3.54 answers.
     [
         "SELECT date() = date('now'), time() = time('now') OR time() > time('now', '-2 seconds'), datetime() IS NOT NULL",
         "SELECT like('a!%', 'a%', '!'), like('a!%', 'ab', '!'), like('%', 'x', '!')",
+        "SELECT time('24:00'), datetime('2024-01-31 24:00:00'), time('23:59:60')",
+        "SELECT strftime('%f', '2024-01-01 00:00:00.9999'), strftime('%S.%f', '2024-01-01 00:00:59.9999')",
         "SELECT json_extract('{\"a\":1}', 'a'), json_extract('{\"a\":1}', '$.a')",
         "SELECT x FROM (SELECT 'a' AS x UNION ALL SELECT 'B') INTERSECT SELECT 'A' COLLATE NOCASE UNION ALL SELECT 'b' ORDER BY 1",
         "SELECT 'a' COLLATE NOCASE INTERSECT SELECT 'A'",
@@ -380,10 +383,12 @@ print(json.dumps(out))
 '''
 
 
-def run_blocks(directory: str, library_directory: str | None) -> list:
+def run_blocks(directory: str, library_directory: str | None, side: str) -> list:
     blocks = os.path.join(directory, "blocks.json")
     runner = os.path.join(directory, "runner.py")
-    work = os.path.join(directory, "facade" if library_directory else "sqlite")
+    # Each side its own files: the two used one directory once both staged a
+    # library, and the second found the first one's tables.
+    work = os.path.join(directory, side)
     os.makedirs(work, exist_ok=True)
     env = dict(os.environ, PYTHONIOENCODING="utf-8")
     if library_directory:
@@ -395,7 +400,7 @@ def run_blocks(directory: str, library_directory: str | None) -> list:
         capture_output=True, text=True, encoding="utf-8", timeout=600,
     )
     if done.returncode != 0:
-        raise RuntimeError(f"{'facade' if library_directory else 'sqlite'} runner exited with {done.returncode}: {done.stderr[-500:]}")
+        raise RuntimeError(f"{side} runner exited with {done.returncode}: {done.stderr[-500:]}")
     return json.loads(done.stdout)
 
 
@@ -429,14 +434,17 @@ def main() -> int:
         library = os.path.join(directory, "lib")
         os.makedirs(library)
         stage(os.path.abspath(facade), library)
+        reference = os.path.join(directory, "reference")
+        os.makedirs(reference)
+        stage(reference_library(), reference)
         # A last block, not compared, names the library each side loaded: the
         # gate passed when both sides were SQLite itself (AUDIT-16 QA-3).
         with open(os.path.join(directory, "blocks.json"), "w", encoding="utf-8") as handle:
             json.dump(BLOCKS + [["SELECT sqlite_source_id()"]], handle)
         with open(os.path.join(directory, "runner.py"), "w", encoding="utf-8") as handle:
             handle.write(RUNNER)
-        theirs = run_blocks(directory, None)
-        mine = run_blocks(directory, library)
+        theirs = run_blocks(directory, reference, "sqlite")
+        mine = run_blocks(directory, library, "facade")
     failures: list[str] = []
     if len(theirs) != len(BLOCKS) + 1 or len(mine) != len(BLOCKS) + 1 or theirs[-1] == mine[-1]:
         print(f"sqlite face: the facade side did not load the facade ({json.dumps(mine[-1:])})")
