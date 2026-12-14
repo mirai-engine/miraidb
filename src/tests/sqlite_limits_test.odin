@@ -54,3 +54,21 @@ test_statements_past_sqlites_limits_are_refused_with_its_messages :: proc(t: ^te
 	testing.expectf(t, strings.contains(failure.message, "too many columns on widest"), "ADD COLUMN: %s", failure.message)
 }
 
+// NOCASE lowers the ASCII letters and nothing else, as SQLite does (DE-44):
+// 'É' and 'é' are two keys of a UNIQUE NOCASE column.
+@(test)
+test_nocase_folds_ascii_letters_only :: proc(t: ^testing.T) {
+	store, err := db.store_open("", {persistent = false})
+	if !testing.expectf(t, err.kind == .None, "open: %s", err.message) do return
+	defer db.store_close(store)
+	testing.expect_value(t, scalar(t, store, "SELECT 'É' = 'é' COLLATE NOCASE").i, 0)
+	testing.expect_value(t, scalar(t, store, "SELECT 'ÄbC' = 'Äbc' COLLATE NOCASE").i, 1)
+	run_done(t, store, "CREATE TABLE u (n TEXT COLLATE NOCASE UNIQUE)")
+	run_done(t, store, "INSERT INTO u VALUES ('É'), ('é'), ('a')")
+	testing.expect(t, !db.error_ok(run_error(t, store, "INSERT INTO u VALUES ('A')")), "'A' and 'a' are one NOCASE key")
+	testing.expect_value(t, scalar(t, store, "SELECT count(*) FROM u WHERE n = 'É'").i, 1)
+	testing.expect_value(t, scalar(t, store, "SELECT count(DISTINCT n) FROM u").i, 3)
+	// Sorted by bytes after lowering A to Z: 'a', then 'É' (C3 89), then 'é' (C3 A9).
+	testing.expect_value(t, scalar(t, store, "SELECT group_concat(n, '') FROM (SELECT n FROM u ORDER BY n)").s, "aÉé")
+}
+

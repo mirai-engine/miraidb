@@ -214,6 +214,18 @@ BLOCKS: list[list[str]] = [
         "SELECT b FROM v WHERE b = 'ABC'",
         "WITH c AS (SELECT b FROM ro) SELECT b FROM c WHERE b = 'aBc'",
     ],
+    # NOCASE lowers ASCII letters only, in comparisons, keys, sorting and
+    # grouping, as SQLite does (DE-44).
+    [
+        "CREATE TABLE u(n TEXT COLLATE NOCASE UNIQUE)",
+        "INSERT INTO u VALUES ('É'), ('é'), ('Ä'), ('a'), ('B'), ('z')",
+        "SELECT 'É' = 'é' COLLATE NOCASE, 'A' = 'a' COLLATE NOCASE, 'ÄB' = 'Äb' COLLATE NOCASE",
+        "SELECT n FROM u ORDER BY n",
+        "SELECT n FROM u WHERE n = 'É'",
+        "SELECT count(*) FROM u WHERE n > 'Z'",
+        "SELECT count(DISTINCT n COLLATE NOCASE) FROM (SELECT 'É' AS n UNION ALL SELECT 'é')",
+        "SELECT n COLLATE NOCASE, count(*) FROM (SELECT n FROM u UNION ALL SELECT 'É') GROUP BY 1 ORDER BY 1",
+    ],
     # min() and max() compare under their argument's collation (S-13).
     [
         "CREATE TABLE c(n TEXT COLLATE NOCASE, b TEXT)",

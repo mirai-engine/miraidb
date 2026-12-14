@@ -363,6 +363,9 @@ generated column cannot be written directly (an `INSERT` that names it or an
 attach a collation of its own: comparisons, `ORDER BY`, unique keys and index
 probes all fold the text the same way, so `name TEXT COLLATE NOCASE UNIQUE`
 rejects `ALICE` beside `Alice` and `WHERE name = 'ALICE'` still uses the index.
+NOCASE folds the ASCII letters only, as SQLite's does: `'É' = 'é' COLLATE
+NOCASE` is false. An index file written before that rule (index format 2) is
+rebuilt from the log the first time the database opens.
 
 A program can also register a comparison of its own (`store_register_collation` in
 the engine, `miraidb_create_collation` from C) and name it the same way:
@@ -378,7 +381,7 @@ as it is in SQLite, instead of quietly comparing bytes.
 
 A host comparison has no **folded form**: two texts can compare equal and still
 differ byte for byte, and this engine orders, groups and indexes by a key it folds
-from the text (`NOCASE` lowercases it, `RTRIM` trims it). So `ORDER BY`, `GROUP BY`,
+from the text (`NOCASE` lowers its ASCII letters, `RTRIM` trims it). So `ORDER BY`, `GROUP BY`,
 `DISTINCT`, a window's `PARTITION BY`/`ORDER BY`, an index and a column declaration
 all refuse a host collation with `collation x cannot order, group or key`, naming
 the reason. Refusing beats answering in the wrong order: `ORDER BY name COLLATE

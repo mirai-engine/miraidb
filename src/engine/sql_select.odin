@@ -1890,7 +1890,7 @@ order_key_append :: proc(w: ^Byte_Writer, value: Value, item: Order_Item) {
 collate_ordered_value :: proc(v: Value, collation: string) -> Value {
 	if v.kind != .String do return v
 	if strings.equal_fold(collation, "nocase") {
-		return value_string(strings.to_lower(v.s, context.temp_allocator))
+		return value_string(nocase_fold(v.s))
 	}
 	if strings.equal_fold(collation, "rtrim") {
 		return value_string(strings.trim_right(v.s, " "))

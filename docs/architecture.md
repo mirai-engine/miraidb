@@ -504,8 +504,9 @@ what its operands give it (`Compare_Link`, A1.8e): the collation decided
 side's affinity. Both come from an explicit COLLATE and from the declared type
 and collation of a column of the query's own sources. The run uses that link
 only while the column links it was made from still hold (`compare_bound`), and
-otherwise works them out by name. NOCASE compares the lowered characters one by
-one (`nocase_compare`) instead of making two lowered copies per comparison. The
+otherwise works them out by name. NOCASE lowers the ASCII letters A to Z and
+keeps every other byte, as SQLite does, comparing byte by byte
+(`nocase_compare`) instead of making two folded copies per comparison. The
 collation registry is part of the catalog, as the function registry is. Two
 integers compare without looking at either, since neither a collation nor an
 affinity applies to them. An operator is evaluated in its own frame

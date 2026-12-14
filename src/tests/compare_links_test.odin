@@ -78,8 +78,10 @@ test_a_kept_comparison_follows_the_collations_registered :: proc(t: ^testing.T) 
 	testing.expect(t, !db.error_ok(run_error(t, store, query)), "backwards is gone")
 }
 
-// NOCASE without the lowered copies orders every pair of texts as the lowered
-// copies do, invalid UTF-8 and characters outside ASCII included.
+// NOCASE without the folded copies orders every pair of texts as the folded
+// copies do (the key an index stores, nocase_fold): ASCII letters lowered and
+// every other byte kept, invalid UTF-8 and characters outside ASCII included
+// (DE-44).
 @(test)
 test_nocase_without_copies_orders_as_the_lowered_texts :: proc(t: ^testing.T) {
 	pieces := []string{"a", "A", "z", "Z", "é", "É", "ñ", "Ñ", "ß", "İ", "ı", "Σ", "σ", "ς", "\xff", "\xc3", " ", "0", "~", "日", "Ǆ", "ǅ", "ǆ", "\xe2\x82"}
@@ -93,7 +95,7 @@ test_nocase_without_copies_orders_as_the_lowered_texts :: proc(t: ^testing.T) {
 	sign :: proc(x: int) -> int {return x < 0 ? -1 : x > 0 ? 1 : 0}
 	for _ in 0 ..< 20000 {
 		a, b := make_text(pieces), make_text(pieces)
-		lowered := db.text_compare(strings.to_lower(a, context.temp_allocator), strings.to_lower(b, context.temp_allocator))
+		lowered := db.text_compare(db.nocase_fold(a), db.nocase_fold(b))
 		folded := db.nocase_compare(a, b)
 		if !testing.expectf(t, sign(lowered) == sign(folded), "%q vs %q: lowered %d, folded %d", a, b, lowered, folded) do return
 	}

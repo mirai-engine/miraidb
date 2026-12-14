@@ -25,7 +25,9 @@ import "core:strings"
 
 INDEX_PAGE_MAGIC :: u32(0x4D52_5049) // "MRPI"
 // 2: an integer and a real share one key space (write_key_number).
-INDEX_PAGE_VERSION :: u32(2)
+// 3: a NOCASE key lowers ASCII letters only (DE-44); a file at 2 is rebuilt
+// from the log, as any index file that does not open is.
+INDEX_PAGE_VERSION :: u32(3)
 
 // INDEX_PAGE_MAX_KEY bounds one key so a cell always fits a page. A row whose
 // index key is longer is refused by the insert, with a message that names the

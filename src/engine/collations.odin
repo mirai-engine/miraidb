@@ -2,12 +2,10 @@ package engine
 
 import "core:slice"
 import "core:strings"
-import "core:unicode"
-import "core:unicode/utf8"
 
 // A collation decides when two texts are equal and which one comes first. Three
 // are built in and they are the ones the engine can *fold*: BINARY compares bytes,
-// NOCASE lowercases both sides, RTRIM drops trailing spaces, and every one of them
+// NOCASE lowers the ASCII letters of both sides, RTRIM drops trailing spaces, and every one of them
 // turns the comparison into a byte comparison of the folded text. That folding is
 // what lets an index key, an `ORDER BY` key and a `GROUP BY` key order the way the
 // comparison does.
@@ -475,32 +473,40 @@ collation_ref_compare :: proc(ref: ^Collation_Ref, a, b: string) -> int {
 	return text_compare(a, b)
 }
 
-// nocase_compare orders two texts as NOCASE does, the texts lowered and then
-// compared as bytes (collation_compare), without making the lowered copies: a
-// lowered character's UTF-8 orders as its code point, so comparing the lowered
-// characters one by one is comparing the lowered texts.
+// nocase_compare orders two texts as SQLite's NOCASE does: the ASCII letters
+// A to Z lowered, every other byte compared as it is (DE-44). 'É' and 'é' are
+// two texts under NOCASE, as in SQLite.
 nocase_compare :: proc(a, b: string) -> int {
-	i, j := 0, 0
-	for i < len(a) && j < len(b) {
-		x, y := a[i], b[j]
-		if x < 0x80 && y < 0x80 {
-			if x >= 'A' && x <= 'Z' do x += 'a' - 'A'
-			if y >= 'A' && y <= 'Z' do y += 'a' - 'A'
-			if x != y do return x < y ? -1 : 1
-			i += 1
-			j += 1
-			continue
-		}
-		r, rw := utf8.decode_rune_in_string(a[i:])
-		s, sw := utf8.decode_rune_in_string(b[j:])
-		r, s = unicode.to_lower(r), unicode.to_lower(s)
-		if r != s do return r < s ? -1 : 1
-		i += rw
-		j += sw
+	n := min(len(a), len(b))
+	for i in 0 ..< n {
+		x, y := a[i], b[i]
+		if x >= 'A' && x <= 'Z' do x += 'a' - 'A'
+		if y >= 'A' && y <= 'Z' do y += 'a' - 'A'
+		if x != y do return x < y ? -1 : 1
 	}
-	if i < len(a) do return 1
-	if j < len(b) do return -1
+	if len(a) > n do return 1
+	if len(b) > n do return -1
 	return 0
+}
+
+// nocase_fold is the key NOCASE orders and groups by: the text with its ASCII
+// letters lowered, the rest kept (nocase_compare).
+nocase_fold :: proc(text: string, allocator := context.temp_allocator) -> string {
+	upper := false
+	for i in 0 ..< len(text) {
+		if text[i] >= 'A' && text[i] <= 'Z' {
+			upper = true
+			break
+		}
+	}
+	if !upper do return text
+	out := make([]u8, len(text), allocator)
+	for i in 0 ..< len(text) {
+		c := text[i]
+		if c >= 'A' && c <= 'Z' do c += 'a' - 'A'
+		out[i] = c
+	}
+	return string(out)
 }
 
 // Collation_Operand is what one operand of a comparison brings to the choice
