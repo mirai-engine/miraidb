@@ -3,6 +3,7 @@ package tests
 import "core:fmt"
 import "core:strings"
 import "core:testing"
+import "core:time"
 
 import db "../engine"
 
@@ -72,3 +73,47 @@ test_nocase_folds_ascii_letters_only :: proc(t: ^testing.T) {
 	testing.expect_value(t, scalar(t, store, "SELECT group_concat(n, '') FROM (SELECT n FROM u ORDER BY n)").s, "aÉé")
 }
 
+// A row whose foreign key names a row of its own table looks its parent up
+// by key, not by reading the table: loading a chain was quadratic (DE-32).
+@(test)
+test_a_table_that_references_itself_loads_in_linear_time :: proc(t: ^testing.T) {
+	store, err := db.store_open("", {persistent = false})
+	if !testing.expectf(t, err.kind == .None, "open: %s", err.message) do return
+	defer db.store_close(store)
+	run_done(t, store, "PRAGMA foreign_keys = ON")
+	run_done(t, store, "CREATE TABLE node (id INTEGER PRIMARY KEY, up INTEGER REFERENCES node (id))")
+	run_done(t, store, "CREATE TABLE tag (name TEXT UNIQUE, up TEXT REFERENCES tag (name))")
+	started := time.tick_now()
+	run_done(t, store, "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 20000) INSERT INTO node SELECT i, CASE WHEN i > 1 THEN i - 1 END FROM n")
+	run_done(t, store, "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 20000) INSERT INTO tag SELECT 't' || i, CASE WHEN i > 1 THEN 't' || (i - 1) END FROM n")
+	took := time.tick_since(started)
+	testing.expect_value(t, scalar(t, store, "SELECT count(*) FROM node").i, 20000)
+	testing.expect_value(t, scalar(t, store, "SELECT count(*) FROM tag").i, 20000)
+	// Quadratic, these took minutes; by key, well under a second each.
+	testing.expectf(t, took < 10 * time.Second, "loading took %v", took)
+	// A missing parent is still refused, by either path.
+	testing.expect(t, !db.error_ok(run_error(t, store, "INSERT INTO node VALUES (30000, 29999)")))
+	testing.expect(t, !db.error_ok(run_error(t, store, "INSERT INTO tag VALUES ('x', 'nope')")))
+	// A parent this transaction wrote, then deleted, is found and then gone;
+	// so is a committed parent the transaction deleted.
+	conn, open_err := db.embed_open(":memory:")
+	if !testing.expectf(t, db.error_ok(open_err), "open: %s", open_err.message) do return
+	defer db.embed_close(conn)
+	exec :: proc(conn: ^db.Embed_Conn, sql: string) -> bool {
+		return db.error_drop(db.embed_exec(conn, sql))
+	}
+	testing.expect(t, exec(conn, "PRAGMA foreign_keys = ON"))
+	testing.expect(t, exec(conn, "CREATE TABLE tag (name TEXT UNIQUE, up TEXT REFERENCES tag (name))"))
+	testing.expect(t, exec(conn, "INSERT INTO tag VALUES ('t1', NULL), ('t2', 't1')"))
+	testing.expect(t, exec(conn, "BEGIN"))
+	testing.expect(t, exec(conn, "INSERT INTO tag VALUES ('p', NULL)"))
+	testing.expect(t, exec(conn, "INSERT INTO tag VALUES ('c', 'p')"), "a parent written in the transaction is found")
+	testing.expect(t, exec(conn, "DELETE FROM tag WHERE name = 'c'"))
+	testing.expect(t, exec(conn, "DELETE FROM tag WHERE name = 'p'"))
+	testing.expect(t, !exec(conn, "INSERT INTO tag VALUES ('c2', 'p')"), "a parent deleted in the transaction is gone")
+	testing.expect(t, exec(conn, "INSERT INTO tag VALUES ('c3', 't1')"), "a committed parent is found")
+	testing.expect(t, exec(conn, "DELETE FROM tag WHERE name IN ('t2', 'c3')"))
+	testing.expect(t, exec(conn, "DELETE FROM tag WHERE name = 't1'"))
+	testing.expect(t, !exec(conn, "INSERT INTO tag VALUES ('c4', 't1')"), "a committed parent deleted in the transaction is gone")
+	testing.expect(t, exec(conn, "ROLLBACK"))
+}

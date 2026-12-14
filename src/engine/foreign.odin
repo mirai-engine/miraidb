@@ -19,6 +19,7 @@ Fk_Child :: struct {
 // columns equal the child's key.
 @(private)
 fk_parent_exists :: proc(tx: ^Tx, fk: Foreign_Key, child_values: []Value) -> (bool, Error) {
+	if found, known := fk_parent_by_key(tx, fk, child_values); known do return found, ERROR_NONE
 	rows := make([dynamic]Row)
 	defer delete(rows)
 	if collect_err := tx_collect(tx, fk.ref_table, &rows); collect_err.kind != .None {
@@ -35,6 +36,43 @@ fk_parent_exists :: proc(tx: ^Tx, fk: Foreign_Key, child_values: []Value) -> (bo
 		if matches do return true, ERROR_NONE
 	}
 	return false, ERROR_NONE
+}
+
+// fk_parent_by_key answers fk_parent_exists from a unique index over exactly
+// the referenced columns (a primary key has one), instead of reading every
+// parent row: an insert under a key was a scan of the parent, so loading a
+// table that references itself was quadratic (DE-32). It answers only where
+// the key compares as the scan does (no collation, no expression or partial
+// index, no index this transaction made); `known` is false otherwise.
+@(private)
+fk_parent_by_key :: proc(tx: ^Tx, fk: Foreign_Key, child_values: []Value) -> (found: bool, known: bool) {
+	parent := tx_table_probe(tx, fk.ref_table)
+	if parent == nil || len(tx.state.index_ops) > 0 do return false, false
+	for ref in fk.ref_columns {
+		if ref < 0 || ref >= len(parent.schema.columns) do return false, false
+		collation := parent.schema.columns[ref].collation
+		if len(collation) > 0 && !strings.equal_fold(collation, "binary") do return false, false
+	}
+	name := parent.schema.name
+	index_loop: for index, i in parent.indexes {
+		if !index.unique || !index_is_plain(index.schema) || len(index.schema.columns) != len(fk.ref_columns) do continue
+		for column in index.schema.columns {
+			named := false
+			for ref in fk.ref_columns do named ||= ref == column
+			if !named do continue index_loop
+		}
+		if index_host_collated(tx.store, parent, i) do return false, false
+		values := make([]Value, len(parent.schema.columns), context.temp_allocator)
+		for ref, k in fk.ref_columns do values[ref] = child_values[fk.columns[k]]
+		writes := tx.state.writes[name] or_else nil
+		if writes != nil {
+			if _, taken := staged_holder(writes, staged_key(tx, parent, i, values)); taken do return true, true
+		}
+		committed := tx_unique_committed(tx, name)
+		if committed == nil || (writes != nil && writes.truncated) do return false, true
+		return tx_committed_key_taken(tx, committed, i, values, Row_Id(max(u64)), writes), true
+	}
+	return false, false
 }
 
 // fk_check_child verifies that every foreign key of a row being written has a
