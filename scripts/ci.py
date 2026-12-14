@@ -211,6 +211,11 @@ def build_gates(args: argparse.Namespace) -> list[Gate]:
             gates.append(
                 Gate("auto_vacuum SQLite files", [args.windows_python, "scripts/sqlite_autovacuum.py"])
             )
+            # Files SQLite wrote with FTS5 and R*Tree, opened and written by the
+            # facade and copied with VACUUM INTO, then used by SQLite (DE-80).
+            gates.append(
+                Gate("virtual tables in SQLite files", [args.windows_python, "scripts/sqlite_virtual_files.py"])
+            )
             # SQLite's own command-line shell, built against SQLite and against
             # the facade: the same cases give the same output.
             gates.append(

@@ -1,5 +1,6 @@
 package engine
 
+import "core:os"
 import "core:strings"
 import "core:sync"
 
@@ -16,6 +17,36 @@ store_sqlite_image :: proc(store: ^Store, alloc := context.allocator) -> ([]u8, 
 	defer sync.shared_unlock(&store.mutex)
 	image, _, _, err := sqlite_file_image(store, alloc)
 	return image, err
+}
+
+// store_vacuum_into_sqlite is VACUUM INTO for a database the SQLite face
+// opened: the copy is a SQLite file, as SQLite writes it, not the engine's
+// directory (DE-89). A file that exists and holds anything is refused, as
+// SQLite refuses it. The image is written under a staging name, synced and
+// renamed into place, so a crash leaves no half copy at `path` (DUR-14).
+store_vacuum_into_sqlite :: proc(store: ^Store, path: string) -> Error {
+	if len(path) == 0 do return errf(.Invalid_Argument, "VACUUM INTO needs a file path")
+	if info, stat_err := os.stat(path, context.temp_allocator); stat_err == nil && (info.type == .Directory || info.size > 0) {
+		return errf(.Io, "output file already exists")
+	}
+	image, image_err := store_sqlite_image(store)
+	if image_err.kind != .None do return image_err
+	defer delete(image)
+	staging := strings.concatenate({path, ".partial"}, context.temp_allocator)
+	file, open_err := os.open(staging, {.Write, .Create, .Trunc})
+	if open_err != nil do return errf(.Io, "cannot create %s: %v", staging, open_err)
+	_, write_err := os.write(file, image)
+	sync_err := os.sync(file)
+	os.close(file)
+	if write_err != nil || sync_err != nil {
+		os.remove(staging)
+		return errf(.Io, "cannot write %s: %v", staging, write_err != nil ? write_err : sync_err)
+	}
+	if rename_err := os.rename(staging, path); rename_err != nil {
+		os.remove(staging)
+		return errf(.Io, "cannot rename %s to %s: %v", staging, path, rename_err)
+	}
+	return ERROR_NONE
 }
 
 // store_replace_content makes the store hold what `image` holds, in one

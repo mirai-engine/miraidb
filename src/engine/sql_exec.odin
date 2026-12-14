@@ -841,6 +841,11 @@ sql_exec_vacuum :: proc(store: ^Store, stmt: Vacuum_Stmt, session: ^Session = ni
 		}
 		return Sql_Result{kind = .Ack, commit_seq = store.commit_seq}, ERROR_NONE
 	}
+	// Through the SQLite face the copy is a SQLite file (DE-89).
+	if store.sqlite_rules {
+		if write_err := store_vacuum_into_sqlite(store, stmt.path); write_err.kind != .None do return {}, write_err
+		return Sql_Result{kind = .Ack, commit_seq = store.commit_seq}, ERROR_NONE
+	}
 	if write_err := store_vacuum_into(store, stmt.path); write_err.kind != .None {
 		return {}, write_err
 	}
