@@ -214,6 +214,12 @@ BLOCKS: list[list[str]] = [
         "SELECT b FROM v WHERE b = 'ABC'",
         "WITH c AS (SELECT b FROM ro) SELECT b FROM c WHERE b = 'aBc'",
     ],
+    # PRAGMA busy_timeout is the connection's wait (DE-86). Each statement
+    # runs on a connection of its own here, which Python opens with 5000 ms.
+    [
+        "PRAGMA busy_timeout = 250",
+        "PRAGMA busy_timeout",
+    ],
     # NOCASE lowers ASCII letters only, in comparisons, keys, sorting and
     # grouping, as SQLite does (DE-44).
     [

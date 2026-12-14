@@ -8981,8 +8981,11 @@ test_pragma_list_and_accepted_settings :: proc(t: ^testing.T) {
 	testing.expect_value(t, query_only.kind, db.Error_Kind.Sql_Unsupported)
 
 	// Tuning knobs with no equivalent are still accepted.
-	testing.expect_value(t, run_temp(t, store, "PRAGMA busy_timeout = 5000").kind, db.Sql_Result_Kind.Ack)
-	testing.expect_value(t, run_temp(t, store, "PRAGMA busy_timeout").rows[0][0].i, i64(0))
+	testing.expect_value(t, run_temp(t, store, "PRAGMA cache_spill = 1").kind, db.Sql_Result_Kind.Ack)
+	// busy_timeout is the connection's wait, and a set answers it, as in SQLite.
+	testing.expect_value(t, run_temp(t, store, "PRAGMA busy_timeout = 5000").rows[0][0].i, i64(5000))
+	testing.expect_value(t, run_temp(t, store, "PRAGMA busy_timeout").rows[0][0].i, i64(5000))
+	testing.expect_value(t, run_temp(t, store, "PRAGMA busy_timeout = 0").rows[0][0].i, i64(0))
 
 	dropped_result_8583, unknown := db.sql_execute(store, "PRAGMA not_a_pragma")
 	defer db.error_free(&unknown)

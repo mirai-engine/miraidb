@@ -84,14 +84,6 @@ Embed_Conn :: struct {
 	// share_counter is the file's change counter as this connection last read
 	// or wrote the file: another process's commit moves it.
 	share_counter:    u32,
-	// busy_timeout_ms is how long a write waits for another connection's write
-	// lock before it fails with "database is locked" (sqlite3_busy_timeout).
-	busy_timeout_ms:  int,
-	// busy_handler, when set, decides instead of the timeout whether a
-	// connection kept waiting tries again (sqlite3_busy_handler): it is
-	// asked with how many times it has been asked for this wait.
-	busy_handler:     Busy_Handler,
-	busy_user:        rawptr,
 	// share_depth counts the statements of this connection running on its
 	// shared file: one a function runs inside another (`eval()`) runs under
 	// the locks the outer one took.
@@ -119,7 +111,8 @@ embed_open :: proc(path: string, options := Store_Options{persistent = true, cre
 	// included), and the header is read only under the lock.
 	if len(path) > 0 && os.is_file(path) {
 		share := sqlite_share_take(path)
-		waiter := Embed_Conn{busy_timeout_ms = SQLITE_EXCLUSIVE_WAIT_MS}
+		waiter: Embed_Conn
+		waiter.session.busy_timeout_ms = SQLITE_EXCLUSIVE_WAIT_MS
 		locked := sqlite_share_read_begin(share, &waiter)
 		opened, open_err := embed_open_sqlite(conn, path)
 		if locked do sqlite_share_read_end(share)
@@ -161,8 +154,8 @@ embed_session_init :: proc(conn: ^Embed_Conn) {
 @(private)
 embed_writer_wait :: proc(ctx: rawptr, count: int, started: time.Tick) -> bool {
 	conn := (^Embed_Conn)(ctx)
-	if conn.busy_handler != nil do return conn.busy_handler(conn.busy_user, count)
-	if time.tick_since(started) >= time.Duration(max(conn.busy_timeout_ms, 0)) * time.Millisecond do return false
+	if conn.session.busy_handler != nil do return conn.session.busy_handler(conn.session.busy_user, count)
+	if time.tick_since(started) >= time.Duration(max(conn.session.busy_timeout_ms, 0)) * time.Millisecond do return false
 	time.sleep(time.Millisecond)
 	return true
 }
@@ -208,16 +201,16 @@ embed_open_sqlite :: proc(conn: ^Embed_Conn, path: string) -> (^Embed_Conn, Erro
 // on the same file (sqlite3_busy_timeout); zero fails at once.
 embed_set_busy_timeout :: proc(conn: ^Embed_Conn, milliseconds: int) {
 	if conn == nil do return
-	conn.busy_timeout_ms = max(milliseconds, 0)
-	conn.busy_handler, conn.busy_user = nil, nil
+	conn.session.busy_timeout_ms = max(milliseconds, 0)
+	conn.session.busy_handler, conn.session.busy_user = nil, nil
 }
 
 // embed_set_busy_handler makes `handler` decide whether a wait goes on, in
 // place of the timeout: a connection has one or the other, as in SQLite.
 embed_set_busy_handler :: proc(conn: ^Embed_Conn, handler: Busy_Handler, user: rawptr) {
 	if conn == nil do return
-	conn.busy_handler, conn.busy_user = handler, user
-	conn.busy_timeout_ms = 0
+	conn.session.busy_handler, conn.session.busy_user = handler, user
+	conn.session.busy_timeout_ms = 0
 }
 
 // embed_wrap builds a connection over an existing store without taking

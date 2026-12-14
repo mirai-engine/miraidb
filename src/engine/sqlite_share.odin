@@ -223,15 +223,15 @@ Busy_Wait :: struct {
 
 @(private)
 busy_wait_begin :: proc(conn: ^Embed_Conn) -> Busy_Wait {
-	return Busy_Wait{deadline = time.tick_add(time.tick_now(), time.Duration(max(conn.busy_timeout_ms, 0)) * time.Millisecond)}
+	return Busy_Wait{deadline = time.tick_add(time.tick_now(), time.Duration(max(conn.session.busy_timeout_ms, 0)) * time.Millisecond)}
 }
 
 // busy_wait_again says whether to try the lock once more, after waiting: the
 // handler waits as it likes (SQLite's sleeps), the timeout a millisecond.
 @(private)
 busy_wait_again :: proc(conn: ^Embed_Conn, wait: ^Busy_Wait) -> bool {
-	if conn.busy_handler != nil {
-		again := conn.busy_handler(conn.busy_user, wait.count)
+	if conn.session.busy_handler != nil {
+		again := conn.session.busy_handler(conn.session.busy_user, wait.count)
 		wait.count += 1
 		return again
 	}

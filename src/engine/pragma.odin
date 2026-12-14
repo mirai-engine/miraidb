@@ -241,7 +241,7 @@ PRAGMA_FUNCTIONS := []string{
 // PRAGMA_ACCEPTED are tuning knobs the engine has no equivalent for. They are
 // accepted so a tool that sets them does not fail, and a read answers neutrally.
 PRAGMA_ACCEPTED := []string{
-	"automatic_index", "busy_timeout", "cache_spill", "cell_size_check",
+	"automatic_index", "cache_spill", "cell_size_check",
 	"checkpoint_fullfsync", "count_changes", "default_cache_size", "fullfsync",
 	"full_column_names", "hard_heap_limit", "journal_size_limit", "optimize",
 	"secure_delete", "short_column_names", "soft_heap_limit", "threads",
@@ -576,6 +576,19 @@ sql_exec_pragma :: proc(store: ^Store, body: string, locked: bool, tx: ^Tx = nil
 		// journal it truncates, not deletes, when the commit is done (A4.4).
 		if len(store.sqlite_mirror) > 0 do mode = "truncate"
 		return pragma_single("journal_mode", pragma_text(mode), store.commit_seq), ERROR_NONE
+	case "busy_timeout":
+		// The connection's wait for another's write lock, as SQLite's
+		// sqlite3_busy_timeout: a set replaces a busy handler and answers the
+		// timeout now in effect (DE-86).
+		owner := pragma_session(store, tx, session)
+		if has_argument {
+			milliseconds, parsed := strconv.parse_int(argument)
+			if parsed {
+				owner.busy_timeout_ms = max(milliseconds, 0)
+				owner.busy_handler, owner.busy_user = nil, nil
+			}
+		}
+		return pragma_single("busy_timeout", value_int(i64(owner.busy_timeout_ms)), store.commit_seq), ERROR_NONE
 	case "locking_mode":
 		// A connection takes and drops the file's locks per transaction, which is
 		// SQLite's `normal`. Like journal_mode, a set answers the mode in effect

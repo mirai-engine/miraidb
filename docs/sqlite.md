@@ -132,7 +132,7 @@ SQLite build answers "no such function" for, as this engine does.
 
 The engine sorts the 63 names in the inventory into four classes:
 
-- **30 answer with data**: `application_id`, `cache_size`, `collation_list`,
+- **31 answer with data**: `application_id`, `busy_timeout` (the connection's wait, as `sqlite3_busy_timeout`), `cache_size`, `collation_list`,
   `compile_options`, `legacy_file_format`, `module_list`,
   `data_version`, `database_list`, `encoding`, `foreign_key_check`,
   `foreign_key_list`, `foreign_keys`, `freelist_count`, `function_list`,
@@ -145,8 +145,8 @@ The engine sorts the 63 names in the inventory into four classes:
   allows it without a VACUUM), which the file is written with: its
   pointer-map, roots first (`scripts/sqlite_autovacuum.py`). Such a file is
   written whole at each commit.
-- **17 are accepted as no-ops** because the engine has no equivalent knob:
-  `automatic_index`, `busy_timeout`, `cache_spill`,
+- **16 are accepted as no-ops** because the engine has no equivalent knob:
+  `automatic_index`, `cache_spill`,
   `cell_size_check`, `checkpoint_fullfsync`, `count_changes`,
   `default_cache_size`, `fullfsync`, `full_column_names`, `hard_heap_limit`,
   `journal_size_limit`, `optimize`, `secure_delete`, `short_column_names`,

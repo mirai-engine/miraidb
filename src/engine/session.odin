@@ -25,6 +25,15 @@ Session :: struct {
 	// see, and what a token or SET identity changes. Read it with
 	// session_identity: guard covers it.
 	identity:  Identity,
+	// busy_timeout_ms is how long a write waits for another connection's write
+	// lock before it fails with "database is locked" (sqlite3_busy_timeout,
+	// PRAGMA busy_timeout). busy_handler, when set, decides instead of the
+	// timeout whether a connection kept waiting tries again
+	// (sqlite3_busy_handler): it is asked with how many times it has been
+	// asked for this wait.
+	busy_timeout_ms: int,
+	busy_handler:    Busy_Handler,
+	busy_user:       rawptr,
 	// guard covers identity and attached. A store's default session is the
 	// connection of every sql_execute(store, ...), from any thread, so one
 	// thread's ATTACH or store_set_identity met another's read (CON-8).
