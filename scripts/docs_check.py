@@ -65,6 +65,34 @@ def check_version() -> None:
         fail(f"version drift: the library reports {version}, CHANGELOG.md starts at {top.group(1)}")
 
 
+# FORMAT_VERSIONS are the on-disk version constants and the sentence of
+# docs/file-format.md that states each (DE-39): a version raised in the code
+# and not in the document is drift, which one had for two months (the index
+# file said version 1 while the code wrote 3).
+FORMAT_VERSIONS = [
+    ("src/engine/commitlog.odin", "LOG_VERSION", r"format version \(currently `(\d+)`\)"),
+    ("src/engine/commitlog.odin", "LOG_VERSION", r"`LOG_VERSION` is (\d+)"),
+    ("src/engine/page.odin", "PAGE_VERSION", r'"MRPG", `version` (\d+)'),
+    ("src/engine/index_page.odin", "INDEX_PAGE_VERSION", r'magic "MRPI", version (\d+)'),
+    ("src/engine/catalog.odin", "CATALOG_VERSION", r'"MRCT" \| u32 version \((\d+)\)'),
+    ("src/engine/stats.odin", "STATS_FILE_VERSION", r'"MRST" \| u32 version \((\d+)\)'),
+]
+
+
+def check_format_versions() -> None:
+    document = read("docs/file-format.md")
+    for source, constant, sentence in FORMAT_VERSIONS:
+        code = re.search(rf"^{constant} :: (?:u32\()?(\d+)\)?", read(source), re.MULTILINE)
+        if not code:
+            fail(f"{constant} is not in {source}")
+            continue
+        stated = re.search(sentence, document)
+        if not stated:
+            fail(f"docs/file-format.md does not state {constant} as /{sentence}/")
+        elif stated.group(1) != code.group(1):
+            fail(f"format drift: {source} has {constant} = {code.group(1)}, docs/file-format.md says {stated.group(1)}")
+
+
 def test_count() -> int:
     count = 0
     for name in os.listdir(os.path.join(ROOT, "src", "tests")):
@@ -280,6 +308,7 @@ def main() -> int:
 
     checks = [
         ("version", check_version),
+        ("format versions", check_format_versions),
         ("tests", check_tests),
         ("feature tests", check_features),
         ("workloads", check_workloads),

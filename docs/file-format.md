@@ -373,7 +373,7 @@ page files and replays.
 `<db>/stats` is the planner cache `ANALYZE` writes. It never holds the truth: no
 query answer depends on it, and a stale one only plans from older numbers.
 
-    header  32 B: "MRST" | u32 version | u64 analyzed_seq | u64 payload_len |
+    header  32 B: "MRST" | u32 version (3) | u64 analyzed_seq | u64 payload_len |
                   u32 crc32c(payload) | u32 reserved
     payload      : u32 count | count * table
     table        : string name | u64 rows | u32 columns | columns * column
@@ -393,9 +393,12 @@ that finds a missing or damaged one simply has no statistics.
 An index of a paged table is a B+tree of the same 4 KiB pages in
 `<db>/indexes/<table>/<index>`. Keys are the order-preserving encoding the
 in-memory tree used, so a comparison on the bytes is a comparison on the values.
+Version 2 put integers and reals in one key space; version 3 folds only the
+ASCII letters of a NOCASE key, as SQLite does. An index file at an older version
+is rebuilt from the log, as any index file that does not open is.
 
 ```
-page 0   header page: kind 2, plus magic "MRPI", version 1, root, height, entries
+page 0   header page: kind 2, plus magic "MRPI", version 3, root, height, entries
 leaf     kind 3: cells {u16 key_len | key | u64 row id} in key order,
          next leaf in the page header's next_free  (0xFFFFFFFF = last)
 branch   kind 4: cells {u16 key_len | key | u32 child} in key order,
