@@ -82,7 +82,7 @@ FRONTS = [
     ("src/engine/pgwire.odin", "Pg_Session", {"statements", "portals", "tx", "failed", "owner"}),
     ("src/engine/host.odin", "Client", {"owner", "identity"}),
 ]
-BASELINE = 54
+BASELINE = 51
 
 
 def struct_fields(path: str, name: str) -> list[str]:
