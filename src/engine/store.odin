@@ -463,6 +463,7 @@ store_discard_unopened :: proc(store: ^Store) {
 	delete(store.tables)
 	registry_destroy(&store.registry)
 	delete(store.pinned_reads)
+	delete(store.path)
 	free(store)
 }
 
@@ -493,7 +494,10 @@ store_open :: proc(path: string, options: Store_Options) -> (^Store, Error) {
 	store.pinned_reads = make([dynamic]u64)
 	store.persistent = settings.persistent
 	store.vfs = settings.vfs
-	store.path = open_path
+	// The store keeps its own copy: an attached database's path is the text of
+	// its ATTACH, which the statement frees, and the log's directory is this
+	// copy too (DE-75).
+	store.path = strings.clone(open_path)
 	store.paged_tables = settings.paged_tables
 	store.read_only = settings.read_only
 	store.repair_log = settings.repair_log
@@ -564,7 +568,7 @@ store_open :: proc(path: string, options: Store_Options) -> (^Store, Error) {
 			return nil, super_err
 		}
 	}
-	log, log_err := log_open(open_path, settings.create, durability, checksum, settings.vfs)
+	log, log_err := log_open(store.path, settings.create, durability, checksum, settings.vfs)
 	if log_err.kind != .None {
 		// What the open got as far as (its path, at least) goes with it.
 		error_drop(log_close(&log))
@@ -705,6 +709,7 @@ store_close :: proc(store: ^Store) -> Error {
 	error_free(&store.damaged)
 	// A page failure no statement answered (one of the flush above) dies here.
 	page_failure_clear()
+	delete(store.path)
 	free(store)
 	return close_err
 }

@@ -512,3 +512,30 @@ test_a_transaction_over_several_databases_commits_whole_or_not_at_all :: proc(t:
 		testing.expectf(t, !db.sqlite_journal_hot(nil, SJ_FILE + "-journal"), "%v: the .sqlite journal is left", crash)
 	}
 }
+
+// An attached database keeps its own path: the text of the ATTACH lives in the
+// statement's arena, which is emptied and zeroed once the statement ends, and
+// the store and its log used to point into it (DE-75).
+@(test)
+test_an_attached_database_keeps_its_own_path :: proc(t: ^testing.T) {
+	MAIN :: "_test_de75_main"
+	SIDE :: "_test_de75_side"
+	db.remove_tree(MAIN)
+	db.remove_tree(SIDE)
+	defer db.remove_tree(MAIN)
+	defer db.remove_tree(SIDE)
+	side, side_err := db.store_open(SIDE, {persistent = true, create = true})
+	if !testing.expectf(t, db.error_ok(side_err), "create side: %s", side_err.message) do return
+	db.store_close(side)
+	conn, err := db.embed_open(MAIN)
+	if !testing.expectf(t, db.error_ok(err), "open main: %s", err.message) do return
+	defer db.embed_close(conn)
+	paths_ok(t, conn, "ATTACH '" + SIDE + "' AS side")
+	// More statements reuse the arena the ATTACH text was in.
+	paths_ok(t, conn, "CREATE TABLE side.t (v TEXT)")
+	paths_ok(t, conn, "INSERT INTO side.t VALUES ('xxxxxxxxxxxxxxxxxxxxxxxx')")
+	attached := db.session_attached_get(&conn.session, "side")
+	if !testing.expect(t, attached != nil, "side is attached") do return
+	testing.expect_value(t, attached.path, SIDE)
+	testing.expect_value(t, attached.log.directory, SIDE)
+}
