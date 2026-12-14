@@ -950,3 +950,32 @@ instead of by copy measured within the noise.
 
 All 11 are at or under the reference; `--record` holds them there, and the CI
 gate runs with `--require-target` from now on (O1).
+
+## Short workloads timed in batches (2026-12-14)
+
+The empty transaction read 0.60 µs from `15781df` on, against 0.50 before and the
+reference's 0.53. Part of it was the code: `Tx` held a fixed array of 100 view
+names, 1.5 KiB more to zero on every transaction, ~40 ns (fixed in `393a5c7`).
+The rest was the timer. Each sample timed one run, and Windows' timer steps by
+0.1 µs, so a ~0.5 µs transaction read 0.5 or 0.6 by where it fell between two
+ticks. Its median moved a whole step, 20%, with the code's layout alone; after
+the fix it still read 0.60.
+
+The workloads under a few microseconds (empty, iterate, filter) now time 64
+runs per sample and record a sample divided by 64. A sample then lasts
+30–140 µs, so one tick is under 0.4% of it. The reference's Criterion suite does
+the same: it times many iterations together and divides. `filter` takes its
+value once per sample, so a batch repeats one value. The SQL workloads
+(3.3 µs and up) and the bulk ones still time one run per sample.
+
+Batched, the commit before the fix reads 0.53–0.55 µs and the fixed one
+0.49–0.51 µs, so the 40 ns still shows. The five workloads were recorded again
+(median of five best-of-three rounds); the reference's figures are unchanged:
+
+| workload | before, µs | batched, µs | reference | ratio |
+|---|---:|---:|---:|---:|
+| empty transaction | 0.50 | 0.50 | 0.53 | 0.94× |
+| iterate 256 rows (u32_u64_str) | 1.10 | 1.13 | 1.33 | 0.85× |
+| iterate 256 rows (u32_u64_u64) | 1.20 | 1.18 | 1.99 | 0.59× |
+| filter, string index | 2.10 | 1.94 | 3.25 | 0.60× |
+| filter, u64 index | 2.10 | 2.00 | 3.28 | 0.61× |

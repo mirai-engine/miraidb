@@ -186,24 +186,41 @@ Sample :: struct {
 	median_ns: f64,
 	min_ns:    f64,
 	runs:      int,
+	batch:     int,
 }
 
 samples: [dynamic]Sample
+
+// SHORT_BATCH is how many times a workload of a few microseconds or less runs
+// inside one timed sample. Windows' timer steps by 0.1 us, so one run of a
+// ~0.5 us workload reads 0.5 or 0.6 by where it falls between two ticks, and its
+// median moved by a whole step (20%) with the code's layout alone (DE-74). A
+// batch of 64 makes a sample last 30-140 us, where a tick is under 0.4%. The
+// reference's Criterion suite does the same: it times many iterations together
+// and divides.
+SHORT_BATCH :: 64
 
 // measure runs `prepare` untimed and `routine` timed, `runs` times, and records
 // the median: the reference reports Criterion's estimate, which a median tracks
 // on a machine whose timer is this noisy.
 measure :: proc(name: string, runs: int, data: rawptr, prepare: proc(data: rawptr), routine: proc(data: rawptr)) {
+	measure_batched(name, runs, 1, data, prepare, routine)
+}
+
+// measure_batched times `batch` runs of `routine` per sample and records the
+// time of one run (the sample divided by `batch`). `prepare` runs once per
+// sample, untimed, so a batch repeats the same input.
+measure_batched :: proc(name: string, runs, batch: int, data: rawptr, prepare: proc(data: rawptr), routine: proc(data: rawptr)) {
 	times := make([]f64, runs)
 	defer delete(times)
 	for i in 0 ..< runs {
 		if prepare != nil do prepare(data)
 		start := time.tick_now()
-		routine(data)
-		times[i] = f64(time.tick_since(start))
+		for _ in 0 ..< batch do routine(data)
+		times[i] = f64(time.tick_since(start)) / f64(batch)
 	}
 	slice.sort(times)
-	append(&samples, Sample{name = name, median_ns = times[runs / 2], min_ns = times[0], runs = runs})
+	append(&samples, Sample{name = name, median_ns = times[runs / 2], min_ns = times[0], runs = runs, batch = batch})
 }
 
 // --- Workloads -----------------------------------------------------------------
@@ -326,7 +343,7 @@ table_suite :: proc(store: ^db.Store, shape: Shape, prefix: string) {
 			iterate_rows := create_sequential(shape, 0xdeadbeef, 256, 1000)
 			insert_rows(store, name, shape, iterate_rows)
 			b := Bench{store = store, name = name, shape = shape}
-			measure(fmt.aprintf("%s/iterate/%s/unique_0/count=256", prefix, shape_name(shape)), 2000, &b, nil, bench_iterate)
+			measure_batched(fmt.aprintf("%s/iterate/%s/unique_0/count=256", prefix, shape_name(shape)), 1000, SHORT_BATCH, &b, nil, bench_iterate)
 			clear_table(store, name)
 
 			update_rows := create_sequential(shape, 0xdeadbeef, 2048, 1000)
@@ -343,7 +360,7 @@ table_suite :: proc(store: ^db.Store, shape: Shape, prefix: string) {
 			// reference's `filter/string/index` and `filter/u64/index`.
 			f := Bench{store = store, name = name, shape = shape, column = 2, values = values, all = filter_rows}
 			kind := shape == .U32_U64_Str ? "string" : "u64"
-			measure(fmt.aprintf("%s/filter/%s/index/load=2048/count=256", prefix, kind), 2000, &f, bench_filter_prepare, bench_filter)
+			measure_batched(fmt.aprintf("%s/filter/%s/index/load=2048/count=256", prefix, kind), 1000, SHORT_BATCH, &f, bench_filter_prepare, bench_filter)
 			clear_table(store, name)
 		}
 	}
@@ -422,7 +439,7 @@ main :: proc() {
 
 	prefix := fmt.aprintf("miraidb/%s", mode)
 	b := Bench{store = store}
-	measure(fmt.aprintf("%s/empty", prefix), 5000, &b, nil, bench_empty)
+	measure_batched(fmt.aprintf("%s/empty", prefix), 2000, SHORT_BATCH, &b, nil, bench_empty)
 	table_suite(store, .U32_U64_Str, prefix)
 	table_suite(store, .U32_U64_U64, prefix)
 	sql_suite(store, prefix)
@@ -432,13 +449,13 @@ main :: proc() {
 		strings.write_string(&builder, "[")
 		for sample, i in samples {
 			if i > 0 do strings.write_string(&builder, ",")
-			fmt.sbprintf(&builder, `{{"name":"%s","median_ns":%.0f,"min_ns":%.0f,"runs":%d}}`, sample.name, sample.median_ns, sample.min_ns, sample.runs)
+			fmt.sbprintf(&builder, `{{"name":"%s","median_ns":%.0f,"min_ns":%.0f,"runs":%d,"batch":%d}}`, sample.name, sample.median_ns, sample.min_ns, sample.runs, sample.batch)
 		}
 		strings.write_string(&builder, "]")
 		fmt.println(strings.to_string(builder))
 		return
 	}
 	for sample in samples {
-		fmt.printfln("%-74s %9.2f us  (min %.2f, n=%d)", sample.name, sample.median_ns / 1000, sample.min_ns / 1000, sample.runs)
+		fmt.printfln("%-74s %9.2f us  (min %.2f, n=%d x %d)", sample.name, sample.median_ns / 1000, sample.min_ns / 1000, sample.runs, sample.batch)
 	}
 }

@@ -8,8 +8,9 @@ has since round four: medians in memory move by under 10% between runs, the best
 of three by less) and compares it with benchmarks/parity/baseline.json:
 
   * a workload more than 15% slower than its baseline fails the gate, with
-    0.2 us of slack for the ones that take well under a microsecond, where the
-    timer's step is a tenth of one. The machine has slow stretches that move
+    0.2 us of slack for the short ones, where the timer's step is a tenth of a
+    microsecond (the bench times the workloads under a few microseconds in
+    batches of 64 runs, so a tick no longer moves their median; RESULTS.md). The machine has slow stretches that move
     every run of a measurement at once (up to +19% for an unchanged build), so a
     workload over its baseline is measured again and keeps its better number: a
     regression of the code survives that, a slow stretch does not. The
