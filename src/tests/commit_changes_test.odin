@@ -87,6 +87,26 @@ replicate :: proc(ctx: rawptr, store: ^db.Store, changes: ^db.Commit_Changes) {
 	target.commit_seq = changes.seq
 }
 
+// rows_by_table copies every live row of a store, by table and row id, into
+// the temporary allocator.
+@(private = "file")
+rows_by_table :: proc(store: ^db.Store) -> map[string]map[db.Row_Id][]db.Value {
+	out := make(map[string]map[db.Row_Id][]db.Value, 8, context.temp_allocator)
+	for name, table in store.tables {
+		rows := make([dynamic]db.Row)
+		db.table_collect(table, &rows, max(u64))
+		held := make(map[db.Row_Id][]db.Value, len(rows), context.temp_allocator)
+		for row in rows {
+			values := make([]db.Value, len(row.values), context.temp_allocator)
+			for v, k in row.values do values[k] = db.value_clone(v, context.temp_allocator)
+			held[row.id] = values
+		}
+		db.table_collect_release(table, &rows)
+		out[name] = held
+	}
+	return out
+}
+
 @(private = "file")
 same_values :: proc(a, b: []db.Value) -> bool {
 	if len(a) != len(b) do return false
@@ -420,8 +440,15 @@ test_a_replay_lists_the_changes_its_commits_published :: proc(t: ^testing.T) {
 @(private = "file")
 replay_into :: proc(t: ^testing.T, follower: ^db.Store, log: ^Log_Copy, paged: bool) {
 	replayed := 0
+	compared := 0
 	defer if paged do testing.expectf(t, replayed >= 8, "the paged follower replayed %d commits", replayed)
+	defer testing.expectf(t, compared >= 5, "the follower (paged %v) compared %d old rows", paged, compared)
 	for payload, i in log.payloads {
+		// The rows the follower holds before the commit: what each update and
+		// delete it lists has to carry as the row it replaced. The check is
+		// against the table, not against what the primary published, so an old
+		// row both got wrong the same way is still caught (DE-18).
+		before := rows_by_table(follower)
 		changes: db.Commit_Changes
 		apply_err := db.store_apply_payload(follower, payload, log.seqs[i], &changes)
 		// A paged table cannot be altered: the paged follower stops at the
@@ -434,6 +461,12 @@ replay_into :: proc(t: ^testing.T, follower: ^db.Store, log: ^Log_Copy, paged: b
 		testing.expectf(t, db.error_ok(apply_err), "commit %d: %s", log.seqs[i], apply_err.message)
 		db.error_free(&apply_err)
 		replayed += 1
+		for op, k in changes.ops {
+			if op.kind != .Update && op.kind != .Delete do continue
+			held, found := before[op.name][op.row_id]
+			compared += 1
+			testing.expectf(t, found && same_values(held, changes.old[k]), "commit %d (paged %v), %v %s row %d: the old row is not the row the follower held", log.seqs[i], paged, op.kind, op.name, op.row_id)
+		}
 		follower.commit_seq = log.seqs[i]
 		listed := encode_changes(&changes)
 		testing.expectf(t, slice.equal(listed, log.listed[i]), "commit %d (paged %v): the replay listed other changes than the commit published", log.seqs[i], paged)
