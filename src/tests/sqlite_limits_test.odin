@@ -73,6 +73,20 @@ test_nocase_folds_ascii_letters_only :: proc(t: ^testing.T) {
 	testing.expect_value(t, scalar(t, store, "SELECT group_concat(n, '') FROM (SELECT n FROM u ORDER BY n)").s, "aÉé")
 }
 
+// lower(), upper() and LIKE in the native format fold every letter, as
+// PostgreSQL does; under SQLite's rules they fold A to Z only, which
+// scripts/sqlite_face.py checks against SQLite itself (DE-78).
+@(test)
+test_the_native_format_folds_unicode_letters :: proc(t: ^testing.T) {
+	store, err := db.store_open("", {persistent = false})
+	if !testing.expectf(t, err.kind == .None, "open: %s", err.message) do return
+	defer db.store_close(store)
+	testing.expect_value(t, scalar(t, store, "SELECT lower('ÉA')").s, "éa")
+	testing.expect_value(t, scalar(t, store, "SELECT upper('éa')").s, "ÉA")
+	testing.expect_value(t, scalar(t, store, "SELECT 'É' LIKE 'é'").i, 1)
+	testing.expect_value(t, scalar(t, store, "SELECT 'xÄb' LIKE '%äB'").i, 1)
+}
+
 // A row whose foreign key names a row of its own table looks its parent up
 // by key, not by reading the table: loading a chain was quadratic (DE-32).
 @(test)

@@ -232,6 +232,23 @@ BLOCKS: list[list[str]] = [
         "SELECT count(DISTINCT n COLLATE NOCASE) FROM (SELECT 'É' AS n UNION ALL SELECT 'é')",
         "SELECT n COLLATE NOCASE, count(*) FROM (SELECT n FROM u UNION ALL SELECT 'É') GROUP BY 1 ORDER BY 1",
     ],
+    # lower(), upper() and LIKE fold ASCII letters only, as SQLite without ICU
+    # does; the native format folds Unicode, as PostgreSQL does (DE-78).
+    [
+        "SELECT lower('ÉA'), upper('éa'), lower('ÄÖÜ ß'), upper('straße'), lower(char(916, 65)), upper(char(948, 97))",
+        "SELECT 'É' LIKE 'é', 'é' LIKE 'É', 'A' LIKE 'a', 'ÉA' LIKE 'éa', 'éA' LIKE 'é_', 'ÄB' LIKE 'Äb%', 'x' || char(916) LIKE 'X' || char(948)",
+        "SELECT like('é', 'É'), like('a', 'A'), like('%É%', 'xéx'), like('%é%', 'xéx')",
+        "CREATE TABLE f(n TEXT, low TEXT AS (lower(n)), CHECK (upper(n) <> 'ÉCOLE'))",
+        "CREATE INDEX f_lower ON f(lower(n))",
+        "CREATE TABLE g(n TEXT)",
+        "CREATE TRIGGER f_copy AFTER INSERT ON f BEGIN INSERT INTO g VALUES (upper(NEW.n)); END",
+        "INSERT INTO f(n) VALUES ('École'), ('ÉCOLE'), ('éA')",
+        "SELECT n, low FROM f ORDER BY rowid",
+        "SELECT n FROM f WHERE lower(n) = 'École' ORDER BY rowid",
+        "SELECT n FROM g ORDER BY rowid",
+        "SELECT n FROM f WHERE n LIKE 'É%' ORDER BY rowid",
+        "INSERT INTO f(n) VALUES ('école')",
+    ],
     # min() and max() compare under their argument's collation (S-13).
     [
         "CREATE TABLE c(n TEXT COLLATE NOCASE, b TEXT)",
