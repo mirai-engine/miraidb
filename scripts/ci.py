@@ -138,12 +138,6 @@ def build_gates(args: argparse.Namespace) -> list[Gate]:
     gates.append(
         Gate("SQL fuzz", [sys.executable, "scripts/fuzz.py", "--bin", cli, "--statements", "3000", "--seconds", "60"])
     )
-    gates.append(
-        Gate("native file fuzz", [sys.executable, "scripts/file_fuzz.py", "--bin", cli, "--cases", "300", "--seconds", "90"])
-    )
-    gates.append(
-        Gate("PostgreSQL wire fuzz", [sys.executable, "scripts/pg_fuzz.py", "--cli", cli, "--cases", "250", "--seconds", "90"])
-    )
     # The compatibility matrix is a table this runs: a claim in docs/sqlite.md that
     # stops being true fails here, which is what keeps the document honest (D26).
     gates.append(
@@ -237,6 +231,14 @@ def build_gates(args: argparse.Namespace) -> list[Gate]:
                     [args.windows_python, "scripts/mirror_fuzz.py", "--seeds", "20", "--statements", "400"],
                     timeout=1800,
                 )
+            )
+            # The native file and PostgreSQL wire fuzzers drive Windows binaries
+            # with paths of their own, as the smokes below do (DE-40).
+            gates.append(
+                Gate("native file fuzz", [args.windows_python, "scripts/file_fuzz.py", "--cases", "300", "--seconds", "90"])
+            )
+            gates.append(
+                Gate("PostgreSQL wire fuzz", [args.windows_python, "scripts/pg_fuzz.py", "--cases", "250", "--seconds", "90"])
             )
             gates.append(
                 Gate("Python SDK smoke", [args.windows_python, "scripts/sdk_smoke.py"])
