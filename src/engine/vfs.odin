@@ -7,10 +7,12 @@ package engine
 // page backend can reuse the same surface. Three implementations ship here: the
 // OS, an in-memory one for tests and simulation, and a quota wrapper.
 
+@(require) import "core:io"
 import "core:mem"
 import "core:os"
 import "core:strings"
 import "core:sync"
+@(require) import "core:time"
 
 Vfs_Mode_Bit :: enum u8 {
 	Read,
@@ -129,9 +131,25 @@ vfs_os_size :: proc(file: ^Vfs_File) -> i64 {
 	return size
 }
 
+// VFS_REMOVE_RETRIES is how many times a delete Windows refuses is tried again,
+// as SQLite's os_win.c does (SQLITE_WIN32_IOERR_RETRY, 25 ms more each time):
+// a virus scanner or the search indexer holding the file it just saw refuses
+// the delete for a moment. A journal the suite removed failed that way on a
+// loaded machine five times, never alone.
+VFS_REMOVE_RETRIES :: 10
+
 @(private)
 vfs_os_remove :: proc(vfs: ^Vfs, path: string) -> Error {
-	if err := os.remove(path); err != nil do return errf(.Io, "cannot remove %s: %v", path, err)
+	err := os.remove(path)
+	when ODIN_OS == .Windows {
+		for attempt in 1 ..= VFS_REMOVE_RETRIES {
+			denied, is_io := err.(io.Error)
+			if !is_io || denied != .Permission_Denied do break
+			time.sleep(time.Duration(25 * attempt) * time.Millisecond)
+			err = os.remove(path)
+		}
+	}
+	if err != nil do return errf(.Io, "cannot remove %s: %v", path, err)
 	return ERROR_NONE
 }
 
