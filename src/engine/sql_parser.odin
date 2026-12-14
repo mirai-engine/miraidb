@@ -91,8 +91,12 @@ sql_parse :: proc(source: string) -> (Query, Error) {
 			p.current = lexer_next(&p.lexer)
 		}
 		if p.current.kind != .EOF {
+			// The message first: a string token's text lives in the query's
+			// arena, which giving it back empties and zeroes, so the error
+			// named a literal as NUL bytes.
+			err := p_fail(&p, .Sql_Syntax, "unexpected token %q", p.current.text)
 			query_arena_give(&q.arena)
-			return {}, p_fail(&p, .Sql_Syntax, "unexpected token %q", p.current.text)
+			return {}, err
 		}
 	}
 	q.statement = statement
