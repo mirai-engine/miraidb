@@ -117,3 +117,54 @@ test_a_table_that_references_itself_loads_in_linear_time :: proc(t: ^testing.T) 
 	testing.expect(t, !exec(conn, "INSERT INTO tag VALUES ('c4', 't1')"), "a committed parent deleted in the transaction is gone")
 	testing.expect(t, exec(conn, "ROLLBACK"))
 }
+
+// DROP TABLE of a parent runs SQLite's implicit DELETE while foreign keys are
+// enforced (DE-82): a child left without its parent fails the DROP, a
+// cascading one follows it, and no trigger fires. It used to pass and leave
+// the children pointing at nothing.
+@(test)
+test_dropping_a_parent_runs_the_implicit_delete :: proc(t: ^testing.T) {
+	conn, open_err := db.embed_open(":memory:")
+	if !testing.expectf(t, db.error_ok(open_err), "open: %s", open_err.message) do return
+	defer db.embed_close(conn)
+	exec :: proc(conn: ^db.Embed_Conn, sql: string) -> bool {
+		return db.error_drop(db.embed_exec(conn, sql))
+	}
+	count :: proc(t: ^testing.T, conn: ^db.Embed_Conn, sql: string) -> i64 {
+		stmt := db.embed_prepare(conn, sql)
+		if !testing.expectf(t, stmt != nil, "%s: %s", sql, db.embed_error(conn)) do return -1
+		defer db.embed_finalize(stmt)
+		has_row, err := db.embed_step(stmt)
+		if !db.error_drop(err) || !has_row do return -1
+		return db.embed_column_int(stmt, 0)
+	}
+	for sql in ([]string {
+		"PRAGMA foreign_keys = ON",
+		"CREATE TABLE p (id INTEGER PRIMARY KEY)",
+		"CREATE TABLE c (pid INTEGER REFERENCES p (id))",
+		"CREATE TABLE q (id INTEGER PRIMARY KEY)",
+		"CREATE TABLE d (qid INTEGER REFERENCES q (id) ON DELETE CASCADE)",
+		"CREATE TABLE log (x)",
+		"CREATE TRIGGER q_gone AFTER DELETE ON q BEGIN INSERT INTO log VALUES (old.id); END",
+		"INSERT INTO p VALUES (1), (2)",
+		"INSERT INTO c VALUES (1)",
+		"INSERT INTO q VALUES (1)",
+		"INSERT INTO d VALUES (1), (1)",
+	}) {
+		testing.expectf(t, exec(conn, sql), "%s: %s", sql, db.embed_error(conn))
+	}
+	testing.expect(t, !exec(conn, "DROP TABLE p"), "a parent whose child would be left is not dropped")
+	testing.expect_value(t, count(t, conn, "SELECT count(*) FROM p"), 2)
+	testing.expect(t, exec(conn, "DROP TABLE q"), db.embed_error(conn))
+	testing.expect_value(t, count(t, conn, "SELECT count(*) FROM d"), 0)
+	testing.expect_value(t, count(t, conn, "SELECT count(*) FROM log"), 0)
+	testing.expect(t, exec(conn, "DELETE FROM c"))
+	testing.expect(t, exec(conn, "DROP TABLE p"), db.embed_error(conn))
+	// With foreign keys off, the DROP does not look at the children.
+	testing.expect(t, exec(conn, "PRAGMA foreign_keys = OFF"))
+	testing.expect(t, exec(conn, "CREATE TABLE p2 (id INTEGER PRIMARY KEY)"))
+	testing.expect(t, exec(conn, "CREATE TABLE c2 (pid INTEGER REFERENCES p2 (id))"))
+	testing.expect(t, exec(conn, "INSERT INTO p2 VALUES (1)"))
+	testing.expect(t, exec(conn, "INSERT INTO c2 VALUES (1)"))
+	testing.expect(t, exec(conn, "DROP TABLE p2"), db.embed_error(conn))
+}

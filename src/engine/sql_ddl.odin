@@ -413,6 +413,36 @@ sql_exec_create_table :: proc(tx: ^Tx, stmt: Create_Table_Stmt, params: []Value)
 	return Sql_Result{kind = .Ack}, ERROR_NONE
 }
 
+// drop_table_implicit_delete is the DELETE FROM SQLite runs before it drops a
+// table that other tables reference while foreign keys are enforced: a child
+// row whose parent goes fails the DROP, or follows its ON DELETE action, and
+// no trigger fires (DE-82; the DROP used to pass and leave the children
+// pointing at nothing). A table that references only itself loses its rows
+// with it.
+@(private)
+drop_table_implicit_delete :: proc(tx: ^Tx, name: string) -> Error {
+	if tx_session(tx).foreign_keys_off do return ERROR_NONE
+	table := tx_table_probe(tx, name)
+	if table == nil do return ERROR_NONE
+	others := false
+	for child in fk_referencing(tx, table.schema.name, context.temp_allocator) {
+		others ||= !strings.equal_fold(child.table.schema.name, table.schema.name)
+	}
+	if !others do return ERROR_NONE
+	rows := make([dynamic]Row)
+	defer delete(rows)
+	if collect_err := tx_collect(tx, table.schema.name, &rows); collect_err.kind != .None do return collect_err
+	ids := make([]Row_Id, len(rows), context.temp_allocator)
+	for row, i in rows do ids[i] = row.id
+	saved := tx.no_triggers
+	tx.no_triggers = true
+	defer tx.no_triggers = saved
+	for id in ids {
+		if delete_err := tx_delete(tx, table.schema.name, id); delete_err.kind != .None do return delete_err
+	}
+	return ERROR_NONE
+}
+
 sql_exec_drop_table :: proc(tx: ^Tx, stmt: Drop_Table_Stmt) -> (Sql_Result, Error) {
 	// A program's module destroys its own table.
 	if handled, vtab_err := vtab_drop(tx, stmt.name); handled {
@@ -425,6 +455,7 @@ sql_exec_drop_table :: proc(tx: ^Tx, stmt: Drop_Table_Stmt) -> (Sql_Result, Erro
 		if virtual_err.kind != .None do return {}, virtual_err
 		return Sql_Result{kind = .Ack}, ERROR_NONE
 	}
+	if fk_err := drop_table_implicit_delete(tx, stmt.name); fk_err.kind != .None do return {}, fk_err
 	if drop_err := tx_drop_table(tx, stmt.name); drop_err.kind != .None {
 		if drop_err.kind == .Table_Not_Found && stmt.if_exists {
 			error_free(&drop_err)
