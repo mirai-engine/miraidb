@@ -8917,6 +8917,13 @@ test_json_table_functions :: proc(t: ^testing.T) {
 	defer db.error_free(&missing)
 	defer db.sql_result_destroy(&dropped_result_8592)
 	testing.expect_value(t, missing.kind, db.Error_Kind.Invalid_Argument)
+	// NULL is no document: no rows, as SQLite answers, so a join over a column
+	// with NULLs skips those rows instead of failing.
+	testing.expect_value(t, scalar(t, store, "SELECT count(*) FROM json_each(NULL)").i, i64(0))
+	testing.expect_value(t, scalar(t, store, "SELECT count(*) FROM json_tree(NULL)").i, i64(0))
+	run_done(t, store, "CREATE TABLE null_docs (id INTEGER PRIMARY KEY, doc TEXT)")
+	run_done(t, store, "INSERT INTO null_docs VALUES (1, NULL), (2, '[1, 2]')")
+	testing.expect_value(t, scalar(t, store, "SELECT group_concat(null_docs.id || ':' || j.value, ',') FROM null_docs, json_each(null_docs.doc) AS j").s, "2:1,2:2")
 }
 
 @(test)

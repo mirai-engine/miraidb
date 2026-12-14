@@ -172,6 +172,8 @@ tx_materialize_json_table :: proc(tx: ^Tx, name: string, args: []Value) -> (^Tab
 	}
 	root: Json_Value
 	parsed: bool
+	// NULL is no document: no rows, as SQLite answers.
+	empty := false
 	#partial switch args[0].kind {
 	case .String:
 		root, parsed = json_parse(args[0].s, tx.alloc)
@@ -179,7 +181,8 @@ tx_materialize_json_table :: proc(tx: ^Tx, name: string, args: []Value) -> (^Tab
 		// A JSONB document is read as the JSON it holds.
 		root, parsed = jsonb_decode(args[0].bytes, tx.alloc)
 	case .Null:
-		return nil, errf(.Invalid_Argument, "%s needs JSON text, not NULL", name)
+		empty = true
+		parsed = true
 	case:
 		return nil, errf(.Invalid_Argument, "%s needs a JSON text argument", name)
 	}
@@ -194,7 +197,8 @@ tx_materialize_json_table :: proc(tx: ^Tx, name: string, args: []Value) -> (^Tab
 		alloc   = tx.alloc,
 		next_id = 0,
 	}
-	if w.tree {
+	if empty {
+	} else if w.tree {
 		json_table_walk_tree(&w, root, value_null(), "$", "$", 0)
 	} else if root.kind == .Array || root.kind == .Object {
 		children := root.kind == .Array ? len(root.items) : len(root.keys)
