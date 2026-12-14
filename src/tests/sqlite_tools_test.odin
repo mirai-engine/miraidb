@@ -938,12 +938,13 @@ test_a_dropped_unique_index_holds_nothing :: proc(t: ^testing.T) {
 	tools_expect(t, conn, "SELECT count(*) FROM t WHERE a = 1", "2")
 }
 
-// SQLite journals a statement that writes several rows only when something in
-// it may abort it: an INSERT OR IGNORE or OR REPLACE over plain values has
-// none, so inside a transaction an error (a datatype mismatch) leaves the rows
-// before it. With a function call, or on its own, the statement is taken back.
+// A statement that fails is taken back whole, inside a transaction too, an
+// INSERT OR IGNORE or OR REPLACE over plain values included: SQLite 3.54 does.
+// 3.45, the SQLite the gates compared with until DE-106, kept the rows before
+// the failing one when the statement had no journal of its own, and this test
+// held that (DE-76).
 @(test)
-test_an_insert_without_a_statement_journal_keeps_its_rows :: proc(t: ^testing.T) {
+test_a_failed_insert_is_taken_back_whole :: proc(t: ^testing.T) {
 	store := tools_store(t)
 	defer db.store_close(store)
 	conn := db.embed_wrap(store)
@@ -954,9 +955,10 @@ test_an_insert_without_a_statement_journal_keeps_its_rows :: proc(t: ^testing.T)
 	tools_fails(t, conn, "INSERT OR REPLACE INTO t VALUES (5, 'a'), ('x', 'b')", "datatype mismatch")
 	tools_fails(t, conn, "INSERT OR IGNORE INTO t VALUES (6, zeroblob(2)), ('x', 'b')", "datatype mismatch")
 	tools_fails(t, conn, "INSERT INTO t VALUES (9, 'a'), ('x', 'b')", "datatype mismatch")
+	tools_ok(t, conn, "INSERT INTO t VALUES (10, 'kept')")
 	tools_ok(t, conn, "COMMIT")
 	tools_fails(t, conn, "INSERT OR IGNORE INTO t VALUES (7, 'a'), ('x', 'b')", "datatype mismatch")
-	tools_expect(t, conn, "SELECT k FROM t ORDER BY k", "4 5")
+	tools_expect(t, conn, "SELECT k FROM t ORDER BY k", "10")
 }
 
 // A sqlite_master that outgrows page 1 is rebuilt as a tree whose root moves to
