@@ -771,6 +771,8 @@ json_call :: proc(name: string, given: []Value) -> (Value, bool, Error) {
 			path = strings.has_prefix(args[1].s, "$") ? args[1].s : fmt.tprintf("$[\"%s\"]", args[1].s)
 		case .Int, .Uint:
 			path = fmt.tprintf("$[%s]", value_format(args[1], context.temp_allocator))
+			// A negative slot counts back from the end, as `[#-N]` does.
+			if args[1].kind == .Int && args[1].i < 0 do path = fmt.tprintf("$[#%d]", args[1].i)
 		case:
 			return value_null(), true, ERROR_NONE
 		}

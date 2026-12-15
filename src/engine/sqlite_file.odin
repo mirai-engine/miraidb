@@ -1979,8 +1979,11 @@ sqlite_import_tx :: proc(
 					}
 					strings.write_byte(&create, ')')
 				}
-				if constraint.on_delete == .Cascade do strings.write_string(&create, " ON DELETE CASCADE")
-				if constraint.on_update == .Cascade do strings.write_string(&create, " ON UPDATE CASCADE")
+				for action, k in ([2]Foreign_Key_Action{constraint.on_delete, constraint.on_update}) {
+					if fk_action_blocks(action) do continue
+					strings.write_string(&create, k == 0 ? " ON DELETE " : " ON UPDATE ")
+					strings.write_string(&create, pragma_action_name(action))
+				}
 				if constraint.deferred do strings.write_string(&create, " DEFERRABLE INITIALLY DEFERRED")
 			}
 		}

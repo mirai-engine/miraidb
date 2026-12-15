@@ -216,6 +216,39 @@ BLOCKS: list[list[str]] = [
         "SELECT b FROM v WHERE b = 'ABC'",
         "WITH c AS (SELECT b FROM ro) SELECT b FROM c WHERE b = 'aBc'",
     ],
+    # The grammar the migrators write (DE-80): an upsert's DO UPDATE ... WHERE
+    # and an INSERT ... SELECT with ON CONFLICT, DEFAULT VALUES, a negative
+    # slot after ->>, joins in parentheses, and foreign keys that SET NULL or
+    # SET DEFAULT (DE-82), declared and listed.
+    [
+        "CREATE TABLE up(k INTEGER PRIMARY KEY, v INT, n INT DEFAULT 0)",
+        "INSERT INTO up VALUES (1, 10, 0)",
+        "INSERT INTO up VALUES (1, 20, 0) ON CONFLICT (k) DO UPDATE SET v = excluded.v, n = n + 1 WHERE excluded.v > v",
+        "INSERT INTO up VALUES (1, 5, 0) ON CONFLICT (k) DO UPDATE SET v = excluded.v, n = n + 1 WHERE excluded.v > v",
+        "SELECT k, v, n FROM up",
+        "INSERT INTO up SELECT 1, 30, 0 WHERE true ON CONFLICT (k) DO UPDATE SET v = excluded.v",
+        "INSERT INTO up SELECT 2, 40, 0 WHERE true ON CONFLICT DO NOTHING",
+        "SELECT k, v, n FROM up ORDER BY k",
+        "CREATE TABLE dv(a INTEGER PRIMARY KEY, b TEXT DEFAULT 'x', c INT DEFAULT 7)",
+        "INSERT INTO dv DEFAULT VALUES",
+        "INSERT INTO dv DEFAULT VALUES",
+        "SELECT a, b, c FROM dv ORDER BY a",
+        "SELECT '[1,2,3]' ->> -1, '[1,2,3]' -> -2, '{\"a\":[4,5]}' -> '$.a' ->> -1, '[1,2,3]' ->> -4",
+        "CREATE TABLE ja(x INT)",
+        "CREATE TABLE jb(x INT, y INT)",
+        "CREATE TABLE jc(y INT, z INT)",
+        "INSERT INTO ja VALUES (1), (2)",
+        "INSERT INTO jb VALUES (1, 10), (2, 20)",
+        "INSERT INTO jc VALUES (10, 100)",
+        "SELECT ja.x, jc.z FROM (ja JOIN jb ON ja.x = jb.x) JOIN jc ON jc.y = jb.y",
+        "SELECT ja.x FROM ja JOIN (jb JOIN jc ON jb.y = jc.y) ON ja.x = jb.x",
+        "SELECT count(*) FROM ((ja JOIN jb ON ja.x = jb.x))",
+        "SELECT count(*) FROM ((SELECT x FROM ja))",
+        "CREATE TABLE par(id INTEGER PRIMARY KEY)",
+        "CREATE TABLE kid(p INT REFERENCES par(id) ON DELETE SET NULL ON UPDATE SET DEFAULT, q INT REFERENCES par(id) ON DELETE NO ACTION)",
+        "SELECT id, seq, \"table\", \"from\", \"to\", on_update, on_delete, \"match\" FROM pragma_foreign_key_list('kid') ORDER BY id",
+        "SELECT sql FROM sqlite_master WHERE name = 'kid'",
+    ],
     # Tuning pragmas keep what a connection sets, as SQLite does (DE-87).
     # Each statement runs on a connection of its own here: the reads see the
     # defaults and the sets answer what they set;

@@ -479,23 +479,31 @@ sql_exec_pragma :: proc(store: ^Store, body: string, locked: bool, tx: ^Tx = nil
 	case "foreign_key_list":
 		table, found := pragma_table(store, tx, argument)
 		if !found {
-			return pragma_result([]string{"id", "seq", "table", "from", "to", "on_update", "on_delete"}, nil, store.commit_seq), ERROR_NONE
+			return pragma_result([]string{"id", "seq", "table", "from", "to", "on_update", "on_delete", "match"}, nil, store.commit_seq), ERROR_NONE
 		}
 		result := Sql_Result{kind = .Rows, commit_seq = store.commit_seq}
-		result.columns = pragma_columns("id", "seq", "table", "from", "to", "on_update", "on_delete")
-		result.rows = make([][]Value, len(table.schema.foreign_keys))
-		for key, i in table.schema.foreign_keys {
-			row := make([]Value, 7)
-			row[0] = value_int(i64(i))
-			row[1] = value_int(0)
-			row[2] = pragma_text(key.ref_table)
-			// The catalog stores column positions; the pragma wants names.
-			row[3] = pragma_text(pragma_column_name(table, key.columns[0]))
-			row[4] = pragma_text(pragma_referenced_name(store, key, 0))
-			row[5] = pragma_text(pragma_action_name(key.on_update))
-			row[6] = pragma_text(pragma_action_name(key.on_delete))
-			result.rows[i] = row
+		result.columns = pragma_columns("id", "seq", "table", "from", "to", "on_update", "on_delete", "match")
+		// One row per column of each key; SQLite numbers the keys from the
+		// last declared.
+		rows := make([dynamic][]Value, 0, len(table.schema.foreign_keys))
+		count := len(table.schema.foreign_keys)
+		for k := count - 1; k >= 0; k -= 1 {
+			key := table.schema.foreign_keys[k]
+			for column, j in key.columns {
+				row := make([]Value, 8)
+				row[0] = value_int(i64(count - 1 - k))
+				row[1] = value_int(i64(j))
+				row[2] = pragma_text(key.ref_table)
+				// The catalog stores column positions; the pragma wants names.
+				row[3] = pragma_text(pragma_column_name(table, column))
+				row[4] = pragma_text(pragma_referenced_name(store, key, j))
+				row[5] = pragma_text(pragma_action_name(key.on_update))
+				row[6] = pragma_text(pragma_action_name(key.on_delete))
+				row[7] = pragma_text("NONE")
+				append(&rows, row)
+			}
 		}
+		result.rows = rows[:]
 		return result, ERROR_NONE
 	case "database_list":
 		result := Sql_Result{kind = .Rows, commit_seq = store.commit_seq}
@@ -1016,6 +1024,12 @@ pragma_action_name :: proc(action: Foreign_Key_Action) -> string {
 		return "CASCADE"
 	case .Restrict:
 		return "RESTRICT"
+	case .Set_Null:
+		return "SET NULL"
+	case .Set_Default:
+		return "SET DEFAULT"
+	case .No_Action:
+		return "NO ACTION"
 	}
 	return "RESTRICT"
 }

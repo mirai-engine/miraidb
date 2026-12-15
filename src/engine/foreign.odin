@@ -232,15 +232,21 @@ fk_parent_delete :: proc(
 			delete(rows)
 			continue
 		}
-		if child.fk.on_delete == .Restrict && child.fk.deferred {
+		if fk_action_blocks(child.fk.on_delete) && child.fk.deferred {
 			// The children may get a new parent before COMMIT; the commit decides.
 			fk_defer(tx, child.table.schema.name)
 			delete(rows)
 			continue
 		}
-		if child.fk.on_delete == .Restrict {
+		if fk_action_blocks(child.fk.on_delete) {
 			delete(rows)
 			return errf(.Foreign_Key_Violation, "FOREIGN KEY constraint failed")
+		}
+		if child.fk.on_delete == .Set_Null || child.fk.on_delete == .Set_Default {
+			set_err := fk_set_children(tx, child, rows[:], child.fk.on_delete, values)
+			delete(rows)
+			if set_err.kind != .None do return set_err
+			continue
 		}
 		for row in rows {
 			if cascade_err := fk_parent_delete(tx, child.table.schema.name, row.values, depth + 1); cascade_err.kind != .None {
@@ -287,14 +293,20 @@ fk_parent_update :: proc(
 			delete(rows)
 			continue
 		}
-		if child.fk.on_update == .Restrict && child.fk.deferred {
+		if fk_action_blocks(child.fk.on_update) && child.fk.deferred {
 			fk_defer(tx, child.table.schema.name)
 			delete(rows)
 			continue
 		}
-		if child.fk.on_update == .Restrict {
+		if fk_action_blocks(child.fk.on_update) {
 			delete(rows)
 			return errf(.Foreign_Key_Violation, "FOREIGN KEY constraint failed")
+		}
+		if child.fk.on_update == .Set_Null || child.fk.on_update == .Set_Default {
+			set_err := fk_set_children(tx, child, rows[:], child.fk.on_update, old_values)
+			delete(rows)
+			if set_err.kind != .None do return set_err
+			continue
 		}
 		for row in rows {
 			child_values := make([]Value, len(row.values), tx.alloc)
@@ -329,4 +341,37 @@ fk_mismatch :: proc(tx: ^Tx, child: string, fk: Foreign_Key) -> Error {
 	if parent == nil do return errf(.Invalid_Argument, "no such table: main.%s", fk.ref_table)
 	if schema_columns_unique(&parent.schema, fk.ref_columns) do return ERROR_NONE
 	return errf(.Invalid_Argument, "foreign key mismatch - \"%s\" referencing \"%s\"", child, fk.ref_table)
+}
+
+// fk_set_children is ON DELETE / ON UPDATE SET NULL and SET DEFAULT: each
+// child row's key columns become NULL, or their defaults, and the row is
+// written back as an UPDATE of those columns would write it (a SET DEFAULT
+// that names no parent fails the key, as in SQLite).
+@(private)
+fk_set_children :: proc(tx: ^Tx, child: Fk_Child, rows: []Row, action: Foreign_Key_Action, gone: []Value) -> Error {
+	schema := &child.table.schema
+	fk_columns := make([]string, len(child.fk.columns), tx.alloc)
+	for position, i in child.fk.columns do fk_columns[i] = schema.columns[position].name
+	for row in rows {
+		values := make([]Value, len(row.values), tx.alloc)
+		copy(values, row.values)
+		// A default that is the key going away names no parent: the parent
+		// row is still there while its children are written.
+		names_gone := action == .Set_Default
+		for position, i in child.fk.columns {
+			column := schema.columns[position]
+			values[position] = value_null()
+			if action == .Set_Default && column.has_default do values[position] = column.default_value
+			if values[position].kind == .Null || !value_equal(values[position], gone[child.fk.ref_columns[i]]) do names_gone = false
+		}
+		if names_gone && !tx_session(tx).foreign_keys_off {
+			return errf(.Foreign_Key_Violation, "FOREIGN KEY constraint failed")
+		}
+		saved_set := tx.update_set
+		tx.update_set = fk_columns
+		update_err := tx_update(tx, schema.name, row.id, values)
+		tx.update_set = saved_set
+		if update_err.kind != .None do return update_err
+	}
+	return ERROR_NONE
 }

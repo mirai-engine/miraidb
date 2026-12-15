@@ -6159,7 +6159,7 @@ test_foreign_key_catalog :: proc(t: ^testing.T) {
 	testing.expect_value(t, fk.ref_table, "authors")
 	testing.expect_value(t, fk.ref_columns[0], 0)
 	testing.expect_value(t, fk.on_delete, db.Foreign_Key_Action.Cascade)
-	testing.expect_value(t, fk.on_update, db.Foreign_Key_Action.Restrict)
+	testing.expect_value(t, fk.on_update, db.Foreign_Key_Action.No_Action)
 
 	// The parent must exist and key its referenced columns uniquely.
 	dropped_result_5904, missing := db.sql_execute(

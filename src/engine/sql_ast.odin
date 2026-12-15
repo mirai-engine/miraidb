@@ -402,6 +402,9 @@ Insert_Stmt :: struct {
 	table:     string,
 	columns:   []string,
 	rows:      [][]^Expr,
+	// default_values is INSERT ... DEFAULT VALUES: one row, every column its
+	// default.
+	default_values: bool,
 	// INSERT ... SELECT: the source query, when has_select is set.
 	select_stmt: Select_Stmt,
 	has_select:  bool,
@@ -409,6 +412,9 @@ Insert_Stmt :: struct {
 	// UPSERT: DO NOTHING, or DO UPDATE SET over the conflicting row.
 	conflict_do_nothing: bool,
 	conflict_assignments: []Assignment,
+	// conflict_where is DO UPDATE ... WHERE: a conflicting row it is not true
+	// for is left as it is, and the proposed one is not inserted.
+	conflict_where: ^Expr,
 	// conflict_target is ON CONFLICT (columns): the unique key whose collision
 	// the clause answers; empty for any key.
 	conflict_target: []string,

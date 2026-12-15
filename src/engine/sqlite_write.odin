@@ -973,8 +973,11 @@ sqlite_master_sql :: proc(table: ^Table, store: ^Store = nil) -> string {
 			}
 			strings.write_byte(&builder, ')')
 		}
-		if key.on_delete == .Cascade do strings.write_string(&builder, " ON DELETE CASCADE")
-		if key.on_update == .Cascade do strings.write_string(&builder, " ON UPDATE CASCADE")
+		for action, i in ([2]Foreign_Key_Action{key.on_delete, key.on_update}) {
+			if fk_action_blocks(action) do continue
+			strings.write_string(&builder, i == 0 ? " ON DELETE " : " ON UPDATE ")
+			strings.write_string(&builder, pragma_action_name(action))
+		}
 		if key.deferred do strings.write_string(&builder, " DEFERRABLE INITIALLY DEFERRED")
 	}
 	// CHECK constraints travel as written, so SQLite keeps enforcing them.

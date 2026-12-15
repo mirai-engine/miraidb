@@ -366,6 +366,20 @@ INDEX_EXPRESSION_COLUMN :: u32(0xFFFF_FFFF)
 Foreign_Key_Action :: enum u8 {
 	Restrict,
 	Cascade,
+	// Set_Null and Set_Default give the referencing rows NULL, or their
+	// columns' defaults, in the key (DE-82).
+	Set_Null,
+	Set_Default,
+	// No_Action is what a key that names no action does, and NO ACTION
+	// spelled: checked like RESTRICT, listed as SQLite lists it. A key
+	// logged before it reads as Restrict.
+	No_Action,
+}
+
+// fk_action_blocks is an action that refuses the change instead of
+// changing the children.
+fk_action_blocks :: proc(action: Foreign_Key_Action) -> bool {
+	return action == .Restrict || action == .No_Action
 }
 
 // Foreign_Key ties `columns` of a table to `ref_columns` of `ref_table`. Both

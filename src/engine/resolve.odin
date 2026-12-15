@@ -178,6 +178,7 @@ res_statement :: proc(walk: ^Res_Walk, statement: ^Statement) {
 			append(&scope.sources, excluded)
 			append(&walk.scopes, scope)
 			for assignment in s.conflict_assignments do res_expr(walk, assignment.value)
+			res_expr(walk, s.conflict_where)
 			pop(&walk.scopes)
 		}
 	case Update_Stmt:

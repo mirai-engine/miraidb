@@ -271,7 +271,9 @@ sql_exec_insert :: proc(tx: ^Tx, stmt: Insert_Stmt, params: []Value) -> (Sql_Res
 	if table_err.kind != .None do return {}, table_err
 	column_count := len(table.schema.columns)
 	positions: []int
-	if len(stmt.columns) == 0 {
+	if stmt.default_values {
+		positions = nil
+	} else if len(stmt.columns) == 0 {
 		positions = make([]int, column_count, tx.alloc)
 		for i in 0 ..< column_count do positions[i] = i
 	} else {
@@ -502,6 +504,12 @@ sql_exec_insert :: proc(tx: ^Tx, stmt: Insert_Stmt, params: []Value) -> (Sql_Res
 			conflict_source[0] = Source{table = table, row = conflict}
 			conflict_source[1] = Source{table = table, row = Row{values = values}, alias = "excluded", hidden_unqualified = true}
 			ctx.sources = conflict_source[:]
+			if stmt.conflict_where != nil {
+				// DO UPDATE ... WHERE: a row it is not true for stays as it is.
+				keep, where_err := eval_expr(&ctx, stmt.conflict_where)
+				if where_err.kind != .None do return {}, where_err
+				if !value_is_truthy(keep) do continue
+			}
 			for assignment in stmt.conflict_assignments {
 				index, found_column := schema_column_index(&table.schema, assignment.column)
 				if !found_column {

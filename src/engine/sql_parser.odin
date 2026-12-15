@@ -1121,9 +1121,20 @@ parse_select :: proc(p: ^Parser, term := false) -> Statement {
 	// FROM is optional: without it the projections evaluate once, as in
 	// `SELECT 1 + 2`.
 	if p_match_keyword(p, "from") {
+		// Parenthesized joins, `(a JOIN b ON x) JOIN c` and `a JOIN (b JOIN c
+		// ON y) ON x`, are read flat: `groups` holds, for each open
+		// parenthesis, the join it opened at (-1 before the first table).
+		groups := make([dynamic]int, 0, 0, context.temp_allocator)
+		// The count is read once: a range's bound is read again each turn.
+		leading := p_open_join_groups(p)
+		for _ in 0 ..< leading do append(&groups, -1)
 		select.from = parse_table_ref(p)
 		joins := make([dynamic]Join_Clause, 0, 1, p.alloc)
 		for {
+			if len(groups) > 0 && p_is_punct(p, ")") {
+				if !p_close_join_group(p, &groups, joins[:]) do break
+				continue
+			}
 			// `FROM a, b` is a cross join; SQLite accepts it and clients use it
 			// to attach a table-valued function to a table.
 			if p_match_punct(p, ",") {
@@ -1173,6 +1184,15 @@ parse_select :: proc(p: ^Parser, term := false) -> Statement {
 			join: Join_Clause
 			join.kind = kind
 			join.natural = natural
+			if opened := p_open_join_groups(p); opened > 0 {
+				// A group after an outer join keeps its rows apart from the
+				// table on the left; read flat it would not.
+				if kind != .Inner && kind != .Cross {
+					p_fail(p, .Sql_Unsupported, "a parenthesized join after an outer join is not supported")
+					break
+				}
+				for _ in 0 ..< opened do append(&groups, len(joins))
+			}
 			join.table = parse_table_ref(p)
 			if p_match_keyword(p, "on") {
 				join.on = parse_expression(p)
@@ -1324,6 +1344,7 @@ parse_select_tail :: proc(p: ^Parser, select: ^Select_Stmt, clauses := true, com
 // UPDATE actions, MATCH (accepted; SQLite ignores it too) and the deferral.
 @(private)
 parse_fk_clauses :: proc(p: ^Parser) -> (on_delete, on_update: Foreign_Key_Action, deferred: bool) {
+	on_delete, on_update = .No_Action, .No_Action
 	for {
 		if p_match_keyword(p, "on") {
 			if p_match_keyword(p, "delete") {
@@ -1578,10 +1599,14 @@ parse_table_ref :: proc(p: ^Parser) -> Table_Ref {
 	// A derived table: `(SELECT …) [AS] name` or `(VALUES …) [AS] name`. SQLite
 	// names an unaliased one itself, and so does this.
 	if p_match_punct(p, "(") {
+		// `((SELECT ...))`: the extra parentheses change nothing.
+		extra := 0
+		for p_match_punct(p, "(") do extra += 1
 		sub := new(Select_Stmt, p.alloc)
 		if select_stmt, ok := parse_select(p).(Select_Stmt); ok {
 			sub^ = select_stmt
 		}
+		for _ in 0 ..< extra do p_expect_punct(p, ")")
 		p_expect_punct(p, ")")
 		ref.subquery = sub
 		p.derived_count += 1
@@ -1798,12 +1823,23 @@ parse_insert :: proc(p: ^Parser) -> Statement {
 			return insert
 		}
 	}
+	// DEFAULT VALUES: one row of defaults.
+	if len(columns) == 0 && p_match_keyword(p, "default") {
+		p_expect_keyword(p, "values")
+		insert.default_values = true
+		rows := make([][]^Expr, 1, p.alloc)
+		insert.rows = rows
+		p_upsert_clause(p, &insert)
+		insert.returning = parse_returning(p)
+		return insert
+	}
 	// INSERT INTO t (cols) SELECT ...: the rows come from a query.
 	if p_is_keyword(p, "select") {
 		if select_stmt, ok := parse_select(p).(Select_Stmt); ok {
 			insert.select_stmt = select_stmt
 			insert.has_select = true
 		}
+		p_upsert_clause(p, &insert)
 		insert.returning = parse_returning(p)
 		return insert
 	}
@@ -1823,7 +1859,16 @@ parse_insert :: proc(p: ^Parser) -> Statement {
 		if !p_match_punct(p, ",") do break
 	}
 	insert.rows = rows[:]
-	// UPSERT: ON CONFLICT [(columns)] DO NOTHING | DO UPDATE SET ...
+	p_upsert_clause(p, &insert)
+	insert.returning = parse_returning(p)
+	return insert
+}
+
+// p_upsert_clause reads ON CONFLICT [(columns) [WHERE ...]] DO NOTHING | DO
+// UPDATE SET ... [WHERE ...]. The target's WHERE names a partial index,
+// which any key matching the columns answers here.
+@(private)
+p_upsert_clause :: proc(p: ^Parser, insert: ^Insert_Stmt) {
 	if p_match_keyword(p, "on") {
 		p_expect_keyword(p, "conflict")
 		if p_match_punct(p, "(") {
@@ -1841,12 +1886,13 @@ parse_insert :: proc(p: ^Parser) -> Statement {
 			}
 			p_expect_punct(p, ")")
 			if plain do insert.conflict_target = target[:]
+			if p_match_keyword(p, "where") do parse_expression(p)
 		}
-		if !p_expect_keyword(p, "do") do return insert
+		if !p_expect_keyword(p, "do") do return
 		if p_match_keyword(p, "nothing") {
 			insert.conflict_do_nothing = true
 		} else if p_match_keyword(p, "update") {
-			if !p_expect_keyword(p, "set") do return insert
+			if !p_expect_keyword(p, "set") do return
 			assignments := make([dynamic]Assignment, 0, 2, p.alloc)
 			for {
 				assignment: Assignment
@@ -1857,10 +1903,9 @@ parse_insert :: proc(p: ^Parser) -> Statement {
 				if !p_match_punct(p, ",") do break
 			}
 			insert.conflict_assignments = assignments[:]
+			if p_match_keyword(p, "where") do insert.conflict_where = parse_expression(p)
 		}
 	}
-	insert.returning = parse_returning(p)
-	return insert
 }
 
 // parse_returning reads the optional RETURNING clause of a mutation.
@@ -2493,7 +2538,17 @@ parse_create_type :: proc(p: ^Parser) -> Statement {
 parse_fk_action :: proc(p: ^Parser) -> Foreign_Key_Action {
 	if p_match_keyword(p, "cascade") do return .Cascade
 	if p_match_keyword(p, "restrict") do return .Restrict
-	p_fail(p, .Sql_Syntax, "expected CASCADE or RESTRICT")
+	if p_match_keyword(p, "set") {
+		if p_match_keyword(p, "null") do return .Set_Null
+		p_expect_keyword(p, "default")
+		return .Set_Default
+	}
+	// NO ACTION is the default: the key is checked when the statement ends.
+	if p_match_keyword(p, "no") {
+		p_expect_keyword(p, "action")
+		return .No_Action
+	}
+	p_fail(p, .Sql_Syntax, "expected CASCADE, RESTRICT, SET NULL, SET DEFAULT or NO ACTION")
 	return .Restrict
 }
 
@@ -3621,7 +3676,8 @@ parse_unary_node :: proc(p: ^Parser) -> ^Expr {
 	for expr != nil && (p_is_punct(p, "->") || p_is_punct(p, "->>")) {
 		name := p_is_punct(p, "->") ? "json_arrow" : "json_arrow_value"
 		p_advance(p)
-		path := parse_primary(p)
+		// `doc ->> -1` counts from the end of an array: the sign is the path's.
+		path := p_is_punct(p, "-") ? parse_unary(p) : parse_primary(p)
 		args := make([]^Expr, 2, p.alloc)
 		args[0] = expr
 		args[1] = path
@@ -4608,6 +4664,42 @@ parse_comment :: proc(p: ^Parser) -> Statement {
 	p_expect_keyword(p, "is")
 	stmt.comment = parse_expression(p)
 	return stmt
+}
+
+// p_open_join_groups reads the parentheses that open a group of joins, not a
+// derived table: any number of them, when the token after them is not
+// SELECT, VALUES or WITH. It answers how many it read.
+@(private)
+p_open_join_groups :: proc(p: ^Parser) -> int {
+	if !p_is_punct(p, "(") do return 0
+	lexer, saved := p_mark(p)
+	count := 0
+	for p_match_punct(p, "(") do count += 1
+	if p_is_keyword(p, "select") || p_is_keyword(p, "values") || p_is_keyword(p, "with") || p.current.kind != .Ident && p.current.kind != .Quoted_Ident {
+		p_reset(p, lexer, saved)
+		return 0
+	}
+	// `(t)` alone, a table in parentheses, is a group of one.
+	return count
+}
+
+// p_close_join_group reads the parenthesis that closes a group, and the ON
+// the group takes when it followed a JOIN: an inner join's condition, which
+// joins the group's first table, may stand anywhere in the flat list.
+@(private)
+p_close_join_group :: proc(p: ^Parser, groups: ^[dynamic]int, joins: []Join_Clause) -> bool {
+	p_expect_punct(p, ")")
+	opened := pop(groups)
+	if opened < 0 || opened >= len(joins) do return true
+	if p_match_keyword(p, "on") {
+		condition := parse_expression(p)
+		if joins[opened].on == nil {
+			joins[opened].on = condition
+		} else {
+			joins[opened].on = expr_binary(p, .And, joins[opened].on, condition)
+		}
+	}
+	return p.err.kind == .None
 }
 
 // The forms below parse in procedures of their own: their locals would

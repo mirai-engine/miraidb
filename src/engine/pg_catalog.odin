@@ -551,7 +551,18 @@ pg_column_list :: proc(b: ^strings.Builder, table: ^Table, columns: []int) {
 }
 
 pg_fk_action :: proc(action: Foreign_Key_Action) -> u8 {
-	return action == .Cascade ? 'c' : 'a'
+	switch action {
+	case .Cascade:
+		return 'c'
+	case .Set_Null:
+		return 'n'
+	case .Set_Default:
+		return 'd'
+	case .Restrict:
+		return 'r'
+	case .No_Action:
+	}
+	return 'a'
 }
 
 // pg_constraint_def is pg_get_constraintdef: the constraint as PostgreSQL
@@ -578,8 +589,8 @@ pg_constraint_def :: proc(snap: ^Pg_Snapshot, c: Pg_Constraint, alloc: mem.Alloc
 			if strings.equal_fold(other.table.schema.name, c.ref_table) do pg_column_list(&b, other.table, c.ref_columns)
 		}
 		strings.write_byte(&b, ')')
-		if c.on_update == .Cascade do strings.write_string(&b, " ON UPDATE CASCADE")
-		if c.on_delete == .Cascade do strings.write_string(&b, " ON DELETE CASCADE")
+		if c.on_update != .No_Action do strings.write_string(&b, strings.concatenate({" ON UPDATE ", pragma_action_name(c.on_update)}, context.temp_allocator))
+		if c.on_delete != .No_Action do strings.write_string(&b, strings.concatenate({" ON DELETE ", pragma_action_name(c.on_delete)}, context.temp_allocator))
 		if c.deferred do strings.write_string(&b, " DEFERRABLE INITIALLY DEFERRED")
 	case 'c':
 		strings.write_string(&b, "CHECK ((")
@@ -783,7 +794,7 @@ pg_attnums :: proc(columns: []int, alloc: mem.Allocator) -> []i64 {
 
 @(private = "file")
 pg_fk_rule :: proc(action: Foreign_Key_Action) -> string {
-	return action == .Cascade ? "CASCADE" : "NO ACTION"
+	return pragma_action_name(action)
 }
 
 @(private = "file")
