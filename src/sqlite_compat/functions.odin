@@ -825,6 +825,12 @@ result_blob :: proc(handle: rawptr, data: rawptr, n: int, destructor: rawptr) {
 	ctx := context_of(handle)
 	defer release_with(data, destructor)
 	if ctx == nil do return
+	// A NULL pointer is NULL, whatever the length, as SQLite's memory cell
+	// reads it (AUDIT-16 FAC-16).
+	if data == nil {
+		context_set(ctx, engine.value_null())
+		return
+	}
 	bytes := make([]u8, n)
 	copy(bytes, c_bytes(data, n))
 	context_set(ctx, engine.value_bytes(bytes))

@@ -116,6 +116,10 @@ def observe(lib, db, seen: dict) -> None:
     def blobby(ctx, argc, argv):
         lib.sqlite3_result_blob(ctx, b"\x00\x01\x02", 3, TRANSIENT)
 
+    def null_blob(ctx, argc, argv):
+        # A NULL pointer is NULL, whatever the length (FAC-16).
+        lib.sqlite3_result_blob(ctx, None, 3, TRANSIENT)
+
     def zeros(ctx, argc, argv):
         lib.sqlite3_result_zeroblob(ctx, lib.sqlite3_value_int64(argv[0]))
 
@@ -171,7 +175,7 @@ def observe(lib, db, seen: dict) -> None:
 
     for name, arity, func in (
         (b"describe", 1, describe), (b"numeric", 1, numeric), (b"failing", 1, failing),
-        (b"failing_plain", 0, failing_plain), (b"blobby", 0, blobby), (b"zeros", 1, zeros),
+        (b"failing_plain", 0, failing_plain), (b"blobby", 0, blobby), (b"null_blob", 0, null_blob), (b"zeros", 1, zeros),
         (b"echo", 1, echo), (b"whoami", 0, whoami), (b"pick", 1, one), (b"pick", 2, two),
         (b"aux", 0, aux), (b"subtype_of", 1, subtype_of), (b"as_json", 1, as_json),
     ):
@@ -188,7 +192,7 @@ def observe(lib, db, seen: dict) -> None:
     seen["failing with an extended code"] = first_failure(b"SELECT failing(2067)")
     seen["failing: extended errcode"] = lib.sqlite3_extended_errcode(db)
     seen["failing with a cut message"] = first_failure(b"SELECT failing_plain()")
-    seen["results"] = first_failure(b"SELECT hex(blobby()), length(zeros(5)), hex(zeros(2)), echo('t'), echo(2.5), typeof(echo(NULL))")
+    seen["results"] = first_failure(b"SELECT hex(blobby()), length(zeros(5)), hex(zeros(2)), echo('t'), echo(2.5), typeof(echo(NULL)), typeof(null_blob())")
     seen["user data and db handle"] = first_failure(b"SELECT whoami()")
     # Subtypes: what a JSON function answers is marked 74 ('J'), a function
     # that marks its own text gets it nested as JSON, and a value read back
