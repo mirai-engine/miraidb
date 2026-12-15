@@ -4,9 +4,10 @@ import "core:testing"
 
 import db "../engine"
 
-// What psycopg needed from the engine: parameters read as the type the driver
-// declared, a boolean column that takes PostgreSQL's spellings, and COPY of a
-// query.
+// What psycopg and SQLAlchemy needed from the engine (scripts/pg_drivers.py
+// runs them for real): parameters read as the type the driver declared, the
+// set-returning functions and boolean aggregates the reflection queries use,
+// casts to an enum, DROP TYPE, COPY of a query, and the catalog's answers.
 
 @(private = "file")
 drivers_store :: proc(t: ^testing.T) -> ^db.Store {
@@ -107,6 +108,72 @@ test_a_boolean_column_takes_postgresql_spellings :: proc(t: ^testing.T) {
 	testing.expect(t, run_error(t, store, "INSERT INTO flags VALUES (5, 'maybe')").kind != .None)
 }
 
+// unnest() and generate_subscripts() in the select list give a row per
+// element, advancing together; SQLAlchemy reads index columns this way.
+@(test)
+test_set_returning_functions_in_the_select_list :: proc(t: ^testing.T) {
+	store := drivers_store(t)
+	if store == nil do return
+	defer db.store_close(store)
+	run_done(t, store, "CREATE TABLE keyed (id INT PRIMARY KEY, k INT[])")
+	run_done(t, store, "INSERT INTO keyed VALUES (1, '{10,20}'), (2, '{30}'), (3, '{}')")
+	rows := run_temp(t, store, "SELECT * FROM (SELECT id, unnest(k) AS v, generate_subscripts(k, 1) AS n FROM keyed) s ORDER BY id, n")
+	if testing.expect_value(t, len(rows.rows), 3) {
+		testing.expect(t, rows.rows[0][0].i == 1 && rows.rows[0][1].i == 10 && rows.rows[0][2].i == 1)
+		testing.expect(t, rows.rows[1][0].i == 1 && rows.rows[1][1].i == 20 && rows.rows[1][2].i == 2)
+		testing.expect(t, rows.rows[2][0].i == 2 && rows.rows[2][1].i == 30 && rows.rows[2][2].i == 1)
+		testing.expect_value(t, rows.columns[1], "v")
+	}
+	// Arrays of different lengths: the shorter gives NULL past its end.
+	rows = run_temp(t, store, "SELECT unnest(ARRAY[1, 2]) AS a, unnest(ARRAY[7]) AS b")
+	if testing.expect_value(t, len(rows.rows), 2) {
+		testing.expect(t, rows.rows[1][0].i == 2 && rows.rows[1][1].kind == .Null)
+	}
+	// What would read the expanded rows at the same level is refused.
+	testing.expect(t, run_error(t, store, "SELECT unnest(k) FROM keyed ORDER BY id").kind != .None)
+}
+
+// bool_and, bool_or and every, grouped and over the whole table.
+@(test)
+test_the_boolean_aggregates :: proc(t: ^testing.T) {
+	store := drivers_store(t)
+	if store == nil do return
+	defer db.store_close(store)
+	run_done(t, store, "CREATE TABLE votes (g INT, v BOOLEAN)")
+	run_done(t, store, "INSERT INTO votes VALUES (1, true), (1, false), (2, true), (2, NULL), (3, NULL)")
+	rows := run_temp(t, store, "SELECT g, bool_and(v), bool_or(v), every(v) FROM votes GROUP BY g ORDER BY g")
+	if testing.expect_value(t, len(rows.rows), 3) {
+		testing.expect(t, !rows.rows[0][1].b && rows.rows[0][2].b && !rows.rows[0][3].b, "group 1")
+		testing.expect(t, rows.rows[1][1].b && rows.rows[1][2].b, "group 2 skips the NULL")
+		testing.expect(t, rows.rows[2][1].kind == .Null, "a group of NULLs answers NULL")
+	}
+	testing.expect(t, !scalar(t, store, "SELECT bool_and(v) FROM votes").b)
+	testing.expect(t, scalar(t, store, "SELECT bool_or(v) FROM votes").b)
+}
+
+// A cast to an enum's name reads the label, and DROP TYPE takes the enum
+// away once no column uses it. SQLAlchemy writes both.
+@(test)
+test_a_cast_to_an_enum_and_drop_type :: proc(t: ^testing.T) {
+	store := drivers_store(t)
+	if store == nil do return
+	defer db.store_close(store)
+	run_done(t, store, "CREATE TYPE mood AS ENUM ('sad', 'ok')")
+	testing.expect_value(t, scalar(t, store, "SELECT 'ok'::mood").s, "ok")
+	testing.expect_value(t, scalar(t, store, "SELECT CAST('sad' AS mood)").s, "sad")
+	testing.expect(t, run_error(t, store, "SELECT 'angry'::mood").kind != .None, "a label the enum has not")
+	testing.expect(t, run_error(t, store, "SELECT 'ok'::no_such_type").kind != .None, "a type nobody made")
+	run_done(t, store, "CREATE TABLE person (m mood)")
+	testing.expect(t, run_error(t, store, "DROP TYPE mood").kind != .None, "a column uses it")
+	run_done(t, store, "DROP TABLE person")
+	run_done(t, store, "DROP TYPE mood")
+	testing.expect(t, run_error(t, store, "SELECT 'ok'::mood").kind != .None, "dropped")
+	testing.expect(t, run_error(t, store, "DROP TYPE mood").kind != .None)
+	run_done(t, store, "DROP TYPE IF EXISTS mood")
+	run_done(t, store, "CREATE TYPE mood AS ENUM ('again')")
+	testing.expect_value(t, scalar(t, store, "SELECT 'again'::mood").s, "again")
+}
+
 // COPY (SELECT ...) TO STDOUT writes the query's rows.
 @(test)
 test_copy_of_a_query :: proc(t: ^testing.T) {
@@ -118,4 +185,29 @@ test_copy_of_a_query :: proc(t: ^testing.T) {
 	result := run_temp(t, store, "COPY (SELECT id, name FROM c WHERE id < 3 ORDER BY id) TO STDOUT")
 	testing.expect_value(t, result.message, "1\ta\n2\t\\N\n")
 	testing.expect(t, run_error(t, store, "COPY (SELECT 1) FROM STDIN").kind != .None)
+}
+
+// What SQLAlchemy's reflection asks the catalog, beyond pg_catalog_test.
+@(test)
+test_the_catalog_answers_sqlalchemy :: proc(t: ^testing.T) {
+	store := drivers_store(t)
+	if store == nil do return
+	defer db.store_close(store)
+	testing.expect_value(t, scalar(t, store, "SHOW TRANSACTION ISOLATION LEVEL").s, "serializable")
+	testing.expect_value(t, scalar(t, store, "SELECT to_regtype('integer')").i, i64(23))
+	testing.expect_value(t, scalar(t, store, "SELECT to_regtype('hstore')").kind, db.Value_Kind.Null)
+	testing.expect_value(t, scalar(t, store, "SELECT to_regclass('nothing')").kind, db.Value_Kind.Null)
+	testing.expect_value(t, scalar(t, store, "SELECT CAST('pg_catalog.pg_constraint' AS REGCLASS)").i, i64(2606))
+	run_done(t, store, "CREATE TABLE users (id INT, name VARCHAR(50), PRIMARY KEY (id), UNIQUE (name))")
+	testing.expect_value(t, scalar(t, store, "SELECT CAST(CAST(oid AS REGCLASS) AS TEXT) FROM pg_catalog.pg_class WHERE relname = 'users'").s, "users")
+	// A column named with its schema, its table and itself.
+	testing.expect_value(t, scalar(t, store, "SELECT pg_catalog.pg_class.relkind FROM pg_catalog.pg_class WHERE pg_catalog.pg_class.relname = 'users'").s, "r")
+	// A table's own UNIQUE (name) is a constraint, named as PostgreSQL names it.
+	rows := run_temp(t, store, "SELECT conname, contype FROM pg_catalog.pg_constraint WHERE conrelid = 'users'::regclass ORDER BY conname")
+	if testing.expect_value(t, len(rows.rows), 2) {
+		testing.expect_value(t, rows.rows[0][0].s, "users_name_key")
+		testing.expect_value(t, rows.rows[0][1].s, "u")
+	}
+	testing.expect_value(t, scalar(t, store, "SELECT relname FROM pg_catalog.pg_class WHERE relkind = 'i' AND relname LIKE '%name%'").s, "users_name_key")
+	testing.expect_value(t, len(run_temp(t, store, "SELECT opcname FROM pg_catalog.pg_opclass WHERE NOT opcdefault").rows), 0)
 }

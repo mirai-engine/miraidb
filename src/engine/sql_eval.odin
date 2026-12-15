@@ -401,6 +401,12 @@ eval_expr :: proc(ctx: ^Eval_Ctx, expr: ^Expr) -> (Value, Error) {
 		outer := context.allocator
 		context.allocator = ctx.tx != nil ? ctx.tx.alloc : outer
 		if sqlite_rules_on() && len(e.type_name) > 0 do return sqlite_cast(operand, e.type_name), ERROR_NONE
+		if e.named {
+			if named_err := pg_enum_cast_check(ctx.tx, e.type_name, operand); named_err.kind != .None {
+				named_err.message = strings.clone(named_err.message, outer)
+				return {}, named_err
+			}
+		}
 		value, err := value_cast(operand, e.target)
 		if len(err.message) > 0 do err.message = strings.clone(err.message, outer)
 		return value, err
@@ -1345,7 +1351,7 @@ is_aggregate_name :: proc(name: string) -> bool {
 
 // builtin_aggregate_name reports one of the engine's own aggregates.
 builtin_aggregate_name :: proc(name: string) -> bool {
-	for candidate in ([]string{"count", "sum", "avg", "min", "max", "total", "group_concat", "string_agg", "array_agg", "json_group_array", "json_group_object", "jsonb_group_array", "jsonb_group_object", "median", "percentile", "percentile_cont", "percentile_disc"}) {
+	for candidate in ([]string{"count", "sum", "avg", "min", "max", "total", "group_concat", "string_agg", "array_agg", "json_group_array", "json_group_object", "jsonb_group_array", "jsonb_group_object", "median", "percentile", "percentile_cont", "percentile_disc", "bool_and", "bool_or", "every"}) {
 		if strings.equal_fold(name, candidate) do return true
 	}
 	return false

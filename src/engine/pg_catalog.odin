@@ -438,11 +438,29 @@ pg_column_default :: proc(t: Pg_Table, position: int, alloc: mem.Allocator) -> s
 // Pg_Index is one index as PostgreSQL names it: a key a constraint made is
 // called after its table, as PostgreSQL calls it.
 pg_index_name :: proc(table: ^Table, index: ^Index_Schema, alloc: mem.Allocator) -> string {
+	if pg_index_is_table_unique(table, index) do return pg_constraint_name(table, index.columns, "key", alloc)
 	if !index.implicit do return strings.clone(index.name, alloc)
 	if len(table.schema.primary_key) > 0 && schema_index_matches(index, table.schema.primary_key) {
 		return strings.concatenate({table.schema.name, "_pkey"}, alloc)
 	}
 	return pg_constraint_name(table, index.columns, "key", alloc)
+}
+
+// pg_index_is_table_unique is the index of a table's own `UNIQUE (a, b)` that
+// nobody named: the engine calls it `<table>_key_<columns>`, PostgreSQL
+// `<table>_<columns>_key`, and it is a constraint as a column's UNIQUE is.
+// SQLAlchemy writes a unique column this way.
+pg_index_is_table_unique :: proc(table: ^Table, index: ^Index_Schema) -> bool {
+	if index.implicit || !index.unique do return false
+	b := strings.builder_make(context.temp_allocator)
+	strings.write_string(&b, table.schema.name)
+	strings.write_string(&b, "_key")
+	for position in index.columns {
+		if position < 0 || position >= len(table.schema.columns) do return false
+		strings.write_byte(&b, '_')
+		strings.write_string(&b, table.schema.columns[position].name)
+	}
+	return strings.equal_fold(strings.to_string(b), index.name)
 }
 
 pg_index_is_primary :: proc(table: ^Table, index: ^Index_Schema) -> bool {
@@ -505,7 +523,7 @@ pg_constraints :: proc(snap: ^Pg_Snapshot, alloc: mem.Allocator) -> [dynamic]Pg_
 			append(&out, c)
 		}
 		for &index, i in schema.indexes {
-			if !index.implicit || !index.unique || pg_index_is_primary(t.table, &index) do continue
+			if !(index.implicit || pg_index_is_table_unique(t.table, &index)) || !index.unique || pg_index_is_primary(t.table, &index) do continue
 			c := Pg_Constraint{kind = 'u', table = &t, columns = index.columns, index_oid = t.oid + 1 + u32(i)}
 			c.oid = next_oid(&t, &k)
 			c.name = pg_constraint_name(t.table, index.columns, "key", alloc)
@@ -667,6 +685,7 @@ PG_RELATIONS := [][2]string {
 	{"pg_catalog.pg_enum", "oid:i enumtypid:i enumsortorder:i enumlabel:s"},
 	{"pg_catalog.pg_description", "objoid:i classoid:i objsubid:i description:s"},
 	{"pg_catalog.pg_am", "oid:i amname:s amhandler:s amtype:s"},
+	{"pg_catalog.pg_opclass", "oid:i opcmethod:i opcname:s opcnamespace:i opcowner:i opcfamily:i opcintype:i opcdefault:b opckeytype:i"},
 	{"pg_catalog.pg_inherits", "inhrelid:i inhparent:i inhseqno:i inhdetachpending:b"},
 	{"pg_catalog.pg_trigger", "oid:i tgrelid:i tgparentid:i tgname:s tgfoid:i tgtype:i tgenabled:s tgisinternal:b"},
 	{"pg_catalog.pg_proc", "oid:i proname:s pronamespace:i proowner:i prolang:i prokind:s prorettype:i"},
@@ -1522,6 +1541,30 @@ pg_setting_value :: proc(session: ^Session, name: string) -> (string, bool) {
 pg_relation_oid :: proc(snap: ^Pg_Snapshot, text: string) -> (u32, bool) {
 	name := strings.trim_space(text)
 	name = strings.trim_prefix(name, "public.")
+	// The catalog's own relations have PostgreSQL's fixed oids: a query
+	// compares pg_description.classoid with 'pg_catalog.pg_constraint'::regclass.
+	switch strings.to_lower(strings.trim_prefix(name, "pg_catalog."), context.temp_allocator) {
+	case "pg_class":
+		return 1259, true
+	case "pg_type":
+		return 1247, true
+	case "pg_attribute":
+		return 1249, true
+	case "pg_proc":
+		return 1255, true
+	case "pg_constraint":
+		return 2606, true
+	case "pg_namespace":
+		return 2615, true
+	case "pg_index":
+		return 2610, true
+	case "pg_attrdef":
+		return 2604, true
+	case "pg_description":
+		return 2609, true
+	case "pg_trigger":
+		return 2620, true
+	}
 	if len(name) >= 2 && name[0] == '"' && name[len(name) - 1] == '"' do name = name[1:len(name) - 1]
 	for t in snap.tables {
 		if strings.equal_fold(t.table.schema.name, name) do return t.oid, true
@@ -1820,6 +1863,20 @@ pg_call :: proc(ctx: ^Eval_Ctx, name: string, args: []Value) -> (value: Value, h
 			oid, _ = pg_oid_arg(args[0])
 		}
 		return value_string(pg_format_type(oid, -1, context.allocator)), true, ERROR_NONE
+	case "to_regclass", "to_regtype":
+		// The lookups that answer NULL instead of failing: SQLAlchemy asks
+		// to_regtype('hstore') on every first connection.
+		if len(args) != 1 do return {}, true, errf(.Invalid_Argument, "%s() takes a name", name)
+		if args[0].kind == .Null do return value_null(), true, ERROR_NONE
+		if name == "to_regtype" {
+			oid, found := pg_type_by_name(text_of(args[0]))
+			if !found do return value_null(), true, ERROR_NONE
+			return value_int(i64(oid)), true, ERROR_NONE
+		}
+		snap := snapshot(ctx)
+		oid, found := pg_relation_oid(&snap, text_of(args[0]))
+		if !found do return value_null(), true, ERROR_NONE
+		return value_int(i64(oid)), true, ERROR_NONE
 	case "pg_typeof":
 		if len(args) != 1 do return {}, true, errf(.Invalid_Argument, "pg_typeof() takes one value")
 		return value_string(strings.clone(pg_value_type(args[0]))), true, ERROR_NONE

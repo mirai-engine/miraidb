@@ -304,6 +304,10 @@ sql_exec_pg_utility :: proc(tx: ^Tx, stmt: Pg_Utility_Stmt, params: []Value) -> 
 		for name in stmt.names {
 			if err := pg_sequence_drop(tx, name, stmt.if_exists); err.kind != .None do return {}, err
 		}
+	case .Drop_Type:
+		for name in stmt.names {
+			if err := pg_type_drop(tx, name, stmt.if_exists); err.kind != .None do return {}, err
+		}
 	case .Comment:
 		ctx := eval_context(Eval_Ctx{tx = tx, params = params})
 		text, eval_err := eval_expr(&ctx, stmt.comment)
@@ -398,7 +402,7 @@ pg_prepared_run :: proc(tx: ^Tx, stmt: Pg_Utility_Stmt, params: []Value) -> (Sql
 		}
 		text := strings.clone(kept.s, tx.alloc)
 		return sql_execute_in_tx_params(tx, text, args)
-	case .Create_Sequence, .Alter_Sequence, .Drop_Sequence, .Comment:
+	case .Create_Sequence, .Alter_Sequence, .Drop_Sequence, .Comment, .Drop_Type:
 	}
 	return ack, ERROR_NONE
 }
@@ -463,6 +467,49 @@ pg_enum_check :: proc(tx: ^Tx, type_name: string, value: Value) -> Error {
 		return errf(.Invalid_Argument, "invalid input value for enum %s: \"%s\"", e.name, text)
 	}
 	return ERROR_NONE
+}
+
+// pg_type_drop removes a type CREATE TYPE made, and an enum's labels with it.
+// A column declared with it keeps it: the drop is refused, as PostgreSQL
+// refuses it without CASCADE (which would drop the columns).
+pg_type_drop :: proc(tx: ^Tx, name: string, if_exists: bool) -> Error {
+	found := false
+	if tx_table_probe(tx, "_type") != nil {
+		existing, query_err := sql_execute_in_tx_params(tx, "SELECT 1 FROM _type WHERE name = ?", []Value{value_string(name)})
+		if query_err.kind != .None do return query_err
+		found = len(existing.rows) > 0
+		sql_result_destroy(&existing)
+	}
+	if !found {
+		if if_exists do return ERROR_NONE
+		return errf(.Invalid_Argument, "type \"%s\" does not exist", name)
+	}
+	for table_name in tx_table_names(tx, context.temp_allocator) {
+		table := tx_table_probe(tx, table_name)
+		if table == nil do continue
+		for column in table.schema.columns {
+			if strings.equal_fold(column.named_type, name) {
+				return errf(.Invalid_Argument, "cannot drop type %s because column %s of table %s uses it", name, column.name, table_name)
+			}
+		}
+	}
+	if err := pg_quiet_run(tx, "DELETE FROM _type WHERE name = ?", []Value{value_string(name)}); err.kind != .None do return err
+	if tx_table_probe(tx, PG_ENUM_TABLE) != nil {
+		if err := pg_quiet_run(tx, "DELETE FROM _pg_enum WHERE type = ?", []Value{value_string(name)}); err.kind != .None do return err
+	}
+	return ERROR_NONE
+}
+
+// pg_enum_cast_check is a cast to a type no builtin names: it is an enum the
+// catalog holds, and the value one of its labels, or the cast fails as
+// PostgreSQL's does.
+pg_enum_cast_check :: proc(tx: ^Tx, type_name: string, value: Value) -> Error {
+	if tx != nil {
+		for e in pg_enums(tx) {
+			if strings.equal_fold(e.name, type_name) do return pg_enum_check(tx, e.name, value)
+		}
+	}
+	return errf(.Invalid_Type, "type \"%s\" does not exist", type_name)
 }
 
 PG_ENUM_OID_BASE :: u32(0x6000_0000)

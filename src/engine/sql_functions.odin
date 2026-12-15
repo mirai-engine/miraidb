@@ -988,6 +988,24 @@ eval_array_relation :: proc(name: string, args: []Value) -> (Value, Error) {
 			first = parsed
 		}
 	}
+	// `x = ANY(%s)` with a list a driver sent as untyped text, `{"a",b}`: the
+	// value on the left says what its elements are.
+	if name == "array_contains" && first.kind == .String && second.kind != .Array {
+		inner := Column_Type{kind = .String}
+		#partial switch second.kind {
+		case .Int:
+			inner = Column_Type{kind = .Int, width = 8}
+		case .Float:
+			inner = Column_Type{kind = .Float, width = 8}
+		case .Bool:
+			inner = Column_Type{kind = .Bool}
+		}
+		if parsed, err := array_parse_text(first.s, inner); err.kind == .None {
+			first = parsed
+		} else {
+			error_drop(err)
+		}
+	}
 	container := first
 	needle := second
 	if name == "array_contained" {
@@ -1127,6 +1145,22 @@ eval_aggregate_named :: proc(ctx: ^Eval_Ctx, call: Call_Expr, name: string, buil
 		}
 		text := json_write(Json_Value{kind = .Array, items = items[:]}, context.allocator)
 		return value_json(value_string(text)), ERROR_NONE
+	}
+	if name == "bool_and" || name == "bool_or" || name == "every" {
+		// PostgreSQL's boolean aggregates: every value true, any value true.
+		// NULLs are skipped, and a group of none answers NULL.
+		if call.star || len(call.args) != 1 do return {}, errf(.Invalid_Argument, "%s() takes one boolean", name)
+		answer: Value
+		for sources in rows {
+			sub := ctx^
+			sub.sources = sources
+			value, value_err := eval_expr(&sub, call.args[0])
+			if value_err.kind != .None do return {}, value_err
+			folded, fold_err := agg_bool_fold(name, answer, value)
+			if fold_err.kind != .None do return {}, fold_err
+			answer = folded
+		}
+		return answer, ERROR_NONE
 	}
 	if name == "median" || name == "percentile" || name == "percentile_cont" ||
 	   name == "percentile_disc" {

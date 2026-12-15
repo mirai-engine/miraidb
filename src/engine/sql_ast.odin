@@ -275,6 +275,9 @@ Cast_Expr :: struct {
 	// type_name is the target as written, which SQLite's rules read by its
 	// affinity.
 	type_name: string,
+	// named is a target that is no builtin type: an enum created with CREATE
+	// TYPE (`'a'::mood`, which SQLAlchemy writes), checked when it runs.
+	named:     bool,
 }
 
 // Param_Expr is a positional bind parameter (`?`). Indexes start at zero in
@@ -906,6 +909,8 @@ Pg_Utility_Kind :: enum u8 {
 	Prepare,
 	Execute,
 	Deallocate,
+	// DROP TYPE name [, ...]: a type CREATE TYPE made, an enum's labels too.
+	Drop_Type,
 }
 
 // Pg_Utility_Stmt is CREATE, ALTER or DROP SEQUENCE, or COMMENT ON.
@@ -1149,6 +1154,8 @@ statement_name :: proc(statement: Statement) -> string {
 			return "ALTER SEQUENCE"
 		case .Drop_Sequence:
 			return "DROP SEQUENCE"
+		case .Drop_Type:
+			return "DROP TYPE"
 		case .Comment:
 			return "COMMENT"
 		case .Prepare:

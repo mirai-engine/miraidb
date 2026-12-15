@@ -27,8 +27,10 @@ Parser :: struct {
 	// SQLite keeps starts there (sqlite_text.odin).
 	ident_start:  int,
 	object_start: int,
-	// cast_name is the type name the last CAST target was written with.
+	// cast_name is the type name the last CAST target was written with, and
+	// cast_named says it is no builtin type (an enum's name).
 	cast_name:    string,
+	cast_named:   bool,
 	// expression_depth is how many expressions are open right now. It is one
 	// counter for the whole parser, not one per rule, because every nesting that
 	// costs stack goes through parse_expression.
@@ -299,7 +301,17 @@ parse_statement :: proc(p: ^Parser) -> Statement {
 	if p_is_keyword(p, "show") {
 		p_advance(p)
 		stmt: Show_Stmt
-		if p.current.kind == .Ident || p.current.kind == .Quoted_Ident {
+		// The settings PostgreSQL spells in several words: SQLAlchemy asks
+		// `show transaction isolation level` on every first connection.
+		if p_match_keyword(p, "transaction") {
+			p_expect_keyword(p, "isolation")
+			p_expect_keyword(p, "level")
+			stmt.name = "transaction_isolation"
+		} else if p_is_keyword(p, "time") {
+			p_advance(p)
+			p_expect_keyword(p, "zone")
+			stmt.name = "TimeZone"
+		} else if p.current.kind == .Ident || p.current.kind == .Quoted_Ident {
 			stmt.name = p_ident(p)
 		}
 		return stmt
@@ -2503,6 +2515,7 @@ pg_serial_width :: proc(upper: string) -> u8 {
 parse_cast_target :: proc(p: ^Parser) -> (Column_Type, bool) {
 	type_name := p_ident_or_keyword(p)
 	p.cast_name = type_name
+	p.cast_named = false
 	upper := strings.to_upper(type_name, context.temp_allocator)
 	kind, width, type_ok := type_kind_from_name(type_name)
 	if !type_ok {
@@ -2511,8 +2524,10 @@ parse_cast_target :: proc(p: ^Parser) -> (Column_Type, bool) {
 		}
 	}
 	if !type_ok {
-		p_fail(p, .Sql_Syntax, "unknown cast target %q", type_name)
-		return {}, false
+		// Another name is a type the catalog may hold (an enum): the value is
+		// text, and the cast checks the name and the label when it runs.
+		kind, width, type_ok = .String, 8, true
+		p.cast_named = true
 	}
 	p_skip_type_words(p, upper)
 	if p_match_punct(p, "(") {
@@ -3182,8 +3197,9 @@ parse_drop :: proc(p: ^Parser) -> Statement {
 		stmt.name = p_ident(p)
 		return stmt
 	}
-	if p_match_keyword(p, "sequence") {
-		stmt := Pg_Utility_Stmt{kind = .Drop_Sequence}
+	if p_is_keyword(p, "sequence") || p_is_keyword(p, "type") {
+		stmt := Pg_Utility_Stmt{kind = p_is_keyword(p, "type") ? .Drop_Type : .Drop_Sequence}
+		p_advance(p)
 		if p_match_keyword(p, "if") {
 			p_expect_keyword(p, "exists")
 			stmt.if_exists = true
@@ -3697,7 +3713,7 @@ parse_unary_node :: proc(p: ^Parser) -> ^Expr {
 		target, target_ok := parse_cast_target(p)
 		if !target_ok do return nil
 		e := new(Expr, p.alloc)
-		e^ = Cast_Expr{operand = expr, target = target, type_name = p.cast_name}
+		e^ = Cast_Expr{operand = expr, target = target, type_name = p.cast_name, named = p.cast_named}
 		if !expr_deepen(p, e, expr) do return nil
 		expr = e
 	}
@@ -3870,19 +3886,7 @@ parse_primary_node :: proc(p: ^Parser) -> ^Expr {
 		if p_is_keyword(p, "date") || p_is_keyword(p, "time") || p_is_keyword(p, "timestamp") || p_is_keyword(p, "timestamptz") || p_is_keyword(p, "interval") {
 			if literal := p_typed_literal(p); literal != nil do return literal
 		}
-		if p_is_keyword(p, "cast") {
-			p_advance(p)
-			p_expect_punct(p, "(")
-			operand := parse_expression(p)
-			p_expect_keyword(p, "as")
-			target, target_ok := parse_cast_target(p)
-			if !target_ok do return nil
-			p_expect_punct(p, ")")
-			e := new(Expr, p.alloc)
-			e^ = Cast_Expr{operand = operand, target = target, type_name = p.cast_name}
-			if !expr_deepen(p, e, operand) do return nil
-			return e
-		}
+		if p_is_keyword(p, "cast") do return parse_cast_call(p)
 		if p_is_keyword(p, "exists") {
 			p_advance(p)
 			p_expect_punct(p, "(")
@@ -3911,9 +3915,12 @@ parse_primary_node :: proc(p: ^Parser) -> ^Expr {
 			// A dotted chain is a qualified column: `database.table.column`
 			// keeps everything before the last part as the table name, which is
 			// how an attached table is named (`side.other_items.name`).
+			// PostgreSQL's schema in front, `pg_catalog.pg_class.relname`, is
+			// dropped: the table is named on its own in the FROM.
 			table := name
 			for p_match_punct(p, ".") {
-				table = strings.concatenate({table, ".", column_name}, p.alloc)
+				if table == name && pg_function_schema(name) do table = column_name
+				else do table = strings.concatenate({table, ".", column_name}, p.alloc)
 				column_name = p_ident(p)
 			}
 			column := node_column(p, table, column_name)
@@ -4383,6 +4390,41 @@ parse_call :: #force_no_inline proc(p: ^Parser, name: string) -> ^Expr {
 @(private)
 pg_function_schema :: proc(name: string) -> bool {
 	return strings.equal_fold(name, "pg_catalog") || strings.equal_fold(name, "public")
+}
+
+// parse_cast_call reads CAST(x AS type). Its own frame keeps parse_primary's
+// small. The object-identifier types are calls, as with `::`:
+// `CAST(x AS REGCLASS)` is pg_regclass(x), and `CAST(CAST(x AS REGCLASS) AS
+// TEXT)` the relation's name again, which is how SQLAlchemy writes them.
+@(private)
+parse_cast_call :: #force_no_inline proc(p: ^Parser) -> ^Expr {
+	p_advance(p)
+	p_expect_punct(p, "(")
+	operand := parse_expression(p)
+	p_expect_keyword(p, "as")
+	if call, is_reg := p_reg_cast(p, operand); is_reg {
+		p_expect_punct(p, ")")
+		return call
+	}
+	target, target_ok := parse_cast_target(p)
+	if !target_ok do return nil
+	p_expect_punct(p, ")")
+	if operand != nil && target.kind == .String {
+		if call, is_call := &operand^.(Call_Expr); is_call {
+			if call.name == "pg_regclass" {
+				call.name = "pg_regclass_name"
+				return operand
+			}
+			if call.name == "pg_regtype" {
+				call.name = "pg_regtype_name"
+				return operand
+			}
+		}
+	}
+	e := new(Expr, p.alloc)
+	e^ = Cast_Expr{operand = operand, target = target, type_name = p.cast_name, named = p.cast_named}
+	if !expr_deepen(p, e, operand) do return nil
+	return e
 }
 
 // p_reg_cast reads a cast to one of PostgreSQL's object-identifier types:

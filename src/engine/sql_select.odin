@@ -153,6 +153,10 @@ agg_stream_add :: proc(row_ctx: ^Eval_Ctx, stream: ^Agg_Stream) -> Error {
 			}
 		case "array_agg":
 			append(&acc.list, value_clone(value, context.allocator))
+		case "bool_and", "bool_or", "every":
+			folded, fold_err := agg_bool_fold(acc.name, acc.best, value)
+			if fold_err.kind != .None do return fold_err
+			acc.best = folded
 		case "group_concat", "string_agg":
 			if !acc.has_text {
 				if acc.builder.buf == nil do strings.builder_init(&acc.builder, context.allocator)
@@ -177,12 +181,31 @@ agg_stream_add :: proc(row_ctx: ^Eval_Ctx, stream: ^Agg_Stream) -> Error {
 	return ERROR_NONE
 }
 
+// agg_bool_fold folds one value into bool_and, bool_or or every: `so_far` is
+// NULL until a value that is not NULL arrives.
+@(private)
+agg_bool_fold :: proc(name: string, so_far: Value, value: Value) -> (Value, Error) {
+	if value.kind == .Null do return so_far, ERROR_NONE
+	flag: bool
+	#partial switch value.kind {
+	case .Bool:
+		flag = value.b
+	case .Int:
+		flag = value.i != 0
+	case:
+		return {}, errf(.Invalid_Type, "%s() expects booleans", name)
+	}
+	if so_far.kind == .Null do return value_bool(flag), ERROR_NONE
+	if name == "bool_or" do return value_bool(so_far.b || flag), ERROR_NONE
+	return value_bool(so_far.b && flag), ERROR_NONE
+}
+
 @(private)
 agg_stream_value :: proc(acc: ^Agg_Acc) -> (Value, Error) {
 	switch acc.name {
 	case "count":
 		return value_int(i64(acc.seen)), ERROR_NONE
-	case "min", "max":
+	case "min", "max", "bool_and", "bool_or", "every":
 		return value_clone(acc.best, context.allocator), ERROR_NONE
 	case "total":
 		return value_float(acc.sum_float), ERROR_NONE
@@ -556,6 +579,15 @@ sql_exec_select :: proc(tx: ^Tx, stmt: Select_Stmt, params: []Value) -> (Sql_Res
 	outer_scope := tx.select_scope
 	tx.select_scope = stmt.id
 	defer tx.select_scope = outer_scope
+	// unnest() and generate_subscripts() in the select list: run with their
+	// arrays, then one row per element (srf.odin).
+	if srf_inner, srf_kinds, has_srf, srf_err := srf_select_split(tx, stmt); has_srf {
+		if srf_err.kind != .None do return {}, srf_err
+		result, exec_err := sql_exec_select(tx, srf_inner, params)
+		if exec_err.kind != .None do return {}, exec_err
+		srf_expand(&result, srf_kinds)
+		return result, ERROR_NONE
+	}
 	// A NATURAL join becomes the USING it stands for, now the tables are known.
 	if select_has_natural_join(stmt) {
 		resolved, natural_err := natural_joins_resolve(tx, stmt)
