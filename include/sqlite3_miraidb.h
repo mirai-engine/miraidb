@@ -782,6 +782,56 @@ int           sqlite3_mutex_notheld(sqlite3_mutex *mutex);
 sqlite3_mutex *sqlite3_db_mutex(sqlite3 *db);
 void         *sqlite3_win32_utf8_to_unicode(const char *text);
 
+/* The rest of sqlite.h.in (DE-94), as a rollback-journal build without the
+** optional features answers them: sqlite3_get_table and sqlite3_free_table,
+** sqlite3_next_stmt, sqlite3_bind_blob64, sqlite3_transfer_bindings,
+** sqlite3_set_errmsg, sqlite3_profile, the automatic extensions; the WAL calls
+** do nothing on a database not in WAL mode, the snapshot calls fail, the scan
+** status calls answer "no such loop", sqlite3_normalized_sql is NULL, carray()
+** is not built in. */
+typedef struct sqlite3_snapshot sqlite3_snapshot;
+int           sqlite3_get_table(sqlite3 *db, const char *sql, char ***result, int *rows, int *columns, char **errmsg);
+void          sqlite3_free_table(char **result);
+sqlite3_stmt *sqlite3_next_stmt(sqlite3 *db, sqlite3_stmt *stmt);
+int           sqlite3_bind_blob64(sqlite3_stmt *stmt, int index, const void *data, sqlite3_uint64 length, void (*destructor)(void *));
+int           sqlite3_transfer_bindings(sqlite3_stmt *from, sqlite3_stmt *to);
+int           sqlite3_expired(sqlite3_stmt *stmt);
+const char   *sqlite3_normalized_sql(sqlite3_stmt *stmt);
+int           sqlite3_stmt_scanstatus(sqlite3_stmt *stmt, int index, int op, void *out);
+int           sqlite3_stmt_scanstatus_v2(sqlite3_stmt *stmt, int index, int op, int flags, void *out);
+void          sqlite3_stmt_scanstatus_reset(sqlite3_stmt *stmt);
+int           sqlite3_value_encoding(sqlite3_value *value);
+int           sqlite3_set_errmsg(sqlite3 *db, int code, const char *message);
+int           sqlite3_system_errno(sqlite3 *db);
+void          sqlite3_log(int code, const char *format, ...);
+void         *sqlite3_profile(sqlite3 *db, void (*callback)(void *, const char *, sqlite3_uint64), void *arg);
+int           sqlite3_auto_extension(void (*entry)(void));
+int           sqlite3_cancel_auto_extension(void (*entry)(void));
+int           sqlite3_aggregate_count(sqlite3_context *context);
+int           sqlite3_global_recover(void);
+void          sqlite3_thread_cleanup(void);
+int           sqlite3_os_init(void);
+int           sqlite3_os_end(void);
+void          sqlite3_activate_cerod(const char *pass_phrase);
+int           sqlite3_db_cacheflush(sqlite3 *db);
+int           sqlite3_setlk_timeout(sqlite3 *db, int ms, int flags);
+int           sqlite3_autovacuum_pages(sqlite3 *db, unsigned int (*callback)(void *, const char *, unsigned int, unsigned int, unsigned int), void *arg, void (*destructor)(void *));
+int           sqlite3_unlock_notify(sqlite3 *db, void (*callback)(void **args, int count), void *arg);
+int           sqlite3_wal_autocheckpoint(sqlite3 *db, int frames);
+void         *sqlite3_wal_hook(sqlite3 *db, int (*callback)(void *, sqlite3 *, const char *, int), void *arg);
+int           sqlite3_wal_checkpoint(sqlite3 *db, const char *name);
+int           sqlite3_wal_checkpoint_v2(sqlite3 *db, const char *name, int mode, int *log, int *checkpointed);
+int           sqlite3_snapshot_get(sqlite3 *db, const char *schema, sqlite3_snapshot **snapshot);
+int           sqlite3_snapshot_open(sqlite3 *db, const char *schema, sqlite3_snapshot *snapshot);
+int           sqlite3_snapshot_recover(sqlite3 *db, const char *schema);
+void          sqlite3_snapshot_free(sqlite3_snapshot *snapshot);
+int           sqlite3_snapshot_cmp(sqlite3_snapshot *a, sqlite3_snapshot *b);
+int           sqlite3_win32_set_directory(unsigned long kind, void *path);
+int           sqlite3_win32_set_directory8(unsigned long kind, const char *path);
+int           sqlite3_win32_set_directory16(unsigned long kind, const void *path);
+int           sqlite3_carray_bind(sqlite3_stmt *stmt, int index, void *array, int count, int flags, void (*destructor)(void *));
+int           sqlite3_carray_bind_v2(sqlite3_stmt *stmt, int index, void *array, int count, int flags, void (*destructor)(void *), void *destructor_arg);
+
 #ifdef __cplusplus
 }
 #endif

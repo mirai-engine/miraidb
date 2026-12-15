@@ -58,6 +58,21 @@ def declared(header_path: str, prefix: str) -> set[str]:
     return set(re.findall(rf"\b({prefix}[a-z0-9_]+)\s*\(", text))
 
 
+# Names sqlite.h.in writes before an argument list that are types, not
+# functions: `sqlite3_syscall_ptr (*xGetSystemCall)(...)`.
+SQLITE_TYPES = {"sqlite3_syscall_ptr"}
+
+
+def sqlite_header() -> set[str] | None:
+    """The function names SQLite's sqlite.h.in declares, or None without it."""
+    source = os.environ.get("MIRAIDB_SQLITE_SRC", os.path.join(ROOT, "..", "sqlite"))
+    path = os.path.join(source, "src", "sqlite.h.in")
+    if not os.path.exists(path):
+        return None
+    text = COMMENT.sub("", open(path, encoding="utf-8", errors="replace").read())
+    return set(re.findall(r"\b(sqlite3_[a-z0-9_]+)\s*\(", text))
+
+
 def compiles(cc: str, header_path: str) -> tuple[bool, str]:
     program = (
         f'#include "{os.path.join(ROOT, header_path)}"\n'
@@ -89,6 +104,22 @@ def main() -> int:
             problems += 1
         if not missing and not extra:
             print(f"{header}: {len(codes)} symbols, all declared")
+
+    # Every function SQLite's own header declares is exported (S8, DE-94),
+    # counted against sqlite.h.in when its source tree is here: a function
+    # SQLite adds is a problem until the facade has it.
+    reference = sqlite_header()
+    if reference is not None:
+        wanted = reference - SQLITE_TYPES
+        codes = exported("src/sqlite_compat", "sqlite3_")
+        lacking = sorted(wanted - codes)
+        if lacking:
+            print(f"sqlite.h.in: {len(lacking)} of {len(wanted)} functions not exported: {', '.join(lacking)}")
+            problems += 1
+        else:
+            print(f"sqlite.h.in: all {len(wanted)} functions exported")
+    else:
+        print("no SQLite source tree: skipped the count against sqlite.h.in")
 
     if args.cc:
         for _, header, _ in PAIRS:

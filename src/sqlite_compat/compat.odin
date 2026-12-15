@@ -708,6 +708,13 @@ open_database :: proc(filename: cstring, ppDb: ^rawptr, open_flags: c.int) -> c.
 	db.statements = make(map[rawptr]^Statement)
 	engine.handle_register(rawptr(db), .Sqlite_Connection)
 	ppDb^ = rawptr(db)
+	// The automatic extensions run on every new connection; one that fails
+	// fails the open, and the handle is the caller's to close (rest_api.odin).
+	if rc, message := auto_extensions_run(rawptr(db)); rc != SQLITE_OK {
+		set_error(db, message)
+		db.last_code, db.last_extended = rc, rc
+		return rc
+	}
 	return SQLITE_OK
 }
 

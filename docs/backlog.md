@@ -52,7 +52,7 @@ Rules for this file:
 | D34 | the threaded suite is green on Linux and Windows, and runs under AddressSanitizer on Windows in CI (`scripts/asan_suite.py`); the Linux CI machine's musl has no sanitizer runtime | the sanitized suite on a glibc Linux | S |
 | D36 | closed: the planner reads a partial index the query implies and an expression index for an equality with its expression; `test_partial_and_expression_indexes_answer_as_sqlite`, `scripts/plan_check.py` | — | — |
 | D37 | `multiwrite01` is ~1.3× SQLite (speed only): the schema changes still re-encode the file, and a connection catches up by reading it whole | schema changes the mirror patches, a catch-up by pages, time it in CI | M |
-| S8 | the `sqlite3_*` facade exports 265 of the 307 functions SQLite's `sqlite.h.in` declares | the other 42: statements, WAL and snapshots, legacy and platform calls | M |
+| S8 | the `sqlite3_*` facade exports all 306 functions SQLite's `sqlite.h.in` declares | done (3.6): the WAL and snapshot calls answer as a rollback-journal database does; WAL itself is DE-85 | — |
 | D39 | PostgreSQL's surface is not measured in CI; its catalog is `pg_tables` only | a probe gate, the catalog drivers and ORMs read, PostgreSQL's `GRANT` and `CREATE POLICY` | L |
 | D40 | a transaction holds the store's write lock until it commits | two writers that stage at once and conflict only at commit | L |
 | D35 | diagnostics: closed | — | — |
@@ -768,9 +768,11 @@ times `multiwrite01` against SQLite over five interleaved runs and fails past
 
 ## S8 — The rest of SQLite's C API
 
-**Now.** `include/sqlite3_miraidb.h` declares 265 of the 307 functions SQLite's
-`sqlite.h.in` declares (counted against that header, placeholders of its
-documentation left out), each answered as SQLite answers it
+**Now.** `include/sqlite3_miraidb.h` declares all 306 functions SQLite's
+`sqlite.h.in` declares (the 307th name before an argument list,
+`sqlite3_syscall_ptr`, is a type), counted against that header by
+`scripts/abi_header.py` when SQLite's source tree is there, each answered as
+SQLite answers it
 (`scripts/sqlite_abi_reference.py`, zero differences). The pre-update hook is
 done (DE-02, 2026-12-09): `sqlite3_preupdate_hook`, `_old`, `_new`, `_count`,
 `_depth` and `_blobwrite` over the engine's row event
@@ -779,10 +781,15 @@ done (DE-02, 2026-12-09): `sqlite3_preupdate_hook`, `_old`, `_new`, `_count`,
 counters and heap limits over the engine's counted heap (A6), the URI and
 filename family over filenames laid out as SQLite lays them out, the mutexes,
 and `sqlite3_is_interrupted` over the session's interrupt (A5), each group in
-the reference with zero differences. The 42 left: `bind_blob64`, `next_stmt`,
-`normalized_sql`, `get_table`, `stmt_scanstatus`, the WAL checkpoint calls and
-snapshots, the auto-extension calls, and the legacy and platform calls a
-default build of SQLite answers trivially.
+the reference with zero differences. Phase 3.6 (DE-94) added the last 41
+(`src/sqlite_compat/rest_api.odin`, `scripts/sqlite_abi_rest.py`):
+`get_table` and `free_table`, `next_stmt`, `bind_blob64`,
+`transfer_bindings`, `set_errmsg`, `value_encoding`, `profile`, the automatic
+extensions, the WAL checkpoint calls (OK with -1 frames on a database not in
+WAL mode), the snapshot calls (SQLITE_ERROR there), the scan status calls
+(no such loop without SQLITE_ENABLE_STMT_SCANSTATUS), `normalized_sql` (NULL),
+`carray_bind` (refused: no `carray()` here), and the legacy and platform
+calls a default build answers trivially.
 
 **Done when.** The facade exports every function of `sqlite.h.in` but the
 placeholders, the count is measured against that header instead of a written
