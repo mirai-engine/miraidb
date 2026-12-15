@@ -182,24 +182,24 @@ def main() -> int:
         messages = client.query("COPY c TO STDOUT")
         kinds = [kind for kind, _ in messages]
         check(
-            "COPY TO STDOUT answers CopyOutResponse, CopyData, CopyDone",
-            kinds[:3] == [b"H", b"d", b"c"],
+            "COPY TO STDOUT answers CopyOutResponse, a CopyData per row, CopyDone",
+            kinds[:4] == [b"H", b"d", b"d", b"c"],
             kinds,
         )
         check(
-            "the CopyOutResponse names the columns",
-            kinds and struct.unpack("!h", messages[0][1][2:4])[0] == 2,
+            "the CopyOutResponse is a one-byte format, the column count and a format each",
+            kinds and messages[0][1] == b"\x00" + struct.pack("!hhh", 2, 0, 0),
             messages[0][1] if messages else None,
         )
         check(
-            "the data is the text form of the table",
-            kinds and messages[1][1] == b"1\tfirst\n2\t\\N\n",
-            messages[1][1] if len(messages) > 1 else None,
+            "the data is the text form of the table, a row per message",
+            len(messages) > 2 and [messages[1][1], messages[2][1]] == [b"1\tfirst\n", b"2\t\\N\n"],
+            messages[1:3],
         )
         check(
             "the copy ends with its count",
-            kinds and messages[3][1].startswith(b"COPY 2"),
-            messages[3] if len(messages) > 3 else None,
+            len(messages) > 4 and messages[4][1].startswith(b"COPY 2"),
+            messages[4] if len(messages) > 4 else None,
         )
 
         # CSV with a header, a quoted separator and a quote inside a field.

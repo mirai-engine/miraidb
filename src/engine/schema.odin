@@ -1074,6 +1074,10 @@ value_coerce_strict :: proc(v: Value, t: Column_Type) -> (Value, Error) {
 			return value_bool(v.i != 0), ERROR_NONE
 		case .Uint:
 			return value_bool(v.u != 0), ERROR_NONE
+		case .String:
+			// PostgreSQL's spellings, as a quoted literal or a driver's text
+			// parameter writes a boolean: 't', 'true', 'yes', 'on', '1'...
+			if flag, ok := pg_bool_text(v.s); ok do return value_bool(flag), ERROR_NONE
 		}
 	case .Int:
 		if t.width == 16 {

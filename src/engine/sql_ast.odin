@@ -829,6 +829,8 @@ Copy_Format :: enum u8 {
 // `from` is the direction; `target` says where the bytes come from or go.
 Copy_Stmt :: struct {
 	table:     string,
+	// query is `COPY (SELECT ...) TO`: its rows instead of a table's.
+	query:     ^Select_Stmt,
 	columns:   []string,
 	from:      bool,
 	target:    Copy_Target,

@@ -481,16 +481,17 @@ copy_option_from_name :: proc(name: string) -> (Copy_Option, bool) {
 parse_copy :: proc(p: ^Parser) -> Statement {
 	p_expect_keyword(p, "copy")
 	stmt: Copy_Stmt
-	if p.current.kind == .Punct && p.current.text == "(" {
-		p_fail(
-			p,
-			.Sql_Unsupported,
-			"COPY of a query is not supported: copy a table, or run a SELECT and write its rows",
-		)
-		return stmt
-	}
-	stmt.table = p_ident(p)
 	if p_match_punct(p, "(") {
+		// COPY (SELECT ...) TO: the query's rows, which psycopg and pandas
+		// read this way.
+		stmt.query = parse_scalar_subquery(p)
+		p_expect_punct(p, ")")
+		if p_is_keyword(p, "from") {
+			p_fail(p, .Sql_Syntax, "COPY (query) can only be copied TO")
+			return stmt
+		}
+	} else do stmt.table = p_ident(p)
+	if stmt.query == nil && p_match_punct(p, "(") {
 		names := make([dynamic]string, 0, 4, p.alloc)
 		for {
 			append(&names, p_ident(p))

@@ -402,6 +402,7 @@ copy_writer_write_csv :: proc(builder: ^strings.Builder, text: string, delimiter
 // or the table's. The wire answers a COPY with this count, so a driver knows what
 // to expect.
 copy_column_count :: proc(tx: ^Tx, stmt: Copy_Stmt) -> int {
+	if stmt.query != nil do return 0
 	if len(stmt.columns) > 0 do return len(stmt.columns)
 	if table := tx_table_probe(tx, stmt.table); table != nil do return len(table.schema.columns)
 	return 0
@@ -409,7 +410,20 @@ copy_column_count :: proc(tx: ^Tx, stmt: Copy_Stmt) -> int {
 
 // copy_rows_to_text renders the table's rows in the statement's format. The
 // columns are the ones the statement names, or every column in schema order.
-copy_rows_to_text :: proc(tx: ^Tx, stmt: Copy_Stmt, alloc: mem.Allocator) -> (string, int, Error) {
+copy_rows_to_text :: proc(tx: ^Tx, stmt: Copy_Stmt, alloc: mem.Allocator, row_ends: ^[dynamic]int = nil, column_count: ^int = nil) -> (string, int, Error) {
+	if stmt.query != nil {
+		result, query_err := sql_exec_select(tx, stmt.query^, nil)
+		if query_err.kind != .None do return "", 0, query_err
+		defer sql_result_destroy(&result)
+		if column_count != nil do column_count^ = len(result.columns)
+		writer := copy_writer_make(stmt, result.columns, tx.alloc)
+		if row_ends != nil && strings.builder_len(writer.builder) > 0 do append(row_ends, strings.builder_len(writer.builder))
+		for row in result.rows {
+			copy_writer_row(&writer, row)
+			if row_ends != nil do append(row_ends, strings.builder_len(writer.builder))
+		}
+		return strings.clone(strings.to_string(writer.builder), alloc), len(result.rows), ERROR_NONE
+	}
 	table, table_err := tx_table(tx, stmt.table)
 	if table_err.kind != .None do return "", 0, table_err
 	positions: []int
@@ -445,10 +459,14 @@ copy_rows_to_text :: proc(tx: ^Tx, stmt: Copy_Stmt, alloc: mem.Allocator) -> (st
 	// The builder and each field's text live in the transaction's arena; only
 	// the finished text is cloned out. In `alloc` every field's text stayed.
 	writer := copy_writer_make(stmt, names, tx.alloc)
+	// row_ends, when asked for, is where the header and each row end: the wire
+	// sends one CopyData per row, as PostgreSQL does and psycopg reads.
+	if row_ends != nil && strings.builder_len(writer.builder) > 0 do append(row_ends, strings.builder_len(writer.builder))
 	projected := make([]Value, len(positions), tx.alloc)
 	for row in rows {
 		for position, i in positions do projected[i] = row.values[position]
 		copy_writer_row(&writer, projected)
+		if row_ends != nil do append(row_ends, strings.builder_len(writer.builder))
 	}
 	text := strings.to_string(writer.builder)
 	text = strings.clone(text, alloc)

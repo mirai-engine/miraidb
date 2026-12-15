@@ -6,6 +6,7 @@ import "core:crypto/pbkdf2"
 import "core:crypto/hash"
 import "core:encoding/base64"
 import "core:fmt"
+import "core:math"
 import "core:mem"
 import "core:mem/virtual"
 import "core:strings"
@@ -496,6 +497,22 @@ Pg_Copy :: struct {
 	query:  Query,
 	stmt:   Copy_Stmt,
 	buffer: [dynamic]u8,
+	// extended is a COPY an Execute started: its client already sent the Sync
+	// that ends the exchange and sends another after CopyDone, so the copy
+	// ends without a ReadyForQuery of its own (libpq, and psycopg on it).
+	extended: bool,
+}
+
+// pg_copy_ready ends a COPY FROM STDIN. A simple Query's copy owns its
+// ReadyForQuery; an Execute's leaves it to the client's next Sync and, after an
+// error, skips what the client sends until then.
+@(private)
+pg_copy_ready :: proc(out: ^[dynamic]u8, session: ^Pg_Session, extended: bool) {
+	if extended {
+		if pg_has_error(out[:]) do session.skip = true
+		return
+	}
+	pg_append(out, pg_ready_for_query(pg_session_status(session)))
 }
 
 @(private)
@@ -514,7 +531,12 @@ pg_copy_message :: proc(host: ^Host, session: ^Pg_Session, data: []u8) -> []u8 {
 	length := int(pg_get_i32(data, 1))
 	if length < 4 || 1 + length > len(data) do return pg_error_response("bad COPY message")
 	body := data[5:1 + length]
+	extended := session.copy.extended
 	switch kind {
+	case 'S', 'H':
+		// PostgreSQL ignores Sync and Flush in copy-in mode: an Execute's client
+		// sent its Sync before the rows.
+		return nil
 	case 'd':
 		// The rows are held until CopyDone, so what one COPY may send is capped:
 		// without it a client grew the server by every byte it streamed (AUDIT-16
@@ -526,7 +548,7 @@ pg_copy_message :: proc(host: ^Host, session: ^Pg_Session, data: []u8) -> []u8 {
 			if session.tx != nil do session.failed = true
 			out := make([dynamic]u8, 0, 128)
 			pg_append(&out, pg_error_response(fmt.tprintf("COPY data is more than the %d MiB one COPY may send: split it into several", PG_MAX_COPY_BYTES >> 20), "54000"))
-			pg_append(&out, pg_ready_for_query(pg_session_status(session)))
+			pg_copy_ready(&out, session, extended)
 			return out[:]
 		}
 		append(&session.copy.buffer, ..body)
@@ -540,7 +562,7 @@ pg_copy_message :: proc(host: ^Host, session: ^Pg_Session, data: []u8) -> []u8 {
 		if session.tx != nil do session.failed = true
 		out := make([dynamic]u8, 0, 128)
 		pg_append(&out, pg_error_response(fmt.tprintf("COPY from stdin failed: %s", reason), "57014"))
-		pg_append(&out, pg_ready_for_query(pg_session_status(session)))
+		pg_copy_ready(&out, session, extended)
 		return out[:]
 	case 'c':
 		out := make([dynamic]u8, 0, 128)
@@ -550,7 +572,7 @@ pg_copy_message :: proc(host: ^Host, session: ^Pg_Session, data: []u8) -> []u8 {
 			session.copy = nil
 			pg_append(&out, pg_error_from(locked))
 			error_free(&locked)
-			pg_append(&out, pg_ready_for_query(pg_session_status(session)))
+			pg_copy_ready(&out, session, extended)
 			return out[:]
 		}
 		count, insert_err := copy_insert(tx, session.copy.stmt, string(session.copy.buffer[:]))
@@ -561,19 +583,19 @@ pg_copy_message :: proc(host: ^Host, session: ^Pg_Session, data: []u8) -> []u8 {
 			if own do tx_rollback(tx)
 			pg_append(&out, pg_error_from(insert_err))
 			error_free(&insert_err)
-			pg_append(&out, pg_ready_for_query(pg_session_status(session)))
+			pg_copy_ready(&out, session, extended)
 			return out[:]
 		}
 		if own {
 			if commit_err := tx_commit(tx); commit_err.kind != .None {
 				pg_append(&out, pg_error_from(commit_err))
 				error_free(&commit_err)
-				pg_append(&out, pg_ready_for_query(pg_session_status(session)))
+				pg_copy_ready(&out, session, extended)
 				return out[:]
 			}
 		}
 		pg_append(&out, pg_command_complete(fmt.tprintf("COPY %d", count)))
-		pg_append(&out, pg_ready_for_query(pg_session_status(session)))
+		pg_copy_ready(&out, session, extended)
 		return out[:]
 	}
 	return pg_error_response("unexpected message during COPY FROM STDIN")
@@ -602,6 +624,13 @@ pg_copy_parse :: proc(sql: string) -> (Copy_Stmt, Query, bool) {
 	if stmt, is_copy := query.statement.(Copy_Stmt); is_copy do return stmt, query, true
 	query_destroy(&query)
 	return {}, {}, false
+}
+
+// pg_is_copy says a statement starts with COPY: the cheap test before a parse.
+@(private)
+pg_is_copy :: proc(sql: string) -> bool {
+	trimmed := strings.trim_left_space(sql)
+	return len(trimmed) >= 4 && strings.equal_fold(trimmed[:4], "copy")
 }
 
 // pg_copy_start answers a COPY that a client drives: CopyInResponse for FROM
@@ -649,8 +678,10 @@ pg_copy_start :: proc(host: ^Host, session: ^Pg_Session, out: ^[dynamic]u8, sql:
 		error_free(&locked)
 		return true
 	}
-	text, count, copy_err := copy_rows_to_text(tx, stmt, context.temp_allocator)
-	columns := copy_column_count(tx, stmt)
+	row_ends := make([dynamic]int, 0, 64, context.temp_allocator)
+	query_columns := 0
+	text, count, copy_err := copy_rows_to_text(tx, stmt, context.temp_allocator, &row_ends, &query_columns)
+	columns := stmt.query != nil ? query_columns : copy_column_count(tx, stmt)
 	if own do tx_end(tx)
 	query_destroy(&query)
 	if copy_err.kind != .None {
@@ -659,7 +690,11 @@ pg_copy_start :: proc(host: ^Host, session: ^Pg_Session, out: ^[dynamic]u8, sql:
 		return true
 	}
 	pg_append(out, pg_copy_response('H', columns))
-	pg_append(out, pg_message('d', transmute([]u8)text))
+	start := 0
+	for end in row_ends {
+		pg_append(out, pg_message('d', transmute([]u8)text[start:end]))
+		start = end
+	}
 	pg_append(out, pg_message('c', nil))
 	pg_append(out, pg_command_complete(fmt.tprintf("COPY %d", count)))
 	return true
@@ -667,8 +702,11 @@ pg_copy_start :: proc(host: ^Host, session: ^Pg_Session, out: ^[dynamic]u8, sql:
 
 @(private)
 pg_copy_response :: proc(kind: u8, columns: int) -> []u8 {
-	body := make([dynamic]u8, 0, 2 + 2 + 2 * columns)
-	pg_put_i16(&body, 0) // every column is text
+	body := make([dynamic]u8, 0, 1 + 2 + 2 * columns)
+	// The overall format is one byte (Int8), then the column count and a
+	// format per column. Two bytes here made libpq read the count as 0 and
+	// wait forever: a socket client that read the same layout never noticed.
+	append(&body, 0) // every column is text
 	pg_put_i16(&body, i16(columns))
 	for _ in 0 ..< columns do pg_put_i16(&body, 0)
 	out := pg_message(kind, body[:])
@@ -746,8 +784,10 @@ pg_no_data :: proc() -> []u8 {
 	return pg_message('n', nil)
 }
 
-// pg_value_from_text turns one text-format parameter into a value, guessing the
-// type the same way the SQL layer would coerce a literal.
+// pg_value_from_text turns one text-format parameter whose type the client left
+// open into a value. Only a number is guessed: PostgreSQL types such a parameter
+// by where it lands, and a column coerces a number written as text back; 'null',
+// 'true' and 'false' are text the client sent, never NULL or a boolean.
 pg_value_from_text :: proc(text: string) -> Value {
 	// Only a number written the one way it would be printed back is read as
 	// one: '00123', '0x10' and '1_000' stay text, and an integer past 64 bits
@@ -764,10 +804,198 @@ pg_value_from_text :: proc(text: string) -> Value {
 	if pg_text_is_real(text) {
 		if number, ok := strconv.parse_f64(text); ok do return value_float(number)
 	}
-	if strings.equal_fold(text, "true") do return value_bool(true)
-	if strings.equal_fold(text, "false") do return value_bool(false)
-	if strings.equal_fold(text, "null") do return value_null()
 	return value_string(strings.clone(text))
+}
+
+// pg_bool_text reads PostgreSQL's spellings of a boolean: t, true, y, yes, on
+// and 1, and their opposites, in any case and with blanks around.
+pg_bool_text :: proc(input: string) -> (value: bool, ok: bool) {
+	text := strings.trim_space(input)
+	switch {
+	case strings.equal_fold(text, "t"), strings.equal_fold(text, "true"), strings.equal_fold(text, "y"),
+	     strings.equal_fold(text, "yes"), strings.equal_fold(text, "on"), text == "1":
+		return true, true
+	case strings.equal_fold(text, "f"), strings.equal_fold(text, "false"), strings.equal_fold(text, "n"),
+	     strings.equal_fold(text, "no"), strings.equal_fold(text, "off"), text == "0":
+		return false, true
+	}
+	return false, false
+}
+
+// pg_decode_text_param reads a text parameter as the type the client declared
+// for it. A type the engine keeps as text (date, time, json, uuid) stays text;
+// an open one (OID 0) is guessed by pg_value_from_text.
+@(private)
+pg_decode_text_param :: proc(text: string, oid: u32) -> (Value, bool) {
+	switch oid {
+	case 25, 1043, 1042, 18, 19, 114, 3802, 1082, 1083, 1266, 2950:
+		return value_string(strings.clone(text)), true
+	case 16:
+		flag, ok := pg_bool_text(text)
+		return value_bool(flag), ok
+	case 20, 21, 23, 26:
+		number, ok := parse_i64_decimal(strings.trim_space(text))
+		return value_int(number), ok
+	case 700, 701, 1700:
+		trimmed := strings.trim_space(text)
+		if number, ok := parse_i64_decimal(trimmed); ok && pg_text_is_decimal(trimmed) do return value_int(number), true
+		number, ok := strconv.parse_f64(trimmed)
+		return value_float(number), ok
+	case 1114, 1184:
+		us, ok := pg_timestamp_parse(text)
+		return value_timestamp(Timestamp(us)), ok
+	case 1186:
+		us, ok := pg_interval_parse(text)
+		return value_duration(Duration(us)), ok
+	case 1000, 1005, 1007, 1016, 1021, 1022, 1231, 1009, 1015, 1014, 1115:
+		// An array literal, `{1,2}`: psycopg sends a list this way, typed by
+		// its elements, for `x = ANY(%s)`.
+		inner: Column_Type
+		switch oid {
+		case 1000:
+			inner = Column_Type{kind = .Bool}
+		case 1005, 1007, 1016:
+			inner = Column_Type{kind = .Int, width = 8}
+		case 1021, 1022, 1231:
+			inner = Column_Type{kind = .Float, width = 8}
+		case 1115:
+			inner = Column_Type{kind = .Timestamp}
+		case:
+			inner = Column_Type{kind = .String}
+		}
+		parsed, parse_err := array_parse_text(text, inner)
+		if parse_err.kind != .None {
+			error_free(&parse_err)
+			return value_string(strings.clone(text)), true
+		}
+		return value_clone(parsed, context.allocator), true
+	case 17:
+		// bytea in its hex form; anything else is the bytes as sent.
+		if strings.has_prefix(text, "\\x") {
+			hex := text[2:]
+			if len(hex) % 2 != 0 do return {}, false
+			raw := make([]u8, len(hex) / 2)
+			for i in 0 ..< len(raw) {
+				high, high_ok := pg_hex_digit(hex[i * 2])
+				low, low_ok := pg_hex_digit(hex[i * 2 + 1])
+				if !high_ok || !low_ok {
+					delete(raw)
+					return {}, false
+				}
+				raw[i] = high << 4 | low
+			}
+			return value_bytes(raw), true
+		}
+		raw := make([]u8, len(text))
+		copy(raw, text)
+		return value_bytes(raw), true
+	}
+	return pg_value_from_text(text), true
+}
+
+@(private)
+pg_hex_digit :: proc(c: u8) -> (u8, bool) {
+	switch c {
+	case '0' ..= '9':
+		return c - '0', true
+	case 'a' ..= 'f':
+		return c - 'a' + 10, true
+	case 'A' ..= 'F':
+		return c - 'A' + 10, true
+	}
+	return 0, false
+}
+
+@(private)
+pg_get_i64 :: proc(data: []u8, at: int) -> i64 {
+	big := u64(0)
+	for byte in data[at:at + 8] do big = big << 8 | u64(byte)
+	return i64(big)
+}
+
+// PG_EPOCH_US is 2000-01-01 in microseconds since 1970: PostgreSQL's binary
+// dates and timestamps count from it.
+PG_EPOCH_US :: i64(946_684_800_000_000)
+
+// pg_decode_binary_numeric reads numeric's binary form (digit count, weight,
+// sign, scale, then base-10000 digits) into its text, then into a number.
+@(private)
+pg_decode_binary_numeric :: proc(data: []u8) -> (Value, bool) {
+	if len(data) < 8 do return {}, false
+	count := int(u16(data[0]) << 8 | u16(data[1]))
+	weight := int(i16(u16(data[2]) << 8 | u16(data[3])))
+	sign := u16(data[4]) << 8 | u16(data[5])
+	scale := int(u16(data[6]) << 8 | u16(data[7]))
+	if len(data) != 8 + count * 2 || scale > 1000 do return {}, false
+	if sign == 0xC000 do return value_float(math.nan_f64()), true
+	if sign != 0 && sign != 0x4000 do return {}, false
+	builder := strings.builder_make(context.temp_allocator)
+	if sign == 0x4000 do strings.write_byte(&builder, '-')
+	digit :: proc(data: []u8, i, count: int) -> int {
+		if i < 0 || i >= count do return 0
+		return int(u16(data[8 + i * 2]) << 8 | u16(data[9 + i * 2]))
+	}
+	if weight < 0 {
+		strings.write_byte(&builder, '0')
+	} else {
+		for i in 0 ..= weight {
+			if i == 0 do fmt.sbprintf(&builder, "%d", digit(data, i, count))
+			else do fmt.sbprintf(&builder, "%04d", digit(data, i, count))
+		}
+	}
+	if scale > 0 {
+		strings.write_byte(&builder, '.')
+		fraction := strings.builder_make(context.temp_allocator)
+		for i := weight + 1; len(strings.to_string(fraction)) < scale; i += 1 {
+			fmt.sbprintf(&fraction, "%04d", digit(data, i, count))
+		}
+		strings.write_string(&builder, strings.to_string(fraction)[:scale])
+	}
+	text := strings.to_string(builder)
+	if scale == 0 {
+		if number, ok := parse_i64_decimal(text); ok do return value_int(number), true
+	}
+	number, ok := strconv.parse_f64(text)
+	return value_float(number), ok
+}
+
+// pg_decode_binary_array reads a one-dimensional array in binary form, each
+// element decoded as its declared element type.
+@(private)
+pg_decode_binary_array :: proc(data: []u8) -> (Value, bool) {
+	if len(data) < 12 do return {}, false
+	dims := int(pg_get_i32(data, 0))
+	element_oid := u32(pg_get_i32(data, 8))
+	if dims == 0 do return Value{kind = .Array, list = make([]Value, 0)}, true
+	if dims != 1 || len(data) < 20 do return {}, false
+	count := int(pg_get_i32(data, 12))
+	if count < 0 || count > (len(data) - 20) / 4 do return {}, false
+	items := make([]Value, count)
+	at := 20
+	for i in 0 ..< count {
+		if at + 4 > len(data) {
+			for item in items[:i] do value_deep_free(item, context.allocator)
+			delete(items)
+			return {}, false
+		}
+		length := int(pg_get_i32(data, at))
+		at += 4
+		if length < 0 {
+			items[i] = value_null()
+			continue
+		}
+		item: Value
+		ok := false
+		if length <= len(data) - at do item, ok = pg_decode_param(data[at:at + length], true, element_oid)
+		if !ok {
+			for decoded in items[:i] do value_deep_free(decoded, context.allocator)
+			delete(items)
+			return {}, false
+		}
+		items[i] = item
+		at += length
+	}
+	return Value{kind = .Array, list = items}, true
 }
 
 // pg_text_is_decimal says a text is an integer in its canonical form: an
@@ -800,15 +1028,44 @@ pg_text_is_real :: proc(text: string) -> bool {
 	return !(len(digits) > 1 && digits[0] == '0' && digits[1] >= '0' && digits[1] <= '9')
 }
 
-// pg_decode_param turns one Bind parameter into a value. Text parameters are
-// guessed by shape; binary parameters need the OID the client declared.
+// pg_decode_param turns one Bind parameter into a value. A text parameter is
+// read as the type the client declared, or guessed by shape when it declared
+// none; a binary one needs the declared type. A driver sends dates, timestamps,
+// numerics and arrays in binary (psycopg does).
 pg_decode_param :: proc(data: []u8, binary: bool, oid: u32) -> (Value, bool) {
-	if !binary {
-		// A parameter the client declared as text is text, whatever it looks like.
-		if oid == 25 || oid == 1043 || oid == 1042 do return value_string(strings.clone(string(data))), true
-		return pg_value_from_text(string(data)), true
-	}
+	if !binary do return pg_decode_text_param(string(data), oid)
 	switch oid {
+	case 26: // oid
+		if len(data) != 4 do return {}, false
+		return value_int(i64(u32(pg_get_i32(data, 0)))), true
+	case 1114, 1184: // timestamp, timestamptz: microseconds from 2000-01-01
+		if len(data) != 8 do return {}, false
+		return value_timestamp(Timestamp(pg_get_i64(data, 0) + PG_EPOCH_US)), true
+	case 1082: // date: days from 2000-01-01, kept as its text
+		if len(data) != 4 do return {}, false
+		year, month, day := db_civil_from_days(i64(i32(pg_get_i32(data, 0))) + PG_EPOCH_US / US_PER_DAY)
+		return value_string(fmt.aprintf("%04d-%02d-%02d", year, month, day)), true
+	case 1083: // time: microseconds since midnight, kept as its text
+		if len(data) != 8 do return {}, false
+		us := pg_get_i64(data, 0)
+		if us < 0 || us > US_PER_DAY do return {}, false
+		seconds, micros := us / 1_000_000, us % 1_000_000
+		if micros == 0 do return value_string(fmt.aprintf("%02d:%02d:%02d", seconds / 3600, seconds / 60 % 60, seconds % 60)), true
+		return value_string(fmt.aprintf("%02d:%02d:%02d.%06d", seconds / 3600, seconds / 60 % 60, seconds % 60, micros)), true
+	case 1186: // interval: microseconds, days, months (a month is thirty days)
+		if len(data) != 16 do return {}, false
+		days := i64(i32(pg_get_i32(data, 8)))
+		months := i64(i32(pg_get_i32(data, 12)))
+		return value_duration(Duration(pg_get_i64(data, 0) + (days + months * 30) * US_PER_DAY)), true
+	case 1700:
+		return pg_decode_binary_numeric(data)
+	case 114: // json is its text
+		return value_string(strings.clone(string(data))), true
+	case 3802: // jsonb: a version byte, then the text
+		if len(data) < 1 || data[0] != 1 do return {}, false
+		return value_string(strings.clone(string(data[1:]))), true
+	case 1000, 1001, 1005, 1007, 1016, 1021, 1022, 1009, 1015, 1014, 2951, 1115, 1182, 1231:
+		return pg_decode_binary_array(data)
 	case 21: // int2
 		if len(data) != 2 do return {}, false
 		return value_int(i64(i16(u16(data[0]) << 8 | u16(data[1])))), true
@@ -1245,10 +1502,10 @@ pg_handle_session_message_in :: proc(
 			return pg_out_fail(&out, pg_error_response("bad Bind: parameter count")), true
 		}
 		params := make([dynamic]Value, 0, param_count)
-		bind_fail :: proc(params: ^[dynamic]Value, message: string) -> []u8 {
+		bind_fail :: proc(params: ^[dynamic]Value, message: string, code := "XX000") -> []u8 {
 			for value in params do value_deep_free(value, context.allocator)
 			delete(params^)
-			return pg_error_response(message)
+			return pg_error_response(message, code)
 		}
 		for param_index in 0 ..< param_count {
 			if len(cursor) < 4 do return pg_out_fail(&out, bind_fail(&params, "bad Bind parameter")), true
@@ -1264,7 +1521,11 @@ pg_handle_session_message_in :: proc(
 			if param_index < len(statement.param_types) do var_oid = statement.param_types[param_index]
 			decoded, decode_ok := pg_decode_param(cursor[:param_length], binary, var_oid)
 			if !decode_ok {
-				return bind_fail(&params, fmt.tprintf("cannot decode parameter %d (oid %d)", param_index + 1, var_oid)), true
+				// A value that does not read as its type is the client's mistake,
+				// not a broken stream: PostgreSQL answers 22P02 and the session
+				// goes on after the next Sync.
+				pg_append(&out, bind_fail(&params, fmt.tprintf("invalid input for parameter %d (oid %d)", param_index + 1, var_oid), "22P02"))
+				return out[:], false
 			}
 			append(&params, decoded)
 			cursor = cursor[param_length:]
@@ -1316,8 +1577,11 @@ pg_handle_session_message_in :: proc(
 			pg_append(&out, pg_describe_select(host, statement.sql))
 		} else if portal, known := session.portals[name]; known {
 			// A portal has its values, so it can answer exactly: run it now and
-			// keep what Execute will send.
-			if !portal.ran {
+			// keep what Execute will send. A COPY has no rows to describe: it
+			// runs at Execute, where its data exchange starts.
+			if pg_is_copy(portal.sql) {
+				pg_append(&out, pg_no_data())
+			} else if !portal.ran {
 				description, answer := pg_portal_run(host, session, portal)
 				portal.ran = true
 				portal.answer = answer
@@ -1347,7 +1611,9 @@ pg_handle_session_message_in :: proc(
 		}
 		// No ReadyForQuery here: Sync owns it, and a client that pipelines
 		// Execute messages reads one per Sync.
-		if portal.ran {
+		if !portal.ran && pg_is_copy(portal.sql) && pg_copy_start(host, session, &out, portal.sql) {
+			if session.copy != nil do session.copy.extended = true
+		} else if portal.ran {
 			append(&out, ..portal.answer)
 			delete(portal.answer)
 			portal.answer = nil
@@ -1432,6 +1698,8 @@ pg_portal_run :: proc(host: ^Host, session: ^Pg_Session, portal: Pg_Portal) -> (
 	if len(result.columns) > 0 {
 		oids := pg_column_oids(result.columns, result.rows)
 		defer delete(oids)
+		pg_result_declared_oids(host, session, portal.sql, result.columns, oids)
+		pg_rows_vectorize(result.rows, oids)
 		pg_append(&describe, pg_row_description_formats(result.columns, oids, portal.formats))
 		for row in result.rows {
 			pg_append(&out, pg_data_row_binary(row, oids, portal.formats))
@@ -1503,7 +1771,7 @@ pg_row_description_formats :: proc(columns: []string, oids: []u32, formats: []i1
 @(private)
 pg_binary_supported :: proc(oid: u32) -> bool {
 	switch oid {
-	case 20, 701, 16, 2950, 17:
+	case 20, 701, 16, 2950, 17, 1114:
 		return true
 	}
 	return false
@@ -1555,6 +1823,8 @@ pg_session_simple_query :: proc(host: ^Host, session: ^Pg_Session, sql: string) 
 			// Text values, typed columns: a driver parses `3` as an integer only
 			// when the description says int8.
 			oids := pg_column_oids(result.columns, result.rows)
+			pg_result_declared_oids(host, session, statement, result.columns, oids)
+			pg_rows_vectorize(result.rows, oids)
 			pg_append(&out, pg_row_description_typed(result.columns, oids))
 			delete(oids)
 			for row in result.rows {
