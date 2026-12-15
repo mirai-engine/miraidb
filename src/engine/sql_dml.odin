@@ -1196,6 +1196,7 @@ store_expression :: proc(store: ^Store, text: string) -> (^Expr, Error) {
 // written. NULL passes and false refuses, as in SQL.
 checks_enforce :: proc(tx: ^Tx, table: ^Table, values: []Value) -> Error {
 	if len(table.schema.checks) == 0 do return ERROR_NONE
+	if tx_session(tx).ignore_check_constraints do return ERROR_NONE
 	sources: [1]Source
 	sources[0] = Source{table = table, row = Row{values = values}}
 	ctx := eval_context(Eval_Ctx{tx = tx, sources = sources[:]})

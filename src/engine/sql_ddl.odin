@@ -108,8 +108,11 @@ sql_exec_alter_table :: proc(tx: ^Tx, stmt: Alter_Table_Stmt) -> (Sql_Result, Er
 		if rename_err := tx_rename_table(tx, stmt.table, stmt.rename_to); rename_err.kind != .None {
 			return {}, rename_err
 		}
-		if follow_err := alter_follow_rename_table(tx, stmt.table, stmt.rename_to); follow_err.kind != .None {
-			return {}, follow_err
+		// PRAGMA legacy_alter_table leaves the views and triggers as written.
+		if !tx_session(tx).legacy_alter_table {
+			if follow_err := alter_follow_rename_table(tx, stmt.table, stmt.rename_to); follow_err.kind != .None {
+				return {}, follow_err
+			}
 		}
 		if follow_err := policies_follow_rename(tx, stmt.table, stmt.rename_to); follow_err.kind != .None {
 			return {}, follow_err

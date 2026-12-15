@@ -421,7 +421,7 @@ trigger_fire :: proc(
 		name := def.name
 		// A trigger already running does not fire again (SQLite with
 		// recursive_triggers off).
-		if trigger_is_running(tx, name) do continue
+		if trigger_is_running(tx, name) && !tx_session(tx).recursive_triggers do continue
 		// UPDATE OF fires only for an UPDATE whose SET names one of its columns.
 		if event == .Update && len(def.columns) > 0 {
 			if !trigger_columns_set(def.columns, tx.update_set) do continue

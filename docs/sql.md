@@ -887,11 +887,12 @@ file's (`OFF` writes it with no fsync), `locking_mode` is `normal` (a set answer
 as SQLite does when it cannot switch), `cache_size` and `mmap_size` are `0` (on a SQLite database the tuning pragmas keep what the connection sets, as SQLite's, docs/sqlite.md), `page_size` is the
 page size of the SQLite form (the file's, 4096 by default; a set takes effect at
 `VACUUM` or on a database with no table), `page_count`/`freelist_count`/`data_version` are real numbers.
-Knobs that would change what a statement does (`query_only`,
-`read_uncommitted`, `recursive_triggers`, `defer_foreign_keys`,
-`ignore_check_constraints`, `legacy_alter_table`,
-`case_sensitive_like`, `trusted_schema`, `reverse_unordered_selects`,
-`writable_schema`) answer on a read and are refused on a write. The remaining
+The connection's switches `query_only`, `case_sensitive_like`,
+`recursive_triggers`, `defer_foreign_keys`, `ignore_check_constraints`,
+`legacy_alter_table` and `trusted_schema` do what SQLite's do (docs/sqlite.md).
+Knobs that would change what a statement does and the engine cannot honour
+(`read_uncommitted`, `reverse_unordered_selects`, `writable_schema`) answer on a
+read and are refused on a write. The remaining
 tuning-only names are accepted and answered neutrally, because the engine has no
 equivalent knob.
 

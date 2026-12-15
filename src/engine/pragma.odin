@@ -252,10 +252,7 @@ PRAGMA_ACCEPTED := []string{
 // silently would make a caller believe a guarantee the engine does not give, so
 // a read answers the truth and a write is an error.
 PRAGMA_REFUSED := []string{
-	"case_sensitive_like", "defer_foreign_keys", "ignore_check_constraints",
-	"legacy_alter_table", "query_only", "read_uncommitted",
-	"recursive_triggers", "reverse_unordered_selects", "trusted_schema",
-	"writable_schema",
+	"read_uncommitted", "reverse_unordered_selects", "writable_schema",
 }
 
 @(private)
@@ -657,6 +654,43 @@ sql_exec_pragma :: proc(store: ^Store, body: string, locked: bool, tx: ^Tx = nil
 			return Sql_Result{kind = .Ack, message = strings.clone("ok"), commit_seq = store.commit_seq}, ERROR_NONE
 		}
 		return pragma_single("history_retention", pragma_text(retention_format(store.retention)), store.commit_seq), ERROR_NONE
+	case "query_only", "case_sensitive_like", "recursive_triggers", "defer_foreign_keys", "ignore_check_constraints", "legacy_alter_table", "trusted_schema":
+		// The connection's switches (DE-88). case_sensitive_like is write-only
+		// in SQLite: a read answers nothing.
+		target := pragma_session(store, tx, session)
+		flag: ^bool
+		switch name {
+		case "query_only":
+			flag = &target.query_only
+		case "case_sensitive_like":
+			flag = &target.case_sensitive_like
+		case "recursive_triggers":
+			flag = &target.recursive_triggers
+		case "defer_foreign_keys":
+			flag = &target.defer_foreign_keys
+		case "ignore_check_constraints":
+			flag = &target.ignore_check_constraints
+		case "legacy_alter_table":
+			flag = &target.legacy_alter_table
+		case "trusted_schema":
+			flag = &target.untrusted_schema
+		}
+		inverted := name == "trusted_schema"
+		if has_argument {
+			on := false
+			switch strings.to_lower(strings.trim(argument, "'\""), context.temp_allocator) {
+			case "on", "1", "true", "yes":
+				on = true
+			case "off", "0", "false", "no":
+			case:
+				if number, ok := strconv.parse_i64(argument); ok do on = number != 0
+			}
+			flag^ = inverted ? !on : on
+			return Sql_Result{kind = .Ack, message = strings.clone("ok"), commit_seq = store.commit_seq}, ERROR_NONE
+		}
+		if name == "case_sensitive_like" do return Sql_Result{kind = .Ack, message = strings.clone("ok"), commit_seq = store.commit_seq}, ERROR_NONE
+		current := inverted ? !flag^ : flag^
+		return pragma_single(name, value_int(current ? 1 : 0), store.commit_seq), ERROR_NONE
 	case "foreign_keys":
 		// Inside a transaction the setting is left alone, as SQLite leaves it.
 		if has_argument && tx == nil {

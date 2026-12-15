@@ -117,6 +117,21 @@ Session :: struct {
 	// them off, as SQLite does, and a connection starts from its store's own
 	// session's.
 	foreign_keys_off:   bool,
+	// SQLite's per-connection switches the migrators set (DE-88), each as
+	// SQLite reads it: query_only refuses every write; case_sensitive_like
+	// makes LIKE tell ASCII case apart; recursive_triggers lets a trigger fire
+	// again inside its own chain; defer_foreign_keys checks every key at
+	// COMMIT; ignore_check_constraints skips the CHECKs; legacy_alter_table
+	// leaves views and triggers as written when a table is renamed; and
+	// untrusted_schema is trusted_schema = OFF, which the engine reads back
+	// (no function of its own is unsafe in a schema).
+	query_only:               bool,
+	case_sensitive_like:      bool,
+	recursive_triggers:       bool,
+	defer_foreign_keys:       bool,
+	ignore_check_constraints: bool,
+	legacy_alter_table:       bool,
+	untrusted_schema:         bool,
 	// The limits. A connection starts from its store's own session's
 	// (session_init), so what a server or a CLI sets on the store before its
 	// connections open applies to each of them.

@@ -390,7 +390,9 @@ eval_expr :: proc(ctx: ^Eval_Ctx, expr: ^Expr) -> (Value, Error) {
 			return {}, errf(.Invalid_Type, "LIKE needs text on both sides")
 		}
 		// SQLite's LIKE ignores ASCII case; GLOB does not.
-		matched := e.glob ? glob_match(operand.s, pattern.s) : like_match(operand.s, pattern.s, true, e.escape)
+		// PRAGMA case_sensitive_like tells ASCII case apart (ILIKE never does).
+		insensitive := e.case_insensitive || ctx.tx == nil || !tx_session(ctx.tx).case_sensitive_like
+		matched := e.glob ? glob_match(operand.s, pattern.s) : like_match(operand.s, pattern.s, insensitive, e.escape)
 		return value_bool(e.negated ? !matched : matched), ERROR_NONE
 	case Cast_Expr:
 		operand, operand_err := eval_expr(ctx, e.operand)

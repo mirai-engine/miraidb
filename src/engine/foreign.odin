@@ -81,7 +81,7 @@ fk_check_child :: proc(tx: ^Tx, table: ^Table, values: []Value) -> Error {
 	if tx_session(tx).foreign_keys_off do return ERROR_NONE
 	for fk in table.schema.foreign_keys {
 		if mismatch_err := fk_mismatch(tx, table.schema.name, fk); mismatch_err.kind != .None do return mismatch_err
-		if fk.deferred {
+		if fk.deferred || tx_session(tx).defer_foreign_keys {
 			// Checked when the transaction commits (fk_check_deferred).
 			fk_defer(tx, table.schema.name)
 			continue
@@ -117,8 +117,9 @@ fk_check_deferred :: proc(tx: ^Tx) -> Error {
 		rows := make([dynamic]Row)
 		defer delete(rows)
 		if collect_err := tx_collect(tx, name, &rows); collect_err.kind != .None do return collect_err
+		every := tx_session(tx).defer_foreign_keys
 		for fk in table.schema.foreign_keys {
-			if !fk.deferred do continue
+			if !fk.deferred && !every do continue
 			for row in rows {
 				has_null := false
 				for column in fk.columns do if row.values[column].kind == .Null do has_null = true
@@ -232,7 +233,7 @@ fk_parent_delete :: proc(
 			delete(rows)
 			continue
 		}
-		if fk_action_blocks(child.fk.on_delete) && child.fk.deferred {
+		if fk_action_blocks(child.fk.on_delete) && (child.fk.deferred || tx_session(tx).defer_foreign_keys) {
 			// The children may get a new parent before COMMIT; the commit decides.
 			fk_defer(tx, child.table.schema.name)
 			delete(rows)
@@ -293,7 +294,7 @@ fk_parent_update :: proc(
 			delete(rows)
 			continue
 		}
-		if fk_action_blocks(child.fk.on_update) && child.fk.deferred {
+		if fk_action_blocks(child.fk.on_update) && (child.fk.deferred || tx_session(tx).defer_foreign_keys) {
 			fk_defer(tx, child.table.schema.name)
 			delete(rows)
 			continue

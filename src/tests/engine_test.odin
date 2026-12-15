@@ -8973,9 +8973,10 @@ test_pragma_list_and_accepted_settings :: proc(t: ^testing.T) {
 	testing.expect_value(t, bad_level.kind, db.Error_Kind.Invalid_Argument)
 
 	// A knob that would change what a statement does cannot be accepted silently:
-	// the read tells the truth and the write is refused.
-	testing.expect_value(t, run_temp(t, store, "PRAGMA query_only").rows[0][0].i, i64(0))
-	dropped_result_8576, query_only := db.sql_execute(store, "PRAGMA query_only = ON")
+	// the read tells the truth and the write is refused. (query_only and its
+	// kin are the connection's switches since DE-88.)
+	testing.expect_value(t, run_temp(t, store, "PRAGMA reverse_unordered_selects").rows[0][0].i, i64(0))
+	dropped_result_8576, query_only := db.sql_execute(store, "PRAGMA reverse_unordered_selects = ON")
 	defer db.error_free(&query_only)
 	defer db.sql_result_destroy(&dropped_result_8576)
 	testing.expect_value(t, query_only.kind, db.Error_Kind.Sql_Unsupported)
