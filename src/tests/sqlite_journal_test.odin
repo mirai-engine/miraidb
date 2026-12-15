@@ -179,6 +179,50 @@ test_a_commit_waits_out_a_foreign_reader_only_as_long_as_its_busy_timeout :: pro
 	testing.expect_value(t, journal_count(t, conn, "SELECT count(*) FROM t"), i64(2))
 }
 
+// A PRAGMA that sets the connection's own settings touches nothing of the
+// file, and SQLite runs it with no lock on it: it goes through while another
+// process commits, with no busy handler. The engine read the file first and
+// took the write lock for it, so mptest's clients, which set
+// synchronous=OFF before their busy handler, failed it as BUSY whenever
+// another one was committing, and every commit of theirs synced (DE-43).
+// A second handle holding PENDING and RESERVED stands for that process.
+@(test)
+test_a_connection_setting_needs_no_lock_on_the_file :: proc(t: ^testing.T) {
+	when ODIN_OS != .Windows do return
+	path :: "_test_setting_under_commit.sqlite"
+	os.remove(path)
+	os.remove(path + "-journal")
+	defer os.remove(path)
+	defer os.remove(path + "-journal")
+	testing.expect(t, db.sqlite_create_empty_file(path))
+	conn, err := db.embed_open(path, {persistent = true, create = false, durable = true})
+	if !testing.expectf(t, db.error_ok(err), "open: %s", err.message) do return
+	defer db.embed_close(conn)
+	journal_ok(t, conn, "CREATE TABLE t (v INT)")
+	db.embed_set_busy_timeout(conn, 0)
+	other, open_err := db.lock_os_open(path)
+	if !testing.expectf(t, db.error_ok(open_err), "open a second handle: %s", open_err.message) do return
+	defer db.lock_os_close(other)
+	pending := u64(0x4000_0000)
+	testing.expect(t, db.lock_os_acquire_range(other, pending + 1, 1, true), "the other process takes RESERVED")
+	testing.expect(t, db.lock_os_acquire_range(other, pending, 1, true), "the other process takes PENDING")
+	// A read of the file waits for that commit, as SQLite's does.
+	refused := db.embed_exec(conn, "SELECT count(*) FROM t")
+	testing.expectf(t, refused.kind == .Locked, "a read under a foreign commit answered %v: %s", refused.kind, refused.message)
+	db.error_free(&refused)
+	for sql in ([]string{"PRAGMA synchronous=OFF", "PRAGMA main.busy_timeout = 0", "PRAGMA foreign_keys=ON", "PRAGMA temp_store=2", "PRAGMA cache_size=-2000"}) {
+		set := db.embed_exec(conn, sql)
+		testing.expectf(t, db.error_ok(set), "%s under a foreign commit: %v %s", sql, set.kind, set.message)
+		db.error_free(&set)
+	}
+	testing.expect_value(t, journal_count(t, conn, "PRAGMA synchronous"), i64(0))
+	testing.expect_value(t, journal_count(t, conn, "PRAGMA foreign_keys"), i64(1))
+	db.lock_os_release_range(other, pending, 1)
+	db.lock_os_release_range(other, pending + 1, 1)
+	journal_ok(t, conn, "INSERT INTO t VALUES (1)")
+	testing.expect_value(t, journal_count(t, conn, "SELECT count(*) FROM t"), i64(1))
+}
+
 // sqlite_sequence has a row for a table once it handed out a value, as in
 // SQLite: the file got ('t', 0) for every AUTOINCREMENT table from its CREATE
 // on, and a new table made the whole file rewrite with it (SQF-12). The table

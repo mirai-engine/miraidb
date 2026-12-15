@@ -576,12 +576,21 @@ embed_exec_params :: proc(conn: ^Embed_Conn, sql: string, params: []Value) -> Er
 	session_clear_cancel(&conn.session)
 	// The names a statement uses are checked against the file as it is now, as
 	// embed_prepare checks them.
-	if conn.share != nil && conn.tx == nil {
-		if refresh_err := sqlite_share_refresh(conn); refresh_err.kind != .None do return embed_fail(conn, refresh_err)
-	}
+	// A file it cannot read now fails the statement, unless the statement
+	// only sets the connection, which needs nothing of the file.
+	refresh_err := ERROR_NONE
+	if conn.share != nil && conn.tx == nil do refresh_err = sqlite_share_refresh(conn)
 	settled := oom_settle()
 	prepared, prepare_err := sql_prepare(conn.store, sql)
 	if !settled do prepare_err = oom_refuse(&prepared, prepare_err)
+	if refresh_err.kind != .None {
+		if prepare_err.kind != .None || !embed_pragma_on_connection(prepared) {
+			if prepare_err.kind == .None do stmt_prepared_destroy(prepared)
+			error_free(&prepare_err)
+			return embed_fail(conn, refresh_err)
+		}
+		error_free(&refresh_err)
+	}
 	if prepare_err.kind != .None do return embed_fail(conn, prepare_err)
 	defer stmt_prepared_destroy(prepared)
 	if auth_err := embed_authorize(conn, prepared); auth_err.kind != .None do return embed_fail(conn, auth_err)

@@ -898,6 +898,27 @@ sqlite_share_forget_touched :: proc(conn: ^Embed_Conn) {
 	clear(&store.mirror_touched)
 }
 
+// embed_pragma_on_connection reports a PRAGMA that reads or sets a setting
+// of the connection and nothing of the file: SQLite runs it with no lock on
+// the file, so it neither catches up with the file nor takes its write lock.
+// Run like a write, a client's `PRAGMA synchronous=OFF` issued before its busy
+// handler failed as BUSY whenever another process was committing, and every
+// commit of that client then synced (DE-43, mptest).
+@(private)
+embed_pragma_on_connection :: proc(prepared: ^Stmt_Prepared) -> bool {
+	if !prepared.is_pragma do return false
+	name := strings.trim_space(prepared.pragma_body)
+	if at := strings.index_any(name, "=("); at >= 0 do name = strings.trim_space(name[:at])
+	if dot := strings.index_byte(name, '.'); dot >= 0 {
+		if !strings.equal_fold(strings.trim_space(name[:dot]), "main") do return false
+		name = strings.trim_space(name[dot + 1:])
+	}
+	for setting in ([]string{"synchronous", "busy_timeout", "foreign_keys", "temp_store", "cache_size"}) {
+		if strings.equal_fold(name, setting) do return true
+	}
+	return false
+}
+
 // embed_statement_writes reports a statement that needs the write lock: one
 // that is not a plain read.
 @(private)
@@ -923,7 +944,7 @@ embed_run_shared :: proc(conn: ^Embed_Conn, prepared: ^Stmt_Prepared, params: []
 	if conn.share_depth > 0 do return embed_run_statement(conn, prepared, params)
 	conn.share_depth += 1
 	defer conn.share_depth -= 1
-	if conn.tx == nil {
+	if conn.tx == nil && !embed_pragma_on_connection(prepared) {
 		if embed_statement_writes(prepared) {
 			// The catch-up comes first, under SHARED alone, as SQLite reads
 			// before it writes: holding RESERVED through it made every other
