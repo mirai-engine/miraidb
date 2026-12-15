@@ -856,7 +856,14 @@ sql_exec_select :: proc(tx: ^Tx, stmt: Select_Stmt, params: []Value) -> (Sql_Res
 		}
 		delete(rows)
 	}
-	if !empty_row && !ordered && !key_ordered {
+	// A table whose INTEGER PRIMARY KEY is its rowid hands its rows over in
+	// rowid order, as SQLite's b-tree does: the engine's own ids follow the
+	// inserts, which may not (DE-24).
+	rowid_alias, has_rowid_alias := -1, false
+	if !system_name && !base_is_view && base != nil do rowid_alias, has_rowid_alias = rowid_alias_column(&base.schema)
+	if !empty_row && !ordered && !key_ordered && has_rowid_alias {
+		partials_sort_by_rowid(partials[:], rowid_alias)
+	} else if !empty_row && !ordered && !key_ordered {
 		// A scan hands the rows over in id order already, and so does a single
 		// rowid or a unique key: checking is one pass, sorting is many.
 		sorted := true
@@ -2153,3 +2160,4 @@ subquery_results_drop :: proc(tx: ^Tx) {
 	delete(tx.subquery_results)
 	tx.subquery_results = nil
 }
+

@@ -49,7 +49,7 @@ script lists.
 | SAVEPOINT/RELEASE/ROLLBACK TO | done | nested, inside one transaction; through the embedding layer an outermost `SAVEPOINT` opens the transaction and releasing it commits, as in SQLite |
 | UPSERT (ON CONFLICT DO UPDATE) | done | `DO NOTHING`, `DO UPDATE`, `excluded.*`, with `RETURNING`; `DO UPDATE ... WHERE` leaves a row it is not true for as it is; `INSERT ... SELECT ... ON CONFLICT` (DE-80). `INSERT ... DEFAULT VALUES` writes a row of defaults. Joins in parentheses read as the flat join they mean (`(a JOIN b ON x) JOIN c`, `a JOIN (b JOIN c ON y) ON x`); one after an outer join is refused rather than read wrong. `->` and `->>` take a negative slot, counted from the end |
 | WITH (common table expressions) | done | recursive included, run as SQLite runs it: a queue of rows, the step reading the one row taken, `UNION ALL` keeping duplicates, `ORDER BY` taking the smallest row first and `LIMIT`/`OFFSET` counting the rows taken; a recursion stops after 1 000 000 rows, where SQLite has no bound; in front of an `INSERT`, `UPDATE` or `DELETE` and inside an `INSERT`'s `SELECT` too |
-| ATTACH/DETACH | done | attaches engine directories and `.sqlite` files, both writable; a statement that writes one database reads the others as SQLite resolves names (an unqualified name is main's first, then the written database's), and its writes commit or roll back with the connection's transaction. A transaction that writes two databases or more with files commits through a super-journal, as SQLite's does: a crash before its end takes every part back, after it keeps every part; an engine directory takes part with a marker in SQLite's journal format (`log-super`), so SQLite, rolling back a `.sqlite` part, keeps the super-journal the engine still needs |
+| ATTACH/DETACH | done | attaches engine directories and `.sqlite` files, both writable; a statement that writes one database reads the others as SQLite resolves names (an unqualified name is main's first, then the written database's); a name main and temp do not have is the first attached database's that has it, in the order `PRAGMA database_list` lists them (DE-23); and its writes commit or roll back with the connection's transaction. A transaction that writes two databases or more with files commits through a super-journal, as SQLite's does: a crash before its end takes every part back, after it keeps every part; an engine directory takes part with a marker in SQLite's journal format (`log-super`), so SQLite, rolling back a `.sqlite` part, keeps the super-journal the engine still needs |
 | CREATE TABLE … AS SELECT | done | the columns are named after the result's (a repeated name gets `:1`, `:2`), each declared with its expression's affinity (`INT`, `TEXT`, `REAL`, `NUM` or none), and the table keeps the text SQLite writes for it (`CREATE TABLE v(a INT,b TEXT)`, one column per line past 50 characters) |
 | VACUUM / ANALYZE / REINDEX | done | `compact` is the engine's VACUUM (on an in-memory database there is nothing to compact and it answers ok), `VACUUM INTO` writes a copy (a SQLite file through the SQLite face, `scripts/sqlite_virtual_files.py`), `ANALYZE` measures statistics; `REINDEX` checks the name and answers ok, since every index is rebuilt from the log when the database opens |
 | PRAGMA | partial | four classes below: 38 answer, 17 are accepted as no-ops, 3 are refused |
@@ -259,7 +259,11 @@ skipped it, never silently passed.
 `rowid` names the stored row (`rowid`, `_rowid_` and `oid`), and a table whose
 primary key is one INTEGER column answers that column, so a program that pages
 with `ORDER BY rowid` or names a row to `sqlite3_blob_open` finds the same rows
-here as in SQLite.
+here as in SQLite. Without ORDER BY such a table hands its rows over in rowid
+order, as SQLite's b-tree does, whatever order they were inserted in, and so
+do the candidates an index finds (DE-24). `UPDATE t SET rowid = n` on a table
+without an INTEGER PRIMARY KEY moves the row to that rowid; a taken one fails
+with `UNIQUE constraint failed: t.rowid` (DE-04).
 
 Integer arithmetic that does not fit is refused, as PostgreSQL refuses it, where
 SQLite promotes the result to a real: `2 * 9223372036854775807` is a real in

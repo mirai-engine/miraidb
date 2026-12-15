@@ -883,8 +883,22 @@ sql_exec_update :: proc(tx: ^Tx, stmt: Update_Stmt, params: []Value) -> (Sql_Res
 		for _, i in table.schema.columns {
 			new_values[i] = row.values[i]
 		}
+		// `SET rowid = n` on a table without an INTEGER PRIMARY KEY moves the
+		// row to that rowid, as SQLite does (DE-04).
+		move_to: Maybe(Row_Id)
 		for assignment in stmt.assignments {
 			index, found := schema_column_index(&table.schema, assignment.column)
+			if !found && rowid_alias_name(assignment.column) && !table.schema.without_rowid {
+				if _, has_alias := rowid_alias_column(&table.schema); !has_alias {
+					value, eval_err := eval_expr(&ctx, assignment.value)
+					if eval_err.kind != .None do return {}, eval_err
+					if value.kind == .Null do return {}, errf(.Invalid_Type, "datatype mismatch")
+					target_id, named, id_err := insert_named_rowid(value)
+					if id_err.kind != .None do return {}, id_err
+					if named do move_to = target_id
+					continue
+				}
+			}
 			if !found {
 				return {}, errf(
 					.Column_Not_Found,
@@ -980,6 +994,9 @@ sql_exec_update :: proc(tx: ^Tx, stmt: Update_Stmt, params: []Value) -> (Sql_Res
 		if oom_short() do return {}, oom_error()
 		if fts_err := fts_index_if_virtual(tx, stmt.table, row.id, new_values, false); fts_err.kind != .None {
 			return {}, fts_err
+		}
+		if target_id, moving := move_to.?; moving && target_id != row.id {
+			if move_err := tx_move_row(tx, stmt.table, row.id, target_id); move_err.kind != .None do return {}, move_err
 		}
 		if returning_err := returning_append(tx, &result, &returned, stmt.returning, table, Row{values = new_values}); returning_err.kind != .None {
 			return {}, returning_err
@@ -1385,4 +1402,28 @@ table_declares_resolution :: proc(table: ^Table) -> bool {
 @(private)
 counts_changes :: proc(table: string) -> bool {
 	return !strings.has_prefix(table, "_")
+}
+
+// tx_move_row gives a row another rowid: the UPDATE already wrote its values
+// (and fired its triggers), so the move itself fires none, checks no key
+// (the values do not change) and fails only when the rowid is taken, in
+// SQLite's words.
+@(private)
+tx_move_row :: proc(tx: ^Tx, name: string, from, to: Row_Id) -> Error {
+	if _, taken := tx_get(tx, name, to); taken {
+		return errf(.Duplicate_Unique, "UNIQUE constraint failed: %s.rowid", name)
+	}
+	row, exists := tx_get(tx, name, from)
+	if !exists do return ERROR_NONE
+	values := make([]Value, len(row.values), tx.alloc)
+	copy(values, row.values)
+	session := tx_session(tx)
+	saved_keys, saved_triggers := session.foreign_keys_off, tx.no_triggers
+	session.foreign_keys_off, tx.no_triggers = true, true
+	defer session.foreign_keys_off, tx.no_triggers = saved_keys, saved_triggers
+	if delete_err := tx_delete_without_triggers(tx, name, from); delete_err.kind != .None do return delete_err
+	tx.explicit_row_id, tx.has_explicit_row_id = to, true
+	_, insert_err := tx_insert(tx, name, values)
+	tx.has_explicit_row_id = false
+	return insert_err
 }

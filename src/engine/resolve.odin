@@ -400,6 +400,15 @@ res_ref :: proc(walk: ^Res_Walk, scope: ^Res_Scope, ref: ^Table_Ref) {
 		return
 	}
 	if res_internal(ref.name) do return
+	// SQLite looks for a name without a schema in main, temp and then each
+	// attached database (DE-23).
+	if schema, found := attached_with_table(walk.tx, ref.name); found {
+		if table := res_attached_table(walk.tx, schema, ref.name); table != nil {
+			source = res_table_source(table, ref.alias)
+			source.name = ref.name
+			return
+		}
+	}
 	res_no_table(walk, ref.name)
 }
 

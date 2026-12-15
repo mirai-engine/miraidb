@@ -204,6 +204,13 @@ tx_source_table :: proc(
 			materialized, sequence_err := tx_materialize_sqlite_sequence(tx, name)
 			return materialized, true, sequence_err
 		}
+		// SQLite looks for a name without a schema in main, temp and then
+		// each attached database, in the order they are listed (DE-23).
+		if attached_schema, attached := attached_with_table(tx, name); attached {
+			error_drop(table_err)
+			materialized, attach_err := tx_materialize_attached(tx, attached_schema, name)
+			return materialized, true, attach_err
+		}
 		// PostgreSQL finds pg_catalog's relations before any other schema's,
 		// so `pg_type` without its schema is the catalog's when no table of
 		// that name exists. Not through the SQLite face, whose names are

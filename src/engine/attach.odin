@@ -3,6 +3,7 @@ package engine
 import "base:runtime"
 import "core:fmt"
 import "core:os"
+import "core:slice"
 import "core:strings"
 import "core:sync"
 
@@ -458,4 +459,17 @@ sql_exec_detach :: proc(session: ^Session, stmt: Detach_Stmt) -> (Sql_Result, Er
 			commit_seq = session.store.commit_seq,
 		},
 		ERROR_NONE
+}
+
+// attached_with_table is the attached database a name without a schema
+// reaches when main and temp do not have it: the first, in the order
+// PRAGMA database_list lists them, that has a table of that name.
+attached_with_table :: proc(tx: ^Tx, name: string) -> (string, bool) {
+	databases := session_attached_list(tx_session(tx))
+	if len(databases) == 0 do return "", false
+	slice.sort_by(databases, proc(a, b: Session_Attached) -> bool { return a.name < b.name })
+	for database in databases {
+		if res_attached_table(tx, database.name, name) != nil do return database.name, true
+	}
+	return "", false
 }

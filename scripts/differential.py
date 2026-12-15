@@ -105,9 +105,21 @@ SETUP = [
     "CREATE TRIGGER tr_ping_out AFTER INSERT ON tr_ping BEGIN INSERT INTO tr_pong VALUES (NEW.a * 10); END",
     "CREATE TRIGGER tr_pong_back AFTER INSERT ON tr_pong BEGIN INSERT INTO tr_ping VALUES (NEW.a + 1); END",
     "INSERT INTO tr_ping VALUES (1)",
+    # Without ORDER BY, a table whose INTEGER PRIMARY KEY is its rowid hands
+    # its rows over in rowid order, whatever order they came in (DE-24); and
+    # an UPDATE moves a row to the rowid it sets (DE-04).
+    "CREATE TABLE ord_m (id INTEGER PRIMARY KEY, k INTEGER, w INTEGER)",
+    "CREATE INDEX ord_m_k ON ord_m (k)",
+    "INSERT INTO ord_m VALUES (30, 10, 300), (10, 10, 100), (20, 20, 200)",
+    "CREATE TABLE mv (x TEXT)",
+    "INSERT INTO mv VALUES ('a'), ('b')",
+    "UPDATE mv SET rowid = 8 WHERE x = 'a'",
 ]
 
 QUERIES = [
+    "SELECT (SELECT w FROM ord_m WHERE ord_m.k = 10)",
+    "SELECT group_concat(w) FROM ord_m WHERE k = 10",
+    "SELECT rowid, x FROM mv ORDER BY rowid",
     # Truth values as SQLite reads them (AUDIT-16 SQL-4, SQL-5): IS TRUE is a
     # truth test, not IS 1; iif is CASE, lazy, and reads '0' as false.
     "SELECT 5 IS TRUE, 0 IS TRUE, NULL IS TRUE, 'abc' IS TRUE, '1x' IS TRUE, 0.5 IS TRUE",

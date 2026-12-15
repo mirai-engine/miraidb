@@ -62,8 +62,13 @@ subquery_fast :: proc(ctx: ^Eval_Ctx, stmt: ^Select_Stmt) -> (result: Sql_Result
 	ids, found := candidates_from_range(tx, plan.access.conjunct, plan.access.conjunct2, table, stmt.from.alias, plan.access.index, ctx.params)
 	if !found do return {}, false, ERROR_NONE
 	defer delete(ids)
-	// sql_exec_select hands the rows over in row id order.
-	if !slice.is_sorted_by(ids[:], proc(a, b: Row_Id) -> bool {return u64(a) < u64(b)}) do row_ids_sort(ids[:])
+	// sql_exec_select hands the rows over in row id order, or in rowid order
+	// when the table's INTEGER PRIMARY KEY is it (DE-24).
+	if alias, has_alias := rowid_alias_column(&table.schema); has_alias {
+		row_ids_sort_by_rowid(tx, name, ids[:], alias)
+	} else if !slice.is_sorted_by(ids[:], proc(a, b: Row_Id) -> bool {return u64(a) < u64(b)}) {
+		row_ids_sort(ids[:])
+	}
 
 	run := eval_context(Eval_Ctx{tx = tx, params = ctx.params, outer = tx.outer, column_memo = plan.memo})
 	sources: [1]Source
@@ -155,4 +160,62 @@ subquery_plan :: proc(tx: ^Tx, stmt: ^Select_Stmt, generation: u64) -> Subquery_
 	plan.access = access
 	plan.memo = column_memo_make(tx)
 	return plan
+}
+
+// Rowid_Keyed is one candidate with the rowid it sorts by.
+@(private)
+Rowid_Keyed :: struct {
+	key:   i64,
+	id:    Row_Id,
+	index: int,
+}
+
+// rowid_of is the rowid of a row whose INTEGER PRIMARY KEY is at `alias`:
+// the key's value, or the engine's id when the key holds no integer.
+@(private)
+rowid_of :: proc(row: Row, alias: int) -> i64 {
+	if alias < len(row.values) && row.values[alias].kind == .Int do return row.values[alias].i
+	return i64(row.id)
+}
+
+// row_ids_sort_by_rowid orders candidate ids by the rowid their rows hold.
+@(private)
+row_ids_sort_by_rowid :: proc(tx: ^Tx, name: string, ids: []Row_Id, alias: int) {
+	if len(ids) < 2 do return
+	keyed := make([]Rowid_Keyed, len(ids), context.temp_allocator)
+	sorted := true
+	for id, i in ids {
+		key := i64(id)
+		if row, exists := tx_get(tx, name, id); exists do key = rowid_of(row, alias)
+		keyed[i] = Rowid_Keyed{key = key, id = id}
+		if i > 0 && keyed[i - 1].key > key do sorted = false
+	}
+	if sorted do return
+	slice.sort_by(keyed, proc(a, b: Rowid_Keyed) -> bool { return a.key < b.key })
+	for k, i in keyed do ids[i] = k.id
+}
+
+// partials_sort_by_rowid orders a scan's rows by their rowid, when the table's
+// INTEGER PRIMARY KEY is it.
+@(private)
+partials_sort_by_rowid :: proc(partials: [][]Source, alias: int) {
+	if len(partials) < 2 do return
+	// Checking is one pass and allocates nothing; most scans are in order.
+	previous := rowid_of(partials[0][0].row, alias)
+	sorted := true
+	for i in 1 ..< len(partials) {
+		key := rowid_of(partials[i][0].row, alias)
+		if key < previous {
+			sorted = false
+			break
+		}
+		previous = key
+	}
+	if sorted do return
+	keyed := make([]Rowid_Keyed, len(partials), context.temp_allocator)
+	for partial, i in partials do keyed[i] = Rowid_Keyed{key = rowid_of(partial[0].row, alias), index = i}
+	slice.sort_by(keyed, proc(a, b: Rowid_Keyed) -> bool { return a.key < b.key })
+	moved := make([][]Source, len(partials), context.temp_allocator)
+	for k, i in keyed do moved[i] = partials[k.index]
+	copy(partials, moved)
 }
