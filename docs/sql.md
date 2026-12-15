@@ -872,7 +872,7 @@ record), `memory` for an ephemeral log, or `truncate` for a database that is a
 `.sqlite` file (its rollback journal is truncated when a commit is done),
 `synchronous` reports — and changes — the log's durability and the `.sqlite`
 file's (`OFF` writes it with no fsync), `locking_mode` is `normal` (a set answers the mode in effect,
-as SQLite does when it cannot switch), `cache_size` and `mmap_size` are `0`, `page_size` is the
+as SQLite does when it cannot switch), `cache_size` and `mmap_size` are `0` (on a SQLite database the tuning pragmas keep what the connection sets, as SQLite's, docs/sqlite.md), `page_size` is the
 page size of the SQLite form (the file's, 4096 by default; a set takes effect at
 `VACUUM` or on a database with no table), `page_count`/`freelist_count`/`data_version` are real numbers.
 Knobs that would change what a statement does (`query_only`,

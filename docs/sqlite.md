@@ -161,6 +161,16 @@ The engine sorts the 63 names in the inventory into four classes:
   `soft_heap_limit64`, `temp_store`, `temp_store_directory`,
   `data_store_directory`. There is no unknown pragma left in the inventory.
 
+On a SQLite database (the facade, or a `.sqlite` file the engine opens) five
+tuning pragmas keep what the connection sets and read it back, each
+connection its own, from SQLite 3.54.1's defaults: `cache_size` (-2000),
+`mmap_size` (0), `temp_store` (0; `FILE` 1, `MEMORY` 2), `journal_size_limit`
+(-1) and `wal_autocheckpoint` (1000), as a tool that sets one expects to see
+it (`scripts/sqlite_face.py`, DE-87). They steer nothing: the engine has no
+page cache, memory map or WAL. The native format answers what the engine does,
+as the classes above say. `secure_delete` and `locking_mode=EXCLUSIVE` stay as
+they are on both, as they would promise what the engine does not do.
+
 `user_version` and `application_id` are 32-bit integers stored with the data
 (the internal table `_sqlite_header`), as SQLite keeps them in the file header:
 every connection sees them, a reopen reads them back, the transaction they are

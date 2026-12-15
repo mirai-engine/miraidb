@@ -5,6 +5,28 @@ import "core:strings"
 import "core:sync"
 import "core:time"
 
+// Session_Tuning is what a connection's tuning pragmas hold. The engine has
+// no page cache, memory map, temporary file store, journal to truncate or WAL
+// to checkpoint for them to steer: on a SQLite database they keep the value,
+// as SQLite does, so a tool that sets one reads back what it set (DE-87,
+// pragma_sqlite_tuning).
+Session_Tuning :: struct {
+	cache_size:         i64,
+	mmap_size:          i64,
+	temp_store:         i64,
+	journal_size_limit: i64,
+	wal_autocheckpoint: i64,
+}
+
+// SESSION_TUNING_DEFAULT are SQLite 3.54's defaults.
+SESSION_TUNING_DEFAULT :: Session_Tuning {
+	cache_size         = -2000,
+	mmap_size          = 0,
+	temp_store         = 0,
+	journal_size_limit = -1,
+	wal_autocheckpoint = 1000,
+}
+
 // A session is one connection's state, which the engine owns for every front
 // (A5): the embedded API, the C API, the SQLite facade, PostgreSQL's wire and
 // the server's clients each hold one per connection and only translate their
@@ -34,6 +56,9 @@ Session :: struct {
 	busy_timeout_ms: int,
 	busy_handler:    Busy_Handler,
 	busy_user:       rawptr,
+	// tuning holds the knobs SQLite keeps per connection and a tool sets and
+	// reads back (PRAGMA cache_size and the like, DE-87).
+	tuning:          Session_Tuning,
 	// guard covers identity and attached. A store's default session is the
 	// connection of every sql_execute(store, ...), from any thread, so one
 	// thread's ATTACH or store_set_identity met another's read (CON-8).
@@ -115,6 +140,7 @@ Session :: struct {
 session_init :: proc(session: ^Session, store: ^Store) {
 	session_destroy(session)
 	session.store = store
+	session.tuning = SESSION_TUNING_DEFAULT
 	if store != nil && session != &store.default_session {
 		base := &store.default_session
 		session.max_rows_per_query = base.max_rows_per_query

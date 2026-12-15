@@ -216,6 +216,23 @@ BLOCKS: list[list[str]] = [
         "SELECT b FROM v WHERE b = 'ABC'",
         "WITH c AS (SELECT b FROM ro) SELECT b FROM c WHERE b = 'aBc'",
     ],
+    # Tuning pragmas keep what a connection sets, as SQLite does (DE-87).
+    # Each statement runs on a connection of its own here: the reads see the
+    # defaults and the sets answer what they set;
+    # test_tuning_pragmas_keep_what_a_connection_sets reads them back.
+    [
+        "PRAGMA cache_size",
+        "PRAGMA cache_size = -4000",
+        "PRAGMA mmap_size",
+        "PRAGMA mmap_size = 1048576",
+        "PRAGMA temp_store",
+        "PRAGMA temp_store = MEMORY",
+        "PRAGMA journal_size_limit",
+        "PRAGMA journal_size_limit = 1000",
+        "PRAGMA journal_size_limit = -5",
+        "PRAGMA wal_autocheckpoint",
+        "PRAGMA wal_autocheckpoint = 500",
+    ],
     # PRAGMA busy_timeout is the connection's wait (DE-86). Each statement
     # runs on a connection of its own here, which Python opens with 5000 ms.
     [

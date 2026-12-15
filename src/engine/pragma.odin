@@ -371,6 +371,9 @@ sql_exec_pragma :: proc(store: ^Store, body: string, locked: bool, tx: ^Tx = nil
 		return pragma_header_value(store, tx, name, argument, has_argument, session)
 	}
 	if name == "auto_vacuum" do return pragma_auto_vacuum(store, tx, argument, has_argument, session)
+	if store.sqlite_rules {
+		if tuned, handled := pragma_sqlite_tuning(store, tx, session, name, argument, has_argument); handled do return tuned, ERROR_NONE
+	}
 	if name == "page_size" && has_argument {
 		// The page size is the whole database's, so only the host sets it
 		// (AUDIT-16 NET-6), as it alone sets synchronous and history_retention.
@@ -802,6 +805,54 @@ sql_exec_pragma :: proc(store: ^Store, body: string, locked: bool, tx: ^Tx = nil
 		return pragma_single(name, value_int(0), store.commit_seq), ERROR_NONE
 	}
 	return {}, errf(.Sql_Unsupported, "unknown pragma %s", name)
+}
+
+// pragma_sqlite_tuning answers the tuning pragmas of a SQLite database as
+// SQLite does: the connection keeps what it sets and reads it back, from
+// 3.54.1's defaults, so a tool that sets one sees what it set (DE-87). The
+// engine has no page cache, memory map, temporary file store, journal to cut
+// or WAL to checkpoint for them to steer. The native format answers what the
+// engine does instead (0, or a set acknowledged), each format as its
+// reference (DE-78's rule, decision of 2026-12-15).
+@(private)
+pragma_sqlite_tuning :: proc(store: ^Store, tx: ^Tx, session: ^Session, name, argument: string, has_argument: bool) -> (Sql_Result, bool) {
+	tuning := &pragma_session(store, tx, session).tuning
+	field: ^i64
+	floor := min(i64)
+	// cache_size and temp_store answer nothing when set; the others answer
+	// the value now in effect.
+	answers_set := true
+	switch name {
+	case "cache_size":
+		field, answers_set = &tuning.cache_size, false
+	case "mmap_size":
+		field, floor = &tuning.mmap_size, 0
+	case "journal_size_limit":
+		field, floor = &tuning.journal_size_limit, -1
+	case "wal_autocheckpoint":
+		field, floor = &tuning.wal_autocheckpoint, 0
+	case "temp_store":
+		field, answers_set = &tuning.temp_store, false
+	case:
+		return {}, false
+	}
+	if has_argument {
+		if name == "temp_store" {
+			// 0 DEFAULT, 1 FILE, 2 MEMORY; anything else is DEFAULT.
+			switch strings.to_lower(argument, context.temp_allocator) {
+			case "1", "file":
+				field^ = 1
+			case "2", "memory":
+				field^ = 2
+			case:
+				field^ = 0
+			}
+		} else if n, parsed := strconv.parse_i64(argument); parsed {
+			field^ = max(n, floor)
+		}
+		if !answers_set do return Sql_Result{kind = .Ack, message = strings.clone("ok"), commit_seq = store.commit_seq}, true
+	}
+	return pragma_single(name, value_int(field^), store.commit_seq), true
 }
 
 // pragma_page_size_read reads the header table under the store's lock: a

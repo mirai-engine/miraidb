@@ -317,3 +317,60 @@ test_times_at_the_end_of_a_day_answer_as_sqlite_3_54 :: proc(t: ^testing.T) {
 	// No time at all is the statement's now.
 	testing.expect_value(t, scalar(t, store, "SELECT date() = date('now') AND time() = time('now') AND strftime('%Y') = strftime('%Y', 'now')").i, 1)
 }
+
+// A tuning pragma on a SQLite database keeps what its connection sets and
+// reads it back from SQLite 3.54.1's defaults, each connection its own, as
+// in SQLite: the engine answered 0 and dropped the value. The native format
+// still answers what the engine does, as each format answers as its
+// reference (DE-87).
+@(test)
+test_tuning_pragmas_keep_what_a_connection_sets :: proc(t: ^testing.T) {
+	read :: proc(t: ^testing.T, conn: ^db.Embed_Conn, sql: string, loc := #caller_location) -> i64 {
+		stmt := db.embed_prepare(conn, sql)
+		if !testing.expectf(t, stmt != nil, "prepare %s: %s", sql, db.embed_error(conn), loc = loc) do return min(i64)
+		defer db.embed_finalize(stmt)
+		has_row, step_err := db.embed_step(stmt)
+		defer db.error_free(&step_err)
+		if !testing.expectf(t, db.error_ok(step_err) && has_row, "%s gave no row", sql, loc = loc) do return min(i64)
+		return db.embed_column_int(stmt, 0)
+	}
+	set :: proc(t: ^testing.T, conn: ^db.Embed_Conn, settings: []string, loc := #caller_location) {
+		for sql in settings {
+			set_err := db.embed_exec(conn, sql)
+			testing.expectf(t, db.error_ok(set_err), "%s: %s", sql, set_err.message, loc = loc)
+			db.error_free(&set_err)
+		}
+	}
+	settings := []string{"PRAGMA cache_size = -4000", "PRAGMA mmap_size = 4096", "PRAGMA temp_store = MEMORY", "PRAGMA journal_size_limit = -5", "PRAGMA wal_autocheckpoint = 0"}
+	path :: "_test_tuning_pragmas.sqlite"
+	remove_db_files(path)
+	defer remove_db_files(path)
+	testing.expect(t, db.sqlite_create_empty_file(path))
+	conn, err := db.embed_open(path, {persistent = true, create = false, durable = false})
+	if !testing.expectf(t, db.error_ok(err), "open: %s", err.message) do return
+	defer db.embed_close(conn)
+	other, other_err := db.embed_open(path, {persistent = true, create = false, durable = false})
+	if !testing.expectf(t, db.error_ok(other_err), "open again: %s", other_err.message) do return
+	defer db.embed_close(other)
+	set(t, conn, settings)
+	testing.expect_value(t, read(t, conn, "PRAGMA cache_size"), i64(-4000))
+	testing.expect_value(t, read(t, conn, "PRAGMA mmap_size"), i64(4096))
+	testing.expect_value(t, read(t, conn, "PRAGMA temp_store"), i64(2))
+	// Below -1 is -1, no limit; a set answers the value in effect.
+	testing.expect_value(t, read(t, conn, "PRAGMA journal_size_limit"), i64(-1))
+	testing.expect_value(t, read(t, conn, "PRAGMA journal_size_limit = 1000"), i64(1000))
+	testing.expect_value(t, read(t, conn, "PRAGMA wal_autocheckpoint"), i64(0))
+	// The other connection keeps SQLite's defaults.
+	testing.expect_value(t, read(t, other, "PRAGMA cache_size"), i64(-2000))
+	testing.expect_value(t, read(t, other, "PRAGMA temp_store"), i64(0))
+	testing.expect_value(t, read(t, other, "PRAGMA journal_size_limit"), i64(-1))
+	testing.expect_value(t, read(t, other, "PRAGMA wal_autocheckpoint"), i64(1000))
+
+	native, native_err := db.embed_open(":memory:", {})
+	if !testing.expectf(t, db.error_ok(native_err), "open in memory: %s", native_err.message) do return
+	defer db.embed_close(native)
+	set(t, native, settings)
+	for sql in ([]string{"PRAGMA cache_size", "PRAGMA mmap_size", "PRAGMA temp_store", "PRAGMA journal_size_limit", "PRAGMA wal_autocheckpoint"}) {
+		testing.expectf(t, read(t, native, sql) == 0, "the native format's %s is not 0", sql)
+	}
+}
