@@ -18,11 +18,12 @@ Row_Change :: enum u8 {
 	Delete,
 }
 
-// Row_Change_Hook runs after a row of a user table changed, with the table's
-// name and the row's id as SQLite names it: the INTEGER PRIMARY KEY when the
+// Row_Change_Hook runs after a row of a user table changed, with the database
+// (`main`, `temp` or an attached one's name), the table's name and the row's id
+// as SQLite names it: the INTEGER PRIMARY KEY when the
 // table has one. It runs for rows a trigger changes too, and not for the rows a
 // REPLACE removes, nor for the engine's catalog tables, as in SQLite.
-Row_Change_Hook :: #type proc(ctx: rawptr, change: Row_Change, table: string, rowid: i64)
+Row_Change_Hook :: #type proc(ctx: rawptr, change: Row_Change, database: string, table: string, rowid: i64)
 
 // Row_Event is a row a statement is about to change, as SQLite's preupdate
 // hook sees it: the change, the table, the rowid before and after it (as SQLite
@@ -33,6 +34,9 @@ Row_Change_Hook :: #type proc(ctx: rawptr, change: Row_Change, table: string, ro
 // is good until the hook returns.
 Row_Event :: struct {
 	change:    Row_Change,
+	// database is where the table lives, as SQLite's hooks name it: `main`,
+	// `temp` for a temporary table, or an attached database's name.
+	database:  string,
 	table:     string,
 	old_rowid: i64,
 	new_rowid: i64,
@@ -40,6 +44,8 @@ Row_Event :: struct {
 	new:       []Value,
 	depth:     int,
 	replaced:  bool,
+	// without_rowid is a WITHOUT ROWID table: SQLite reports its rowids as 0.
+	without_rowid: bool,
 }
 
 // Row_Event_Hook runs for each row of a user table a statement changes, after
@@ -101,11 +107,30 @@ hook_rowid :: proc(tx: ^Tx, name: string, id: Row_Id) -> i64 {
 	return value.i
 }
 
+// hook_session is the session whose hooks a transaction reports to: the
+// transaction of an attached database reports to the connection that wrote
+// through it, as SQLite's hooks see every database of the connection.
+hook_session :: #force_inline proc(tx: ^Tx) -> ^Session {
+	root := tx
+	for root.attach_parent != nil do root = root.attach_parent
+	return tx_session(root)
+}
+
+// hook_database names the database a changed table lives in.
+@(private)
+hook_database :: proc(tx: ^Tx, name: string) -> string {
+	if len(tx.attach_name) > 0 do return tx.attach_name
+	if table := tx_table_probe(tx, name); table != nil && table.schema.ephemeral do return "temp"
+	return "main"
+}
+
 @(private)
 hook_row_change :: proc(tx: ^Tx, change: Row_Change, name: string, rowid: i64) {
-	hooks := &tx_session(tx).hooks
+	hooks := &hook_session(tx).hooks
 	if hooks.row_change == nil || catalog_table_name(name) do return
-	hooks.row_change(hooks.row_change_ctx, change, name, rowid)
+	// SQLite's update hook is not invoked for a WITHOUT ROWID table.
+	if table := tx_table_probe(tx, name); table != nil && table.schema.without_rowid do return
+	hooks.row_change(hooks.row_change_ctx, change, hook_database(tx, name), name, rowid)
 }
 
 // hook_row_event reports a row about to change to the row event hook: `old`
@@ -113,18 +138,22 @@ hook_row_change :: proc(tx: ^Tx, change: Row_Change, name: string, rowid: i64) {
 // not exist).
 @(private)
 hook_row_event :: proc(tx: ^Tx, change: Row_Change, name: string, table: ^Table, old, new: Row, replaced := false) {
-	hooks := &tx_session(tx).hooks
+	hooks := &hook_session(tx).hooks
 	if hooks.row_event == nil || catalog_table_name(name) do return
 	event := Row_Event {
 		change   = change,
+		database = hook_database(tx, name),
 		table    = name,
 		old      = old.values,
 		new      = new.values,
 		depth    = tx.trigger_depth,
 		replaced = replaced,
+		without_rowid = table != nil && table.schema.without_rowid,
 	}
-	if change != .Insert do event.old_rowid = hook_row_rowid(table, old)
-	if change != .Delete do event.new_rowid = hook_row_rowid(table, new)
+	if !event.without_rowid {
+		if change != .Insert do event.old_rowid = hook_row_rowid(table, old)
+		if change != .Delete do event.new_rowid = hook_row_rowid(table, new)
+	}
 	hooks.row_event(hooks.row_event_ctx, &event)
 }
 

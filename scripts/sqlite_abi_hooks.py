@@ -84,6 +84,18 @@ def observe(lib, db, seen: dict) -> None:
     run("replace a row", b"INSERT OR REPLACE INTO h (id, v) VALUES (1, 99)")
     run("no primary key", b"CREATE TABLE n (a TEXT); INSERT INTO n (a) VALUES ('x'), ('y');")
     run("delete with a WHERE", b"DELETE FROM n WHERE a = 'x'")
+    # The database a row lives in: a temporary table's is `temp`, an attached
+    # database's its name; the hooks said `main` for every one and never heard
+    # an attached database's rows (FAC-10).
+    run("a temporary table", b"CREATE TEMP TABLE tt (id INTEGER PRIMARY KEY, v); INSERT INTO tt (v) VALUES (1); UPDATE tt SET v = 2")
+    run("attach", b"ATTACH ':memory:' AS side")
+    run("an attached table", b"CREATE TABLE side.s (id INTEGER PRIMARY KEY, v); INSERT INTO side.s (v) VALUES (1), (2)")
+    run("an attached update and delete", b"UPDATE side.s SET v = 9 WHERE id = 1; DELETE FROM side.s WHERE id = 2")
+    run("an attached write inside BEGIN", b"BEGIN; INSERT INTO side.s (v) VALUES (3); INSERT INTO h (v) VALUES (3); COMMIT;")
+    run("detach", b"DETACH side")
+    # Neither a WITHOUT ROWID table nor sqlite_sequence reaches the hook.
+    run("a WITHOUT ROWID table", b"CREATE TABLE wr (k TEXT PRIMARY KEY, v) WITHOUT ROWID; INSERT INTO wr VALUES ('a', 1); UPDATE wr SET v = 2; DELETE FROM wr")
+    run("an AUTOINCREMENT table", b"CREATE TABLE ai (id INTEGER PRIMARY KEY AUTOINCREMENT, v); INSERT INTO ai (v) VALUES (1)")
 
     veto[0] = True
     run("vetoed insert", b"INSERT INTO h (v) VALUES (50)")
@@ -187,6 +199,10 @@ def observe_preupdate(lib, db, seen: dict) -> None:
     run("replace", b"INSERT OR REPLACE INTO pu (id, a, b) VALUES (5, 'X', 9)")
     run("update or replace", b"UPDATE OR REPLACE pu SET a = 'z' WHERE id = 5")
     run("no rowid alias", b"CREATE TABLE pn (s TEXT); INSERT INTO pn VALUES ('p'); UPDATE pn SET s = 'q'; DELETE FROM pn")
+    run("a temporary table", b"CREATE TEMP TABLE pt (id INTEGER PRIMARY KEY, v); INSERT INTO pt (v) VALUES (1); DELETE FROM pt")
+    run("a WITHOUT ROWID table", b"CREATE TABLE pw (k TEXT PRIMARY KEY, v) WITHOUT ROWID; INSERT INTO pw VALUES ('a', 1)")
+    run("an AUTOINCREMENT table", b"CREATE TABLE pai (id INTEGER PRIMARY KEY AUTOINCREMENT, v); INSERT INTO pai (v) VALUES (1)")
+    run("an attached table", b"ATTACH ':memory:' AS pside; CREATE TABLE pside.s (id INTEGER PRIMARY KEY, v); INSERT INTO pside.s (v) VALUES (5); UPDATE pside.s SET v = 6; DETACH pside")
     seen["preupdate: removing answers the previous argument"] = lib.sqlite3_preupdate_hook(db, None, None)
     run("no hook left", b"INSERT INTO pu (a) VALUES ('after')")
 

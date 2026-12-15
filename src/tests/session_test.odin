@@ -174,7 +174,7 @@ test_a_connections_hooks_hear_its_own_changes :: proc(t: ^testing.T) {
 		rows, events, commits, rollbacks: int,
 	}
 	heard: Heard
-	a.session.hooks.row_change = proc(ctx: rawptr, change: db.Row_Change, table: string, rowid: i64) {
+	a.session.hooks.row_change = proc(ctx: rawptr, change: db.Row_Change, database: string, table: string, rowid: i64) {
 		(^Heard)(ctx).rows += 1
 	}
 	a.session.hooks.row_change_ctx = &heard

@@ -38,7 +38,7 @@ hook_rollback :: proc(ctx: rawptr) {
 }
 
 @(private)
-hook_row :: proc(ctx: rawptr, change: engine.Row_Change, table: string, rowid: i64) {
+hook_row :: proc(ctx: rawptr, change: engine.Row_Change, database: string, table: string, rowid: i64) {
 	db := (^Database)(ctx)
 	if db.update_hook == nil do return
 	op := SQLITE_INSERT
@@ -51,7 +51,7 @@ hook_row :: proc(ctx: rawptr, change: engine.Row_Change, table: string, rowid: i
 		op = SQLITE_DELETE
 	}
 	name := strings.clone_to_cstring(table, context.temp_allocator)
-	db.update_hook(db.update_arg, op, "main", name, c.longlong(rowid))
+	db.update_hook(db.update_arg, op, strings.clone_to_cstring(database, context.temp_allocator), name, c.longlong(rowid))
 }
 
 @(export)
@@ -127,7 +127,8 @@ hook_preupdate :: proc(ctx: rawptr, event: ^engine.Row_Event) {
 	name := strings.clone_to_cstring(event.table, context.temp_allocator)
 	outer := db.preupdate_event
 	db.preupdate_event = event
-	db.preupdate_hook(db.preupdate_arg, rawptr(db), op, "main", name, c.longlong(key1), c.longlong(key2))
+	schema := strings.clone_to_cstring(event.database, context.temp_allocator)
+	db.preupdate_hook(db.preupdate_arg, rawptr(db), op, schema, name, c.longlong(key1), c.longlong(key2))
 	db.preupdate_event = outer
 	// The value objects live as long as the call (SQLite's are protected
 	// values of the change being made).
@@ -174,7 +175,9 @@ preupdate_value :: proc(handle: rawptr, index: c.int, out: ^rawptr, old: bool) -
 	if old && event.change == .Insert do return SQLITE_MISUSE
 	if !old && event.change == .Delete do return SQLITE_MISUSE
 	values := old ? event.old : event.new
-	if index < 0 || int(index) >= len(values) do return SQLITE_MISUSE
+	// Past the last column SQLite answers SQLITE_RANGE for a WITHOUT ROWID
+	// table and SQLITE_MISUSE for one with a rowid (FAC-13).
+	if index < 0 || int(index) >= len(values) do return event.without_rowid ? SQLITE_RANGE : SQLITE_MISUSE
 	box := new(Value_Box)
 	box.value = engine.value_clone(values[index], context.allocator)
 	append(&db.preupdate_boxes, box)
