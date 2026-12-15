@@ -284,6 +284,21 @@ pg_row_description :: proc(columns: []string) -> []u8 {
 // (psycopg reads anything else as false).
 pg_text_value :: proc(value: Value, alloc: mem.Allocator) -> string {
 	if value.kind == .Bool do return value.b ? "t" : "f"
+	// A timestamp and an interval print as PostgreSQL prints them; the engine
+	// holds microseconds.
+	if value.kind == .Timestamp do return pg_timestamp_text(value.i, alloc)
+	if value.kind == .Duration do return pg_interval_text(value.i, alloc)
+	// bytea's text form is hex after `\x`.
+	if value.kind == .Bytes {
+		HEX := "0123456789abcdef"
+		out := make([]u8, 2 + 2 * len(value.bytes), alloc)
+		out[0], out[1] = '\\', 'x'
+		for byte, i in value.bytes {
+			out[2 + i * 2] = HEX[byte >> 4]
+			out[3 + i * 2] = HEX[byte & 15]
+		}
+		return string(out)
+	}
 	// PostgreSQL writes an array between braces, quoting an element that holds a
 	// separator, a brace, a quote or a space, or that would read as NULL.
 	if value.kind == .Array {
@@ -1079,6 +1094,13 @@ pg_data_row_binary :: proc(row: []Value, oids: []u32, formats: []i16) -> []u8 {
 			for shift := 56; shift >= 0; shift -= 8 do append(&body, u8(big >> u64(shift)))
 			continue
 		}
+		if binary && oid == 1114 && value.kind == .Timestamp {
+			// PostgreSQL's binary timestamp counts microseconds from 2000-01-01.
+			pg_put_i32(&body, 8)
+			big := u64(value.i - 946_684_800_000_000)
+			for shift := 56; shift >= 0; shift -= 8 do append(&body, u8(big >> u64(shift)))
+			continue
+		}
 		if binary && oid == 701 && value.kind == .Float {
 			pg_put_i32(&body, 8)
 			big := transmute(u64)value.f
@@ -1619,8 +1641,43 @@ pg_transaction_control :: proc(host: ^Host, session: ^Pg_Session, sql: string, o
 		}
 		pg_append(out, pg_command_complete("DEALLOCATE"))
 		return true
+	case "SAVEPOINT", "RELEASE":
+		// A savepoint lives in the session's open transaction. A ROLLBACK TO
+		// it also lifts the abort a failed statement left, as PostgreSQL does.
+		name := strings.trim_right(words[len(words) - 1], ";")
+		if len(words) < 2 || (first == "RELEASE" && second == "SAVEPOINT" && len(words) < 3) do return false
+		if session.tx == nil {
+			pg_append(out, pg_error_response(strings.concatenate({first, " can only be used in transaction blocks"}, context.temp_allocator), "25P01"))
+			return true
+		}
+		if session.failed {
+			pg_append(out, pg_error_response("current transaction is aborted, commands ignored until end of transaction block", "25P02"))
+			return true
+		}
+		err := first == "SAVEPOINT" ? tx_savepoint(session.tx, name) : tx_release_savepoint(session.tx, name)
+		if err.kind != .None {
+			pg_append(out, pg_error_from(err))
+			error_free(&err)
+			return true
+		}
+		pg_append(out, pg_command_complete(first))
+		return true
 	case "ROLLBACK", "ABORT":
-		if second == "TO" do return false
+		if second == "TO" {
+			name := strings.trim_right(words[len(words) - 1], ";")
+			if session.tx == nil {
+				pg_append(out, pg_error_response("ROLLBACK TO SAVEPOINT can only be used in transaction blocks", "25P01"))
+				return true
+			}
+			if err := tx_rollback_to_savepoint(session.tx, name); err.kind != .None {
+				pg_append(out, pg_error_from(err))
+				error_free(&err)
+				return true
+			}
+			session.failed = false
+			pg_append(out, pg_command_complete("ROLLBACK"))
+			return true
+		}
 		if session.tx != nil {
 			tx_rollback(session.tx)
 			session.tx = nil

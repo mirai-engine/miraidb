@@ -314,6 +314,8 @@ res_ref :: proc(walk: ^Res_Walk, scope: ^Res_Scope, ref: ^Table_Ref) {
 		if ref.lateral do pop(&walk.scopes)
 		// The parser keeps a derived table's name in `name` or `alias`.
 		if len(ref.alias) > 0 do source.name = ref.alias
+		// `AS v(x, y)` renames its columns, from the first.
+		for column, i in ref.columns do if i < len(names) do names[i] = column
 		source.columns = names[:]
 		return
 	}

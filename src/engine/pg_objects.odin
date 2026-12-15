@@ -1,0 +1,348 @@
+package engine
+
+import "core:fmt"
+import "core:strings"
+
+// PostgreSQL's sequences and comments, kept in tables of the engine's own so
+// they are logged, replayed and rolled back with the transaction that writes
+// them (a sequence's nextval is rolled back too, which PostgreSQL does not
+// do; a gap-free counter is the stricter of the two).
+//
+// A sequence is a row of _pg_sequence: its last value, whether nextval has
+// given it (is_called), the step and bounds, and the column that owns it
+// (`table.column`) when SERIAL made it. A SERIAL or IDENTITY column that is
+// not the table's whole primary key reads its default from one
+// (`nextval('t_c_seq')`); one that is keeps the table's own counter, as an
+// INTEGER PRIMARY KEY does.
+//
+// A comment is a row of _pg_comment: the object's name, the column ("" for
+// the object itself) and the text.
+
+PG_SEQUENCE_TABLE :: "_pg_sequence"
+PG_COMMENT_TABLE :: "_pg_comment"
+
+Pg_Sequence :: struct {
+	name:      string,
+	last:      i64,
+	step:      i64,
+	start:     i64,
+	min_value: i64,
+	max_value: i64,
+	called:    bool,
+	cycle:     bool,
+	owner:     string,
+}
+
+// pg_quiet_execute runs one of the engine's own statements in the
+// transaction, without counting it in changes().
+@(private)
+pg_quiet_execute :: proc(tx: ^Tx, sql: string, params: []Value) -> (Sql_Result, Error) {
+	catalog_scope()
+	session := tx_session(tx)
+	saved_last, saved_total := session.last_changes, session.total_changes
+	defer session.last_changes, session.total_changes = saved_last, saved_total
+	return sql_execute_in_tx_params(tx, sql, params)
+}
+
+@(private)
+pg_quiet_run :: proc(tx: ^Tx, sql: string, params: []Value) -> Error {
+	// nextval runs inside an expression, whose context allocates from the
+	// statement's arena: the nested statement's staging is freed with the
+	// store's allocator when the transaction ends, so it is made with it.
+	context.allocator = tx.store.alloc
+	result, err := pg_quiet_execute(tx, sql, params)
+	if err.kind != .None do return err
+	sql_result_destroy(&result)
+	return ERROR_NONE
+}
+
+// pg_sequences reads every sequence the transaction sees.
+pg_sequences :: proc(tx: ^Tx, alloc := context.temp_allocator) -> []Pg_Sequence {
+	if tx_table_probe(tx, PG_SEQUENCE_TABLE) == nil do return nil
+	rows := make([dynamic]Row, context.temp_allocator)
+	if collect_err := tx_collect(tx, PG_SEQUENCE_TABLE, &rows); collect_err.kind != .None {
+		error_drop(collect_err)
+		return nil
+	}
+	out := make([dynamic]Pg_Sequence, 0, len(rows), alloc)
+	for row in rows {
+		if len(row.values) < 9 do continue
+		int_at :: proc(row: Row, i: int) -> i64 {
+			n, _ := value_to_i64(row.values[i])
+			return n
+		}
+		append(&out, Pg_Sequence {
+			name = strings.clone(row.values[0].s, alloc),
+			last = int_at(row, 1),
+			step = int_at(row, 2),
+			start = int_at(row, 3),
+			min_value = int_at(row, 4),
+			max_value = int_at(row, 5),
+			called = int_at(row, 6) != 0,
+			cycle = int_at(row, 7) != 0,
+			owner = row.values[8].kind == .String ? strings.clone(row.values[8].s, alloc) : "",
+		})
+	}
+	return out[:]
+}
+
+// pg_sequence_find reads one sequence by name; `public.` and quotes are
+// allowed, as a regclass is.
+pg_sequence_find :: proc(tx: ^Tx, name: string) -> (Pg_Sequence, bool) {
+	wanted := strings.trim_prefix(strings.trim_space(name), "public.")
+	if len(wanted) >= 2 && wanted[0] == '"' && wanted[len(wanted) - 1] == '"' do wanted = wanted[1:len(wanted) - 1]
+	for sequence in pg_sequences(tx) {
+		if strings.equal_fold(sequence.name, wanted) do return sequence, true
+	}
+	return {}, false
+}
+
+// pg_sequence_create makes a sequence. min and max default to the bounds of
+// the step's direction, start to the bound it starts from.
+pg_sequence_create :: proc(tx: ^Tx, s: Pg_Sequence, if_not_exists := false) -> Error {
+	if _, exists := pg_sequence_find(tx, s.name); exists {
+		if if_not_exists do return ERROR_NONE
+		return errf(.Table_Exists, "relation \"%s\" already exists", s.name)
+	}
+	if tx_table_probe(tx, s.name) != nil do return errf(.Table_Exists, "relation \"%s\" already exists", s.name)
+	if s.step == 0 do return errf(.Invalid_Argument, "INCREMENT must not be zero")
+	if s.min_value > s.max_value do return errf(.Invalid_Argument, "MINVALUE (%d) must be less than MAXVALUE (%d)", s.min_value, s.max_value)
+	if s.start < s.min_value || s.start > s.max_value do return errf(.Invalid_Argument, "START value (%d) cannot be outside the sequence's bounds", s.start)
+	if tx_table_probe(tx, PG_SEQUENCE_TABLE) == nil {
+		create_err := pg_quiet_run(tx, "CREATE TABLE _pg_sequence (name TEXT PRIMARY KEY NOT NULL, last INTEGER NOT NULL, step INTEGER NOT NULL, start INTEGER NOT NULL, min_value INTEGER NOT NULL, max_value INTEGER NOT NULL, called INTEGER NOT NULL, cycle INTEGER NOT NULL, owner TEXT)", nil)
+		if create_err.kind != .None do return create_err
+	}
+	owner := len(s.owner) > 0 ? value_string(s.owner) : value_null()
+	return pg_quiet_run(tx, "INSERT INTO _pg_sequence VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)", []Value {
+		value_string(s.name), value_int(s.start), value_int(s.step), value_int(s.start),
+		value_int(s.min_value), value_int(s.max_value), value_int(s.cycle ? 1 : 0), owner,
+	})
+}
+
+// pg_sequence_defaults fills the bounds and the start a CREATE SEQUENCE left
+// out, as PostgreSQL does for a bigint sequence.
+pg_sequence_defaults :: proc(s: ^Pg_Sequence, has_min, has_max, has_start: bool) {
+	if s.step == 0 do s.step = 1
+	if !has_min do s.min_value = s.step > 0 ? 1 : min(i64)
+	if !has_max do s.max_value = s.step > 0 ? max(i64) : -1
+	if !has_start do s.start = s.step > 0 ? s.min_value : s.max_value
+}
+
+// pg_sequence_next is nextval: the next value, past the bound an error unless
+// the sequence cycles.
+pg_sequence_next :: proc(tx: ^Tx, name: string) -> (i64, Error) {
+	s, found := pg_sequence_find(tx, name)
+	if !found do return 0, errf(.Table_Not_Found, "relation \"%s\" does not exist", name)
+	// Before its first nextval (or after setval(..., false) or a RESTART)
+	// the sequence gives the value it holds; after, the one a step on.
+	next := s.last
+	if s.called {
+		next = s.last + s.step
+		overflow := (s.step > 0 && s.last > s.max_value - s.step) || (s.step < 0 && s.last < s.min_value - s.step)
+		if overflow || next > s.max_value || next < s.min_value {
+			if !s.cycle do return 0, errf(.Invalid_Argument, "nextval: reached %s value of sequence \"%s\" (%d)", s.step > 0 ? "maximum" : "minimum", s.name, s.step > 0 ? s.max_value : s.min_value)
+			next = s.step > 0 ? s.min_value : s.max_value
+		}
+	}
+	if err := pg_quiet_run(tx, "UPDATE _pg_sequence SET last = ?, called = 1 WHERE name = ?", []Value{value_int(next), value_string(s.name)}); err.kind != .None {
+		return 0, err
+	}
+	pg_sequence_remember(tx_session(tx), s.name, next)
+	return next, ERROR_NONE
+}
+
+// pg_sequence_set is setval: the value nextval gave last, or (is_called
+// false) the one it gives next.
+pg_sequence_set :: proc(tx: ^Tx, name: string, value: i64, called: bool) -> Error {
+	s, found := pg_sequence_find(tx, name)
+	if !found do return errf(.Table_Not_Found, "relation \"%s\" does not exist", name)
+	if value < s.min_value || value > s.max_value {
+		return errf(.Invalid_Argument, "setval: value %d is out of bounds for sequence \"%s\" (%d..%d)", value, s.name, s.min_value, s.max_value)
+	}
+	err := pg_quiet_run(tx, "UPDATE _pg_sequence SET last = ?, called = ? WHERE name = ?", []Value{value_int(value), value_int(called ? 1 : 0), value_string(s.name)})
+	if err.kind == .None && called do pg_sequence_remember(tx_session(tx), s.name, value)
+	return err
+}
+
+// pg_sequence_restart is ALTER SEQUENCE ... RESTART and TRUNCATE ... RESTART
+// IDENTITY: the next nextval gives `start` again.
+pg_sequence_restart :: proc(tx: ^Tx, name: string, start: i64, has_start: bool) -> Error {
+	s, found := pg_sequence_find(tx, name)
+	if !found do return errf(.Table_Not_Found, "relation \"%s\" does not exist", name)
+	value := has_start ? start : s.start
+	return pg_quiet_run(tx, "UPDATE _pg_sequence SET last = ?, called = 0 WHERE name = ?", []Value{value_int(value), value_string(s.name)})
+}
+
+pg_sequence_drop :: proc(tx: ^Tx, name: string, if_exists: bool) -> Error {
+	s, found := pg_sequence_find(tx, name)
+	if !found {
+		if if_exists do return ERROR_NONE
+		return errf(.Table_Not_Found, "sequence \"%s\" does not exist", name)
+	}
+	return pg_quiet_run(tx, "DELETE FROM _pg_sequence WHERE name = ?", []Value{value_string(s.name)})
+}
+
+// pg_sequences_owned_by lists the sequences a table's columns own.
+pg_sequences_owned_by :: proc(tx: ^Tx, table: string) -> [dynamic]string {
+	out := make([dynamic]string, 0, 1, context.temp_allocator)
+	prefix := strings.concatenate({table, "."}, context.temp_allocator)
+	for s in pg_sequences(tx) {
+		if len(s.owner) > len(prefix) && strings.equal_fold(s.owner[:len(prefix)], prefix) do append(&out, s.name)
+	}
+	return out
+}
+
+// pg_sequence_remember keeps what currval and lastval answer: the session's
+// last nextval of each sequence.
+pg_sequence_remember :: proc(session: ^Session, name: string, value: i64) {
+	// The session keeps it past the statement: not in a statement's arena,
+	// which a function's context allocates from.
+	context.allocator = session.store.alloc
+	key := strings.concatenate({"pg_currval.", strings.to_lower(name, context.temp_allocator)}, context.temp_allocator)
+	session_set_variable(session, key, value_int(value))
+	session_set_variable(session, "pg_lastval", value_int(value))
+}
+
+// pg_serial_column_default is the default a SERIAL column that is not its
+// table's whole primary key reads from its sequence.
+pg_serial_sequence_name :: proc(table, column: string, alloc := context.allocator) -> string {
+	return fmt.aprintf("%s_%s_seq", table, column, allocator = alloc)
+}
+
+// pg_default_sequence reads the sequence a default calls nextval on.
+pg_default_sequence :: proc(default_sql: string) -> (string, bool) {
+	text := strings.trim_space(default_sql)
+	if !strings.has_prefix(strings.to_lower(text, context.temp_allocator), "nextval('") do return "", false
+	rest := text[len("nextval('"):]
+	end := strings.index_byte(rest, '\'')
+	if end < 0 do return "", false
+	return rest[:end], true
+}
+
+// --- comments ---------------------------------------------------------------
+
+// pg_comment_set is COMMENT ON: a NULL text removes the comment.
+pg_comment_set :: proc(tx: ^Tx, object, column: string, text: Value) -> Error {
+	if tx_table_probe(tx, PG_COMMENT_TABLE) == nil {
+		if text.kind == .Null do return ERROR_NONE
+		create_err := pg_quiet_run(tx, "CREATE TABLE _pg_comment (object TEXT NOT NULL, sub TEXT NOT NULL, comment TEXT NOT NULL, PRIMARY KEY (object, sub))", nil)
+		if create_err.kind != .None do return create_err
+	}
+	lowered_object := strings.to_lower(object, context.temp_allocator)
+	lowered_column := strings.to_lower(column, context.temp_allocator)
+	if text.kind == .Null {
+		return pg_quiet_run(tx, "DELETE FROM _pg_comment WHERE object = ? AND sub = ?", []Value{value_string(lowered_object), value_string(lowered_column)})
+	}
+	return pg_quiet_run(tx, "INSERT INTO _pg_comment VALUES (?, ?, ?) ON CONFLICT (object, sub) DO UPDATE SET comment = excluded.comment", []Value {
+		value_string(lowered_object), value_string(lowered_column), value_string(value_to_text(text)),
+	})
+}
+
+Pg_Comment :: struct {
+	object:  string,
+	column:  string,
+	comment: string,
+}
+
+// pg_comments reads every comment the transaction sees.
+pg_comments :: proc(tx: ^Tx) -> []Pg_Comment {
+	if tx_table_probe(tx, PG_COMMENT_TABLE) == nil do return nil
+	rows := make([dynamic]Row, context.temp_allocator)
+	if collect_err := tx_collect(tx, PG_COMMENT_TABLE, &rows); collect_err.kind != .None {
+		error_drop(collect_err)
+		return nil
+	}
+	out := make([dynamic]Pg_Comment, 0, len(rows), context.temp_allocator)
+	for row in rows {
+		if len(row.values) < 3 do continue
+		append(&out, Pg_Comment{object = row.values[0].s, column = row.values[1].s, comment = row.values[2].s})
+	}
+	return out[:]
+}
+
+// pg_comment_of is the comment on an object (column "" for the object).
+pg_comment_of :: proc(tx: ^Tx, object, column: string) -> (string, bool) {
+	for c in pg_comments(tx) {
+		if strings.equal_fold(c.object, object) && strings.equal_fold(c.column, column) do return c.comment, true
+	}
+	return "", false
+}
+
+// sql_exec_pg_utility runs CREATE, ALTER and DROP SEQUENCE and COMMENT ON.
+sql_exec_pg_utility :: proc(tx: ^Tx, stmt: Pg_Utility_Stmt, params: []Value) -> (Sql_Result, Error) {
+	ack := Sql_Result{kind = .Ack, commit_seq = tx.store.commit_seq}
+	switch stmt.kind {
+	case .Create_Sequence:
+		s := stmt.sequence
+		s.name = stmt.name
+		pg_sequence_defaults(&s, stmt.has_min, stmt.has_max, stmt.has_start)
+		if err := pg_sequence_create(tx, s, stmt.if_not_exists); err.kind != .None do return {}, err
+	case .Alter_Sequence:
+		if _, found := pg_sequence_find(tx, stmt.name); !found {
+			if stmt.if_exists do return ack, ERROR_NONE
+			return {}, errf(.Table_Not_Found, "relation \"%s\" does not exist", stmt.name)
+		}
+		if stmt.sequence.step != 0 {
+			if err := pg_quiet_run(tx, "UPDATE _pg_sequence SET step = ? WHERE name = ?", []Value{value_int(stmt.sequence.step), value_string(stmt.name)}); err.kind != .None do return {}, err
+		}
+		if stmt.has_start {
+			if err := pg_quiet_run(tx, "UPDATE _pg_sequence SET start = ? WHERE name = ?", []Value{value_int(stmt.sequence.start), value_string(stmt.name)}); err.kind != .None do return {}, err
+		}
+		if stmt.restart {
+			start := i64(0)
+			if stmt.restart_value != nil {
+				ctx := eval_context(Eval_Ctx{tx = tx, params = params})
+				value, eval_err := eval_expr(&ctx, stmt.restart_value)
+				if eval_err.kind != .None do return {}, eval_err
+				start, _ = value_to_i64(value)
+			}
+			if err := pg_sequence_restart(tx, stmt.name, start, stmt.restart_value != nil); err.kind != .None do return {}, err
+		}
+	case .Drop_Sequence:
+		for name in stmt.names {
+			if err := pg_sequence_drop(tx, name, stmt.if_exists); err.kind != .None do return {}, err
+		}
+	case .Comment:
+		ctx := eval_context(Eval_Ctx{tx = tx, params = params})
+		text, eval_err := eval_expr(&ctx, stmt.comment)
+		if eval_err.kind != .None do return {}, eval_err
+		if tx_table_probe(tx, stmt.name) == nil {
+			_, is_view := view_sql(tx, stmt.name)
+			_, is_sequence := pg_sequence_find(tx, stmt.name)
+			if !is_view && !is_sequence && len(stmt.column) == 0 {
+				return {}, errf(.Table_Not_Found, "relation \"%s\" does not exist", stmt.name)
+			}
+		}
+		if err := pg_comment_set(tx, stmt.name, stmt.column, text); err.kind != .None do return {}, err
+	}
+	return ack, ERROR_NONE
+}
+
+// tx_restart_identity starts a table's own counter over, for TRUNCATE ...
+// RESTART IDENTITY: what SQLite does when its sqlite_sequence row is set to 0.
+tx_restart_identity :: proc(tx: ^Tx, table: string) -> Error {
+	counted := tx_table_probe(tx, table)
+	if counted == nil || counted.schema.auto_increment_column < 0 do return ERROR_NONE
+	return pg_quiet_run(tx, "UPDATE sqlite_sequence SET seq = 0 WHERE name = ?", []Value{value_string(counted.schema.name)})
+}
+
+// pg_source_writes says a query's text calls nextval or setval, which write
+// a sequence: such a SELECT needs a write transaction. A mention in a string
+// or a name errs on the side of the write, which is only slower.
+pg_source_writes :: proc(source: string) -> bool {
+	for i := 0; i + 6 <= len(source); i += 1 {
+		c := source[i] | 0x20
+		if c != 'n' && c != 's' do continue
+		word := c == 'n' ? "nextval" : "setval"
+		if i + len(word) > len(source) do continue
+		matched := true
+		for j in 0 ..< len(word) {
+			if source[i + j] | 0x20 != word[j] {
+				matched = false
+				break
+			}
+		}
+		if matched do return true
+	}
+	return false
+}

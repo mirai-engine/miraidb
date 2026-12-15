@@ -41,6 +41,7 @@ PG_TABLE_OID_BASE :: u32(0x0001_0000)
 PG_CONSTRAINT_OID_BASE :: u32(0x2000_0000)
 PG_ATTRDEF_OID_BASE :: u32(0x3000_0000)
 PG_VIEW_OID_BASE :: u32(0x4000_0000)
+PG_SEQUENCE_OID_BASE :: u32(0x5000_0000)
 
 pg_table_oid :: proc(id: u32) -> u32 {
 	return PG_TABLE_OID_BASE + id << 8
@@ -333,8 +334,9 @@ Pg_Table :: struct {
 
 // Pg_Snapshot is the catalog walk of one statement.
 Pg_Snapshot :: struct {
-	tables: [dynamic]Pg_Table,
-	views:  [][2]string,
+	tables:    [dynamic]Pg_Table,
+	views:     [][2]string,
+	sequences: []Pg_Sequence,
 }
 
 // pg_snapshot walks what the transaction sees: the program's tables in name
@@ -358,7 +360,14 @@ pg_snapshot :: proc(tx: ^Tx, alloc: mem.Allocator) -> Pg_Snapshot {
 		append(&snap.tables, Pg_Table{table = table, oid = pg_table_oid(id), declared = declared})
 	}
 	snap.views = tx_views(tx, alloc)
+	snap.sequences = pg_sequences(tx, alloc)
 	return snap
+}
+
+// pg_sequence_oid is a sequence's oid: a hash of its name, like a view's.
+pg_sequence_oid :: proc(name: string) -> u32 {
+	lowered := strings.to_lower(name, context.temp_allocator)
+	return PG_SEQUENCE_OID_BASE | (hash.fnv32a(transmute([]u8)lowered) & 0x0FFF_FFFF)
 }
 
 pg_view_oid :: proc(name: string) -> u32 {
@@ -377,12 +386,22 @@ pg_column_type :: proc(t: Pg_Table, position: int) -> (u32, i32) {
 }
 
 // pg_column_serial is whether a column was declared SERIAL: its default is
-// the sequence's nextval.
+// the sequence's nextval. One that counts from a sequence of its own reads
+// it in its default already.
 pg_column_serial :: proc(t: Pg_Table, position: int) -> bool {
 	column := t.table.schema.columns[position]
 	if !column.auto_increment do return false
 	declared := t.declared[strings.to_lower(column.name, context.temp_allocator)] or_else ""
 	return strings.contains(strings.to_upper(declared, context.temp_allocator), "SERIAL")
+}
+
+// pg_column_sequence is the sequence a column's values come from: its own
+// (a nextval default) or the one PostgreSQL would have made for a SERIAL key.
+pg_column_sequence :: proc(t: Pg_Table, position: int, alloc := context.temp_allocator) -> (string, bool) {
+	column := t.table.schema.columns[position]
+	if name, is_sequence := pg_default_sequence(column.default_sql); is_sequence do return strings.clone(name, alloc), true
+	if column.auto_increment do return pg_serial_sequence_name(t.table.schema.name, column.name, alloc), true
+	return "", false
 }
 
 // pg_column_default is the text pg_attrdef holds for a column's default, or
@@ -391,6 +410,9 @@ pg_column_default :: proc(t: Pg_Table, position: int, alloc: mem.Allocator) -> s
 	column := t.table.schema.columns[position]
 	if pg_column_serial(t, position) {
 		return fmt.aprintf("nextval('%s_%s_seq'::regclass)", t.table.schema.name, column.name, allocator = alloc)
+	}
+	if sequence, is_sequence := pg_default_sequence(column.default_sql); is_sequence {
+		return fmt.aprintf("nextval('%s'::regclass)", sequence, allocator = alloc)
 	}
 	if len(column.default_sql) > 0 do return strings.clone(column.default_sql, alloc)
 	if !column.has_default do return ""
@@ -875,6 +897,31 @@ pg_relation_rows :: proc(tx: ^Tx, name: string, alloc: mem.Allocator) -> (column
 			pg_s(&r, "relreplident", "n")
 			pg_b(&r, "relispartition", false)
 		}
+		for s in snap.sequences {
+			pg_row(&r)
+			oid := pg_sequence_oid(s.name)
+			pg_i(&r, "oid", oid)
+			pg_s(&r, "relname", s.name)
+			pg_i(&r, "relnamespace", PG_NAMESPACE_PUBLIC)
+			pg_i(&r, "reltype", 0)
+			pg_i(&r, "relowner", PG_ROLE_OID)
+			pg_i(&r, "relam", 0)
+			pg_i(&r, "relfilenode", oid)
+			pg_b(&r, "relhasindex", false)
+			pg_b(&r, "relisshared", false)
+			pg_s(&r, "relpersistence", "p")
+			pg_s(&r, "relkind", "S")
+			pg_i(&r, "relnatts", 3)
+			pg_i(&r, "relchecks", 0)
+			pg_b(&r, "relhasrules", false)
+			pg_b(&r, "relhastriggers", false)
+			pg_b(&r, "relhassubclass", false)
+			pg_b(&r, "relrowsecurity", false)
+			pg_b(&r, "relforcerowsecurity", false)
+			pg_b(&r, "relispopulated", true)
+			pg_s(&r, "relreplident", "n")
+			pg_b(&r, "relispartition", false)
+		}
 	case "pg_catalog.pg_attribute":
 		for t in snap.tables {
 			for column, position in t.table.schema.columns {
@@ -1045,6 +1092,51 @@ pg_relation_rows :: proc(tx: ^Tx, name: string, alloc: mem.Allocator) -> (column
 				pg_s(&r, "indexname", pg_index_name(t.table, &index, context.temp_allocator))
 				pg_s(&r, "indexdef", pg_index_def(t.table, &index, context.temp_allocator))
 			}
+		}
+	case "pg_catalog.pg_sequences":
+		for s in snap.sequences {
+			pg_row(&r)
+			pg_s(&r, "schemaname", "public")
+			pg_s(&r, "sequencename", s.name)
+			pg_s(&r, "sequenceowner", PG_ROLE_NAME)
+			pg_s(&r, "data_type", "bigint")
+			pg_i(&r, "start_value", s.start)
+			pg_i(&r, "min_value", s.min_value)
+			pg_i(&r, "max_value", s.max_value)
+			pg_i(&r, "increment_by", s.step)
+			pg_b(&r, "cycle", s.cycle)
+			pg_i(&r, "cache_size", 1)
+			if s.called do pg_i(&r, "last_value", s.last)
+		}
+	case "pg_catalog.pg_sequence":
+		for s in snap.sequences {
+			pg_row(&r)
+			pg_i(&r, "seqrelid", pg_sequence_oid(s.name))
+			pg_i(&r, "seqtypid", 20)
+			pg_i(&r, "seqstart", s.start)
+			pg_i(&r, "seqincrement", s.step)
+			pg_i(&r, "seqmax", s.max_value)
+			pg_i(&r, "seqmin", s.min_value)
+			pg_i(&r, "seqcache", 1)
+			pg_b(&r, "seqcycle", s.cycle)
+		}
+	case "pg_catalog.pg_description":
+		for c in pg_comments(tx) {
+			oid, found := pg_relation_oid(&snap, c.object)
+			if !found do continue
+			attnum := 0
+			if len(c.column) > 0 {
+				for t in snap.tables {
+					if t.oid != oid do continue
+					for column, position in t.table.schema.columns do if strings.equal_fold(column.name, c.column) do attnum = position + 1
+				}
+				if attnum == 0 do continue
+			}
+			pg_row(&r)
+			pg_i(&r, "objoid", oid)
+			pg_i(&r, "classoid", 1259)
+			pg_i(&r, "objsubid", attnum)
+			pg_s(&r, "description", c.comment)
 		}
 	case "pg_catalog.pg_roles", "pg_catalog.pg_user":
 		pg_row(&r)
@@ -1388,6 +1480,7 @@ pg_relation_oid :: proc(snap: ^Pg_Snapshot, text: string) -> (u32, bool) {
 		}
 	}
 	for view in snap.views do if strings.equal_fold(view[0], name) do return pg_view_oid(view[0]), true
+	for s in snap.sequences do if strings.equal_fold(s.name, name) do return pg_sequence_oid(s.name), true
 	return 0, false
 }
 
@@ -1401,6 +1494,7 @@ pg_relation_by_oid :: proc(snap: ^Pg_Snapshot, oid: u32) -> (string, bool) {
 		}
 	}
 	for view in snap.views do if pg_view_oid(view[0]) == oid do return view[0], true
+	for s in snap.sequences do if pg_sequence_oid(s.name) == oid do return s.name, true
 	return "", false
 }
 
@@ -1515,9 +1609,59 @@ pg_call :: proc(ctx: ^Eval_Ctx, name: string, args: []Value) -> (value: Value, h
 			if match do return value_string(strings.clone(pg_view_select(view[1]))), true, ERROR_NONE
 		}
 		return value_null(), true, ERROR_NONE
-	case "obj_description", "col_description", "shobj_description":
-		// COMMENT ON keeps nothing yet: no object has a description.
+	case "obj_description":
+		// The comment on a relation, by its oid (COMMENT ON).
+		if len(args) < 1 || len(args) > 2 do return {}, true, errf(.Invalid_Argument, "obj_description() takes an oid and a catalog")
+		oid, ok := pg_oid_arg(args[0])
+		if !ok || ctx.tx == nil do return value_null(), true, ERROR_NONE
+		snap := snapshot(ctx)
+		relation, found := pg_relation_by_oid(&snap, oid)
+		if !found do return value_null(), true, ERROR_NONE
+		if comment, has := pg_comment_of(ctx.tx, relation, ""); has do return value_string(strings.clone(comment)), true, ERROR_NONE
 		return value_null(), true, ERROR_NONE
+	case "col_description":
+		if len(args) != 2 do return {}, true, errf(.Invalid_Argument, "col_description() takes a table oid and a column number")
+		oid, ok := pg_oid_arg(args[0])
+		attnum, attnum_ok := value_to_i64(args[1])
+		if !ok || !attnum_ok || ctx.tx == nil do return value_null(), true, ERROR_NONE
+		snap := snapshot(ctx)
+		for t in snap.tables {
+			if t.oid != oid || attnum < 1 || int(attnum) > len(t.table.schema.columns) do continue
+			if comment, has := pg_comment_of(ctx.tx, t.table.schema.name, t.table.schema.columns[attnum - 1].name); has {
+				return value_string(strings.clone(comment)), true, ERROR_NONE
+			}
+		}
+		return value_null(), true, ERROR_NONE
+	case "shobj_description":
+		return value_null(), true, ERROR_NONE
+	case "nextval":
+		if len(args) != 1 do return {}, true, errf(.Invalid_Argument, "nextval() takes a sequence")
+		if args[0].kind == .Null do return value_null(), true, ERROR_NONE
+		if ctx.tx == nil do return {}, true, errf(.Invalid_Argument, "nextval() needs a transaction")
+		next, next_err := pg_sequence_next(ctx.tx, pg_sequence_arg(ctx, args[0]))
+		if next_err.kind != .None do return {}, true, next_err
+		return value_int(next), true, ERROR_NONE
+	case "currval", "lastval":
+		if ctx.tx == nil do return {}, true, errf(.Invalid_Argument, "%s() needs a session", name)
+		key := "pg_lastval"
+		if name == "currval" {
+			if len(args) != 1 do return {}, true, errf(.Invalid_Argument, "currval() takes a sequence")
+			key = strings.concatenate({"pg_currval.", strings.to_lower(pg_sequence_arg(ctx, args[0]), context.temp_allocator)}, context.temp_allocator)
+		}
+		remembered, found := tx_session(ctx.tx).variables[key]
+		if !found {
+			if name == "lastval" do return {}, true, errf(.Invalid_Argument, "lastval is not yet defined in this session")
+			return {}, true, errf(.Invalid_Argument, "currval of sequence \"%s\" is not yet defined in this session", pg_sequence_arg(ctx, args[0]))
+		}
+		return remembered, true, ERROR_NONE
+	case "setval":
+		if len(args) < 2 || len(args) > 3 do return {}, true, errf(.Invalid_Argument, "setval() takes a sequence, a value and is_called")
+		if ctx.tx == nil do return {}, true, errf(.Invalid_Argument, "setval() needs a transaction")
+		target, target_ok := value_to_i64(args[1])
+		if !target_ok do return {}, true, errf(.Invalid_Type, "setval() expects an integer")
+		called := len(args) < 3 || (args[2].kind == .Bool && args[2].b) || (args[2].kind == .Int && args[2].i != 0)
+		if set_err := pg_sequence_set(ctx.tx, pg_sequence_arg(ctx, args[0]), target, called); set_err.kind != .None do return {}, true, set_err
+		return value_int(target), true, ERROR_NONE
 	case "pg_get_userbyid":
 		return value_string(PG_ROLE_NAME), true, ERROR_NONE
 	case "pg_encoding_to_char":
@@ -1541,7 +1685,14 @@ pg_call :: proc(ctx: ^Eval_Ctx, name: string, args: []Value) -> (value: Value, h
 		if len(args) != 3 do return {}, true, errf(.Invalid_Argument, "set_config() takes a name, a value and is_local")
 		if args[0].kind == .Null do return {}, true, errf(.Invalid_Argument, "set_config() needs a setting name")
 		if ctx.tx != nil {
-			if set_err := session_set_variable(tx_session(ctx.tx), text_of(args[0]), args[1]); set_err.kind != .None do return {}, true, set_err
+			session := tx_session(ctx.tx)
+			// The session keeps it past the statement, not in its arena.
+			set_err: Error
+			{
+				context.allocator = session.store.alloc
+				set_err = session_set_variable(session, text_of(args[0]), args[1])
+			}
+			if set_err.kind != .None do return {}, true, set_err
 		}
 		if args[1].kind == .Null do return value_null(), true, ERROR_NONE
 		return value_string(strings.clone(text_of(args[1]))), true, ERROR_NONE
@@ -1556,10 +1707,11 @@ pg_call :: proc(ctx: ^Eval_Ctx, name: string, args: []Value) -> (value: Value, h
 		table_name := strings.trim_prefix(text_of(args[0]), "public.")
 		for t in snap.tables {
 			if !strings.equal_fold(t.table.schema.name, table_name) do continue
-			for column in t.table.schema.columns {
+			for column, position in t.table.schema.columns {
 				if !strings.equal_fold(column.name, text_of(args[1])) do continue
-				if !column.auto_increment do return value_null(), true, ERROR_NONE
-				return value_string(fmt.aprintf("public.%s_%s_seq", t.table.schema.name, column.name)), true, ERROR_NONE
+				sequence, has := pg_column_sequence(t, position)
+				if !has do return value_null(), true, ERROR_NONE
+				return value_string(strings.concatenate({"public.", sequence})), true, ERROR_NONE
 			}
 			return {}, true, errf(.Column_Not_Found, "column \"%s\" of relation \"%s\" does not exist", text_of(args[1]), table_name)
 		}
@@ -1621,7 +1773,7 @@ pg_call :: proc(ctx: ^Eval_Ctx, name: string, args: []Value) -> (value: Value, h
 		if args[0].kind == .Null do return value_null(), true, ERROR_NONE
 		return value_string(pg_quote_ident(text_of(args[0]), context.allocator)), true, ERROR_NONE
 	}
-	return {}, false, ERROR_NONE
+	return pg_dialect_call(ctx, name, args)
 }
 
 // pg_unqualified_relation is the catalog relation an unqualified name means:
@@ -1634,4 +1786,16 @@ pg_unqualified_relation :: proc(tx: ^Tx, name: string) -> (string, bool) {
 	if !known || tx_table_probe(tx, name) != nil do return "", false
 	if _, is_view := view_sql(tx, name); is_view do return "", false
 	return relation, true
+}
+
+// pg_sequence_arg is the sequence a nextval names: by name, or by its oid
+// (`nextval('s'::regclass)`).
+@(private = "file")
+pg_sequence_arg :: proc(ctx: ^Eval_Ctx, v: Value) -> string {
+	if v.kind == .String do return v.s
+	oid, ok := pg_oid_arg(v)
+	if !ok || ctx.tx == nil do return value_to_text(v)
+	snap := pg_snapshot(ctx.tx, context.temp_allocator)
+	for s in snap.sequences do if pg_sequence_oid(s.name) == oid do return s.name
+	return value_to_text(v)
 }

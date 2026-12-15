@@ -329,6 +329,8 @@ Table_Ref :: struct {
 	// left to the planner, which already prices every step.
 	indexed_by: string,
 	no_index:   bool,
+	// columns names a derived table's columns: `(VALUES (1)) AS v(x)`.
+	columns:    []string,
 }
 
 // Join_Clause chains one table onto the query. `left` turns the inner join into
@@ -525,6 +527,10 @@ Column_Def :: struct {
 	not_null: bool,
 	autoinc:  bool,
 	sequence: Sequence,
+	// pg_serial marks SERIAL and GENERATED AS IDENTITY, which PostgreSQL
+	// allows on any column: one that is not the whole primary key reads its
+	// default from a sequence (pg_objects.odin).
+	pg_serial: bool,
 	// collation is the column's declared COLLATE, if any.
 	collation: string,
 	// generated marks a GENERATED ALWAYS AS (expr) column; the expression is
@@ -612,6 +618,9 @@ Create_Table_Stmt :: struct {
 Drop_Table_Stmt :: struct {
 	name:     string,
 	if_exists: bool,
+	// cascade is PostgreSQL's DROP TABLE ... CASCADE: the views that read the
+	// table go with it.
+	cascade:  bool,
 }
 
 Create_Index_Stmt :: struct {
@@ -786,6 +795,8 @@ Reindex_Stmt :: struct {
 
 Truncate_Stmt :: struct {
 	name: string,
+	// restart_identity is PostgreSQL's TRUNCATE ... RESTART IDENTITY.
+	restart_identity: bool,
 }
 
 // Copy_Target says where a COPY's bytes come from or go to: a file on the
@@ -867,6 +878,35 @@ Statement :: union {
 	Grant_Stmt,
 	Attach_Stmt,
 	Detach_Stmt,
+	Pg_Utility_Stmt,
+}
+
+// Pg_Utility_Kind names one of PostgreSQL's statements on its own objects:
+// sequences and comments (pg_objects.odin).
+Pg_Utility_Kind :: enum u8 {
+	Create_Sequence,
+	Alter_Sequence,
+	Drop_Sequence,
+	Comment,
+}
+
+// Pg_Utility_Stmt is CREATE, ALTER or DROP SEQUENCE, or COMMENT ON.
+Pg_Utility_Stmt :: struct {
+	kind:          Pg_Utility_Kind,
+	// names is the sequences of a DROP; name the one of the others, or the
+	// object a comment is on, and column its column.
+	name:          string,
+	names:         []string,
+	column:        string,
+	comment:       ^Expr,
+	sequence:      Pg_Sequence,
+	has_min:       bool,
+	has_max:       bool,
+	has_start:     bool,
+	restart:       bool,
+	restart_value: ^Expr,
+	if_exists:     bool,
+	if_not_exists: bool,
 }
 
 // Create_Virtual_Table_Stmt is `CREATE VIRTUAL TABLE name USING module(cols)`.
@@ -1080,6 +1120,17 @@ statement_name :: proc(statement: Statement) -> string {
 		return "DESCRIBE"
 	case Truncate_Stmt:
 		return "TRUNCATE"
+	case Pg_Utility_Stmt:
+		switch s.kind {
+		case .Create_Sequence:
+			return "CREATE SEQUENCE"
+		case .Alter_Sequence:
+			return "ALTER SEQUENCE"
+		case .Drop_Sequence:
+			return "DROP SEQUENCE"
+		case .Comment:
+			return "COMMENT"
+		}
 	case Reindex_Stmt:
 		return "REINDEX"
 	case Copy_Stmt:

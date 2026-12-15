@@ -263,6 +263,13 @@ parse_statement :: proc(p: ^Parser) -> Statement {
 	if p_match_keyword(p, "unload") do return parse_load_extension(p, true)
 	if p_is_keyword(p, "explain") {
 		p_advance(p)
+		// PostgreSQL's options: `EXPLAIN (FORMAT JSON, ANALYZE) ...` and
+		// `EXPLAIN ANALYZE ...`. The plan is the engine's either way.
+		if p_match_punct(p, "(") {
+			for !p_is_punct(p, ")") && p.current.kind != .EOF do p_advance(p)
+			p_expect_punct(p, ")")
+		}
+		for p_match_keyword(p, "analyze") || p_match_keyword(p, "verbose") {}
 		query_plan := false
 		if p_match_keyword(p, "query") {
 			p_expect_keyword(p, "plan")
@@ -299,6 +306,19 @@ parse_statement :: proc(p: ^Parser) -> Statement {
 	}
 	if p_match_keyword(p, "vacuum") {
 		stmt: Vacuum_Stmt
+		// PostgreSQL's options (`VACUUM (ANALYZE)`, `VACUUM FULL`) and a table
+		// list: the whole database is compacted either way.
+		if p_match_punct(p, "(") {
+			for !p_is_punct(p, ")") && p.current.kind != .EOF do p_advance(p)
+			p_expect_punct(p, ")")
+		}
+		for p_match_keyword(p, "full") || p_match_keyword(p, "freeze") || p_match_keyword(p, "verbose") || p_match_keyword(p, "analyze") {}
+		if p.current.kind == .Ident && !p_is_keyword(p, "into") || p.current.kind == .Quoted_Ident {
+			for {
+				p_ident(p)
+				if !p_match_punct(p, ",") do break
+			}
+		}
 		if p_match_keyword(p, "into") {
 			if p.current.kind != .String {
 				p_fail(p, .Sql_Syntax, "VACUUM INTO needs a file path")
@@ -331,9 +351,20 @@ parse_statement :: proc(p: ^Parser) -> Statement {
 	if p_match_keyword(p, "truncate") {
 		stmt: Truncate_Stmt
 		p_match_keyword(p, "table")
+		p_match_keyword(p, "only")
 		stmt.name = p_ident(p)
+		// PostgreSQL's options: RESTART IDENTITY starts the table's sequences
+		// over; CONTINUE IDENTITY and CASCADE/RESTRICT change nothing here.
+		if p_match_keyword(p, "restart") {
+			p_expect_keyword(p, "identity")
+			stmt.restart_identity = true
+		} else if p_match_keyword(p, "continue") {
+			p_expect_keyword(p, "identity")
+		}
+		if !p_match_keyword(p, "cascade") do p_match_keyword(p, "restrict")
 		return stmt
 	}
+	if p_is_keyword(p, "comment") do return parse_comment(p)
 	if p_match_keyword(p, "analyze") {
 		analyze: Analyze_Stmt
 		// ANALYZE with no table measures every table, which is what the SQL
@@ -923,6 +954,7 @@ group_sets_multiply :: proc(
 @(private)
 parse_alter_table :: proc(p: ^Parser) -> Statement {
 	p_expect_keyword(p, "alter")
+	if p_match_keyword(p, "sequence") do return parse_sequence(p, .Alter_Sequence)
 	p_expect_keyword(p, "table")
 	stmt: Alter_Table_Stmt
 	stmt.table = p_ident(p)
@@ -1207,7 +1239,9 @@ parse_select :: proc(p: ^Parser, term := false) -> Statement {
 @(private)
 parse_select_tail :: proc(p: ^Parser, select: ^Select_Stmt, clauses := true, compounds := true) {
 	if clauses && p_match_keyword(p, "limit") {
-		select^.limit = parse_expression(p)
+		// `LIMIT ALL` is no limit (PostgreSQL).
+		// `LIMIT ALL` is no limit at all (PostgreSQL).
+		if !p_match_keyword(p, "all") do select^.limit = parse_expression(p)
 		// SQLite's `LIMIT <offset>, <count>`: the first number is the offset.
 		if p_match_punct(p, ",") {
 			select^.offset = select^.limit
@@ -1216,7 +1250,24 @@ parse_select_tail :: proc(p: ^Parser, select: ^Select_Stmt, clauses := true, com
 	}
 	if clauses && select^.offset == nil && p_match_keyword(p, "offset") {
 		select^.offset = parse_expression(p)
+		// SQL's `OFFSET n ROWS`.
+		if !p_match_keyword(p, "rows") do p_match_keyword(p, "row")
 	}
+	// SQL's `FETCH FIRST|NEXT [n] ROW|ROWS ONLY` is a LIMIT, one row by default.
+	if clauses && select^.limit == nil && p_is_keyword(p, "fetch") {
+		p_advance(p)
+		if !p_match_keyword(p, "first") do p_expect_keyword(p, "next")
+		if p_is_keyword(p, "row") || p_is_keyword(p, "rows") {
+			select^.limit = expr_literal(p, value_int(1))
+		} else {
+			select^.limit = parse_expression(p)
+		}
+		if !p_match_keyword(p, "rows") do p_expect_keyword(p, "row")
+		p_expect_keyword(p, "only")
+	}
+	// `FOR UPDATE`, `FOR SHARE` and their kin lock the rows read in
+	// PostgreSQL; one writer at a time holds every row here already.
+	if clauses do p_skip_locking_clause(p)
 	// UNION [ALL | DISTINCT], INTERSECT and EXCEPT chain more terms, applied left
 	// to right. ORDER BY, LIMIT and OFFSET of any term apply to the compound as a
 	// whole, so they move to this select. A VALUES of several rows comes with
@@ -1395,8 +1446,16 @@ parse_nulls_order :: proc(p: ^Parser) -> Nulls_Order {
 @(private)
 p_is_table_clause_keyword :: proc(p: ^Parser) -> bool {
 	if p.current.kind != .Ident do return false
-	for keyword in ([]string{"where", "group", "having", "order", "limit", "offset", "join", "inner", "left", "cross", "outer", "natural", "right", "full", "on", "union", "intersect", "except", "using", "set", "values", "returning", "window"}) {
+	for keyword in ([]string{"where", "group", "having", "order", "limit", "offset", "join", "inner", "left", "cross", "outer", "natural", "right", "full", "on", "union", "intersect", "except", "using", "set", "values", "returning", "window", "for"}) {
 		if strings.equal_fold(p.current.text, keyword) do return true
+	}
+	// FETCH FIRST|NEXT ends the FROM; `fetch` alone may still be an alias.
+	if strings.equal_fold(p.current.text, "fetch") {
+		lexer, saved := p_mark(p)
+		p_advance(p)
+		clause := p_is_keyword(p, "first") || p_is_keyword(p, "next")
+		p_reset(p, lexer, saved)
+		return clause
 	}
 	return false
 }
@@ -1527,10 +1586,23 @@ parse_table_ref :: proc(p: ^Parser) -> Table_Ref {
 		ref.subquery = sub
 		p.derived_count += 1
 		ref.name = fmt.aprintf("(subquery-%d)", p.derived_count, allocator = p.alloc)
+		named := false
 		if p_match_keyword(p, "as") {
 			ref.name = p_ident(p)
+			named = true
 		} else if (p.current.kind == .Ident || p.current.kind == .Quoted_Ident) && !p_is_table_clause_keyword(p) {
 			ref.name = p_ident(p)
+			named = true
+		}
+		// `(VALUES ...) v(x, y)` names the derived table's columns too.
+		if named && p_match_punct(p, "(") {
+			names := make([dynamic]string, 0, 2, p.alloc)
+			for {
+				append(&names, p_ident(p))
+				if !p_match_punct(p, ",") do break
+			}
+			p_expect_punct(p, ")")
+			ref.columns = names[:]
 		}
 		return ref
 	}
@@ -2062,6 +2134,13 @@ parse_create :: proc(p: ^Parser) -> Statement {
 			return nil
 		}
 		return parse_create_policy(p)
+	}
+	if p_match_keyword(p, "sequence") {
+		if or_replace || event || unique {
+			p_fail(p, .Sql_Syntax, "CREATE SEQUENCE takes no modifiers")
+			return nil
+		}
+		return parse_sequence(p, .Create_Sequence)
 	}
 	p_fail(p, .Sql_Syntax, "expected TABLE, INDEX, TRIGGER, VIEW or POLICY after CREATE")
 	return nil
@@ -2612,6 +2691,7 @@ parse_create_table :: proc(p: ^Parser, ephemeral: bool, event: bool) -> Statemen
 			column.type = parsed
 			if pg_serial_width(strings.to_upper(type_name, context.temp_allocator)) > 0 {
 				column.autoinc = true
+				column.pg_serial = true
 				column.sequence = default_sequence()
 			}
 		} else {
@@ -2740,6 +2820,7 @@ parse_create_table :: proc(p: ^Parser, ephemeral: bool, event: bool) -> Statemen
 				// explicit one here.
 				if p_match_keyword(p, "identity") {
 					column.autoinc = true
+					column.pg_serial = true
 					column.sequence = default_sequence()
 					if p_match_punct(p, "(") {
 						for !p_is_punct(p, ")") && p.current.kind != .EOF do p_advance(p)
@@ -3016,6 +3097,21 @@ parse_drop :: proc(p: ^Parser) -> Statement {
 		stmt.name = p_ident(p)
 		return stmt
 	}
+	if p_match_keyword(p, "sequence") {
+		stmt := Pg_Utility_Stmt{kind = .Drop_Sequence}
+		if p_match_keyword(p, "if") {
+			p_expect_keyword(p, "exists")
+			stmt.if_exists = true
+		}
+		names := make([dynamic]string, 0, 1, p.alloc)
+		for {
+			append(&names, p_object_name(p))
+			if !p_match_punct(p, ",") do break
+		}
+		stmt.names = names[:]
+		if !p_match_keyword(p, "cascade") do p_match_keyword(p, "restrict")
+		return stmt
+	}
 	if p_match_keyword(p, "view") {
 		stmt: Drop_View_Stmt
 		if p_match_keyword(p, "if") {
@@ -3023,6 +3119,7 @@ parse_drop :: proc(p: ^Parser) -> Statement {
 			stmt.if_exists = true
 		}
 		stmt.name = p_ident(p)
+		if !p_match_keyword(p, "cascade") do p_match_keyword(p, "restrict")
 		return stmt
 	}
 	if p_match_keyword(p, "index") {
@@ -3042,6 +3139,13 @@ parse_drop :: proc(p: ^Parser) -> Statement {
 		stmt.if_exists = true
 	}
 	stmt.name = p_object_name(p)
+	// PostgreSQL's CASCADE drops the views that read the table with it;
+	// RESTRICT is what a DROP does anyway.
+	if p_match_keyword(p, "cascade") {
+		stmt.cascade = true
+	} else {
+		p_match_keyword(p, "restrict")
+	}
 	return stmt
 }
 
@@ -3277,20 +3381,35 @@ parse_comparison :: proc(p: ^Parser) -> ^Expr {
 			left = p_compare(p, negated ? .Is_Not : .Is, left, parse_operand(p))
 			continue
 		}
+		// PostgreSQL's regular expression matches: `~`, `~*` (ignoring case),
+		// and their negations `!~`, `!~*`. SQLite has `~` only as a prefix.
+		if p_is_punct(p, "~") || p_is_punct(p, "~*") || p_is_punct(p, "!~") || p_is_punct(p, "!~*") {
+			left = p_regex_match(p, left)
+			continue
+		}
 		negated := false
 		if p_is_keyword(p, "not") {
 			// NOT BETWEEN / NOT IN / NOT LIKE
 			p_advance(p)
 			negated = true
-			if !p_is_keyword(p, "between") && !p_is_keyword(p, "in") && !p_is_keyword(p, "like") && !p_is_keyword(p, "ilike") && !p_is_keyword(p, "glob") {
+			if !p_is_keyword(p, "between") && !p_is_keyword(p, "in") && !p_is_keyword(p, "like") && !p_is_keyword(p, "ilike") && !p_is_keyword(p, "glob") && !p_is_keyword(p, "similar") {
 				p_fail(p, .Sql_Syntax, "expected BETWEEN, IN or LIKE after NOT")
 				return left
 			}
 		}
+		// `x [NOT] SIMILAR TO pattern [ESCAPE e]`: SQL's regular expressions.
+		if p_match_keyword(p, "similar") {
+			left = p_similar_to(p, left, negated)
+			continue
+		}
 		if p_match_keyword(p, "between") {
+			// BETWEEN SYMMETRIC takes its bounds in either order.
+			symmetric := p_match_keyword(p, "symmetric")
+			if !symmetric do p_match_keyword(p, "asymmetric")
 			low := parse_operand(p)
 			p_expect_keyword(p, "and")
 			high := parse_operand(p)
+			if symmetric do low, high = p_symmetric_bounds(p, low, high)
 			e := new(Expr, p.alloc)
 			e^ = Between_Expr{operand = left, low = low, high = high, negated = negated, low_id = p_node_id(p), high_id = p_node_id(p)}
 			if !expr_deepen(p, e, left, low, high) do return nil
@@ -3659,6 +3778,11 @@ parse_primary_node :: proc(p: ^Parser) -> ^Expr {
 				return e
 			}
 			p_reset(p, lexer, saved)
+		}
+		// SQL's typed literals: `DATE '2020-01-02'`, `TIMESTAMP '...'`,
+		// `TIME '...'`, `INTERVAL '1 day'`, read as the cast they are.
+		if p_is_keyword(p, "date") || p_is_keyword(p, "time") || p_is_keyword(p, "timestamp") || p_is_keyword(p, "timestamptz") || p_is_keyword(p, "interval") {
+			if literal := p_typed_literal(p); literal != nil do return literal
 		}
 		if p_is_keyword(p, "cast") {
 			p_advance(p)
@@ -4090,6 +4214,7 @@ window_chain :: proc(
 // aggregate's ORDER BY and FILTER, and a window's OVER.
 @(private)
 parse_call :: #force_no_inline proc(p: ^Parser, name: string) -> ^Expr {
+	if special, is_special := parse_special_call(p, name); is_special do return special
 	p_advance(p)
 	call := new(Expr, p.alloc)
 	call_expr: Call_Expr
@@ -4272,4 +4397,272 @@ parse_set :: proc(p: ^Parser) -> Statement {
 	}
 	stmt.value = expr_literal(p, value_string(strings.join(parts[:], ", ", p.alloc)))
 	return stmt
+}
+
+// p_skip_locking_clause reads PostgreSQL's row-locking clauses after a
+// SELECT: `FOR UPDATE`, `FOR NO KEY UPDATE`, `FOR SHARE`, `FOR KEY SHARE`,
+// each with `OF table, ...` and `NOWAIT` or `SKIP LOCKED`. A transaction here
+// writes alone, so the rows it reads are its until it ends: nothing to lock.
+@(private)
+p_skip_locking_clause :: proc(p: ^Parser) {
+	for p_is_keyword(p, "for") {
+		lexer, saved := p_mark(p)
+		p_advance(p)
+		if !(p_is_keyword(p, "update") || p_is_keyword(p, "share") || p_is_keyword(p, "no") || p_is_keyword(p, "key")) {
+			p_reset(p, lexer, saved)
+			return
+		}
+		p_match_keyword(p, "no")
+		p_match_keyword(p, "key")
+		if !p_match_keyword(p, "update") do p_expect_keyword(p, "share")
+		if p_match_keyword(p, "of") {
+			for {
+				p_ident(p)
+				if !p_match_punct(p, ",") do break
+			}
+		}
+		if !p_match_keyword(p, "nowait") && p_match_keyword(p, "skip") do p_expect_keyword(p, "locked")
+	}
+}
+
+// parse_special_call reads the calls SQL spells with keywords between their
+// arguments: `position(a IN b)`, `substring(s FROM i FOR n)`,
+// `trim(BOTH x FROM s)`, `extract(field FROM t)`. The current token is the
+// opening parenthesis; a call written the ordinary way is left alone.
+@(private)
+parse_special_call :: proc(p: ^Parser, name: string) -> (^Expr, bool) {
+	lowered := strings.to_lower(name, context.temp_allocator)
+	if lowered != "position" && lowered != "substring" && lowered != "trim" && lowered != "extract" do return nil, false
+	lexer, saved := p_mark(p)
+	p_advance(p)
+	switch lowered {
+	case "position":
+		needle := parse_bitwise(p)
+		if !p_match_keyword(p, "in") do break
+		haystack := parse_bitwise(p)
+		p_expect_punct(p, ")")
+		args := make([]^Expr, 2, p.alloc)
+		args[0], args[1] = haystack, needle
+		return node_call(p, "instr", args), true
+	case "substring":
+		text := parse_expression(p)
+		if !p_is_keyword(p, "from") && !p_is_keyword(p, "for") do break
+		start := expr_literal(p, value_int(1))
+		length: ^Expr
+		if p_match_keyword(p, "from") do start = parse_expression(p)
+		if p_match_keyword(p, "for") do length = parse_expression(p)
+		p_expect_punct(p, ")")
+		args := make([dynamic]^Expr, 0, 3, p.alloc)
+		append(&args, text, start)
+		if length != nil do append(&args, length)
+		return node_call(p, "substr", args[:]), true
+	case "trim":
+		function := "trim"
+		keyword := false
+		if p_match_keyword(p, "both") {
+			keyword = true
+		} else if p_match_keyword(p, "leading") {
+			function, keyword = "ltrim", true
+		} else if p_match_keyword(p, "trailing") {
+			function, keyword = "rtrim", true
+		}
+		chars: ^Expr
+		text: ^Expr
+		if p_match_keyword(p, "from") {
+			text = parse_expression(p)
+		} else {
+			first := parse_expression(p)
+			if p_match_keyword(p, "from") {
+				chars = first
+				text = parse_expression(p)
+			} else if keyword {
+				text = first
+			} else {
+				break
+			}
+		}
+		p_expect_punct(p, ")")
+		args := make([dynamic]^Expr, 0, 2, p.alloc)
+		append(&args, text)
+		if chars != nil do append(&args, chars)
+		return node_call(p, function, args[:]), true
+	case "extract":
+		if p.current.kind != .Ident && p.current.kind != .String do break
+		field := strings.to_lower(p.current.text, p.alloc)
+		p_advance(p)
+		if !p_match_keyword(p, "from") do break
+		source := parse_expression(p)
+		p_expect_punct(p, ")")
+		args := make([]^Expr, 2, p.alloc)
+		args[0] = expr_literal(p, value_string(field))
+		args[1] = source
+		return node_call(p, "pg_extract", args), true
+	}
+	p_reset(p, lexer, saved)
+	return nil, false
+}
+
+// p_signed_integer reads an integer literal with an optional sign.
+@(private)
+p_signed_integer :: proc(p: ^Parser) -> i64 {
+	negative := p_match_punct(p, "-")
+	if !negative do p_match_punct(p, "+")
+	if p.current.kind != .Number {
+		p_fail(p, .Sql_Syntax, "expected a number, found %q", p.current.text)
+		return 0
+	}
+	value, ok := value_parse_number(p.current.text)
+	n, int_ok := value_to_i64(value)
+	if !ok || !int_ok {
+		p_fail(p, .Sql_Syntax, "expected an integer, found %q", p.current.text)
+		return 0
+	}
+	p_advance(p)
+	return negative ? -n : n
+}
+
+// parse_sequence reads CREATE SEQUENCE or ALTER SEQUENCE after the keyword
+// SEQUENCE: a name and PostgreSQL's options in any order.
+@(private)
+parse_sequence :: proc(p: ^Parser, kind: Pg_Utility_Kind) -> Statement {
+	stmt := Pg_Utility_Stmt{kind = kind}
+	if p_match_keyword(p, "if") {
+		if kind == .Create_Sequence {
+			p_expect_keyword(p, "not")
+			stmt.if_not_exists = true
+		} else {
+			stmt.if_exists = true
+		}
+		p_expect_keyword(p, "exists")
+	}
+	stmt.name = p_object_name(p)
+	for p.current.kind == .Ident {
+		switch {
+		case p_match_keyword(p, "as"):
+			p_ident_or_keyword(p)
+		case p_match_keyword(p, "increment"):
+			p_match_keyword(p, "by")
+			stmt.sequence.step = p_signed_integer(p)
+		case p_match_keyword(p, "minvalue"):
+			stmt.sequence.min_value = p_signed_integer(p)
+			stmt.has_min = true
+		case p_match_keyword(p, "maxvalue"):
+			stmt.sequence.max_value = p_signed_integer(p)
+			stmt.has_max = true
+		case p_match_keyword(p, "no"):
+			if !p_match_keyword(p, "minvalue") && !p_match_keyword(p, "maxvalue") do p_expect_keyword(p, "cycle")
+		case p_match_keyword(p, "start"):
+			p_match_keyword(p, "with")
+			stmt.sequence.start = p_signed_integer(p)
+			stmt.has_start = true
+		case p_match_keyword(p, "restart"):
+			stmt.restart = true
+			p_match_keyword(p, "with")
+			if p.current.kind == .Number || p_is_punct(p, "-") do stmt.restart_value = expr_literal(p, value_int(p_signed_integer(p)))
+		case p_match_keyword(p, "cache"):
+			p_signed_integer(p)
+		case p_match_keyword(p, "cycle"):
+			stmt.sequence.cycle = true
+		case p_match_keyword(p, "owned"):
+			p_expect_keyword(p, "by")
+			if !p_match_keyword(p, "none") {
+				table := p_ident(p)
+				p_expect_punct(p, ".")
+				column := p_ident(p)
+				stmt.sequence.owner = strings.concatenate({table, ".", column}, p.alloc)
+			}
+		case:
+			p_fail(p, .Sql_Syntax, "unexpected sequence option %q", p.current.text)
+			return stmt
+		}
+	}
+	return stmt
+}
+
+// parse_comment reads COMMENT ON <kind> <name> IS <text or NULL>.
+@(private)
+parse_comment :: proc(p: ^Parser) -> Statement {
+	p_expect_keyword(p, "comment")
+	p_expect_keyword(p, "on")
+	stmt := Pg_Utility_Stmt{kind = .Comment}
+	if p_match_keyword(p, "column") {
+		table := p_ident(p)
+		p_expect_punct(p, ".")
+		stmt.column = p_ident(p)
+		// `schema.table.column`
+		if p_match_punct(p, ".") {
+			table = stmt.column
+			stmt.column = p_ident(p)
+		}
+		stmt.name = table
+	} else {
+		if p_match_keyword(p, "materialized") {
+			p_expect_keyword(p, "view")
+		} else if !(p_match_keyword(p, "table") || p_match_keyword(p, "view") || p_match_keyword(p, "index") || p_match_keyword(p, "sequence") || p_match_keyword(p, "schema") || p_match_keyword(p, "database") || p_match_keyword(p, "type")) {
+			p_fail(p, .Sql_Unsupported, "COMMENT ON %s is not supported", p.current.text)
+			return stmt
+		}
+		stmt.name = p_object_name(p)
+	}
+	stmt.name = strings.trim_prefix(stmt.name, "public.")
+	p_expect_keyword(p, "is")
+	stmt.comment = parse_expression(p)
+	return stmt
+}
+
+// The forms below parse in procedures of their own: their locals would
+// otherwise sit in the frame of every level of a nested expression, and the
+// depth the parser allows is measured in those frames.
+
+// p_typed_literal reads `DATE '...'` and its kin as a cast, or answers nil
+// (and reads nothing) when no string follows the type's name.
+@(private)
+p_typed_literal :: #force_no_inline proc(p: ^Parser) -> ^Expr {
+	lexer, saved := p_mark(p)
+	type_name := strings.clone(p.current.text, p.alloc)
+	p_advance(p)
+	if p.current.kind == .String {
+		if kind, width, known := type_kind_from_name(type_name); known {
+			operand := expr_literal(p, value_string(strings.clone(p.current.text, p.alloc)))
+			p_advance(p)
+			e := new(Expr, p.alloc)
+			e^ = Cast_Expr{operand = operand, target = Column_Type{kind = kind, width = width}, type_name = type_name}
+			return e
+		}
+	}
+	p_reset(p, lexer, saved)
+	return nil
+}
+
+// p_regex_match reads `~`, `~*`, `!~` or `!~*` and its pattern.
+@(private)
+p_regex_match :: #force_no_inline proc(p: ^Parser, left: ^Expr) -> ^Expr {
+	op := p.current.text
+	p_advance(p)
+	args := make([]^Expr, 3, p.alloc)
+	args[0] = left
+	args[1] = parse_bitwise(p)
+	args[2] = expr_literal(p, value_string(strings.has_suffix(op, "*") ? "i" : ""))
+	matched := node_call(p, "pg_regex_match", args)
+	return op[0] == '!' ? expr_unary(p, .Not, matched) : matched
+}
+
+// p_similar_to reads SIMILAR TO's pattern and escape after SIMILAR.
+@(private)
+p_similar_to :: #force_no_inline proc(p: ^Parser, left: ^Expr, negated: bool) -> ^Expr {
+	p_expect_keyword(p, "to")
+	args := make([dynamic]^Expr, 0, 3, p.alloc)
+	append(&args, left)
+	append(&args, parse_bitwise(p))
+	if p_match_keyword(p, "escape") do append(&args, parse_bitwise(p))
+	matched := node_call(p, "pg_similar", args[:])
+	return negated ? expr_unary(p, .Not, matched) : matched
+}
+
+// p_symmetric_bounds orders BETWEEN SYMMETRIC's bounds when it runs.
+@(private)
+p_symmetric_bounds :: #force_no_inline proc(p: ^Parser, low, high: ^Expr) -> (^Expr, ^Expr) {
+	bounds := make([]^Expr, 2, p.alloc)
+	bounds[0], bounds[1] = low, high
+	return node_call(p, "pg_symmetric_low", bounds), node_call(p, "pg_symmetric_high", bounds)
 }

@@ -200,6 +200,10 @@ Store :: struct {
 	// known, 1 none, 2 some. Atomic: readers fill it while a writer runs, and a
 	// commit that writes the catalog clears it.
 	grants_state: int,
+	// advisory_locks are PostgreSQL's advisory locks: which session holds
+	// each key, and how many times (pg_dialect.odin).
+	advisory_mutex: sync.Mutex,
+	advisory_locks: map[i64]Advisory_Hold,
 	// token_key is the HMAC key credential digests are built with, loaded on
 	// first use. It lives here rather than on the Host because a token is a
 	// property of the database: an embedded connection that never built a Host
@@ -683,6 +687,7 @@ store_close :: proc(store: ^Store) -> Error {
 	delete(store.sqlite_mirror)
 	session_destroy(&store.default_session)
 	statement_cache_clear(store)
+	delete(store.advisory_locks)
 	delete(store.commit_ops)
 	tree_cache_clear(store)
 	trigger_lists_clear(store)

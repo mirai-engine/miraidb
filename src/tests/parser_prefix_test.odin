@@ -62,12 +62,13 @@ test_every_prefix_of_a_statement_parses_or_fails :: proc(t: ^testing.T) {
 
 // A statement with a token left over names that token in its error. The query's
 // arena held a string literal's text and was emptied before the message was
-// written, so `SELECT x '1 day'` was refused with five NUL bytes for a token.
+// written, so `SELECT INTERVAL '1 day'` (before typed literals) was refused
+// with five NUL bytes for a token.
 @(test)
 test_a_leftover_string_token_is_named_in_the_error :: proc(t: ^testing.T) {
 	store, err := db.store_open("", {persistent = false})
 	if !testing.expectf(t, err.kind == .None, "open: %s", err.message) do return
 	defer db.store_close(store)
-	refused := run_error(t, store, "SELECT INTERVAL '1 day'")
+	refused := run_error(t, store, "DROP TABLE IF EXISTS t '1 day'")
 	testing.expectf(t, strings.contains(refused.message, `"1 day"`), "the error names the literal: %s", refused.message)
 }

@@ -204,3 +204,25 @@ alter_follow_rename_column :: proc(tx: ^Tx, table, from, to: string) -> Error {
 	}
 	return ERROR_NONE
 }
+
+// drop_views_reading drops every view whose query reads `table`, and the
+// views that read those: PostgreSQL's DROP TABLE ... CASCADE.
+drop_views_reading :: proc(tx: ^Tx, table: string) -> Error {
+	pending := make([dynamic]string, 0, 2, context.temp_allocator)
+	append(&pending, table)
+	for len(pending) > 0 {
+		target := pop(&pending)
+		for view in tx_views(tx, context.temp_allocator) {
+			tokens := sql_text_tokens(view[1])
+			reads := false
+			for name in sql_tables_read(tokens[:]) do reads ||= strings.equal_fold(name, target)
+			if !reads do continue
+			statement := strings.concatenate({"DROP VIEW ", sql_text_quote(view[0], context.temp_allocator)}, context.temp_allocator)
+			result, err := sql_execute_in_tx(tx, statement)
+			if err.kind != .None do return err
+			sql_result_destroy(&result)
+			append(&pending, strings.clone(view[0], context.temp_allocator))
+		}
+	}
+	return ERROR_NONE
+}

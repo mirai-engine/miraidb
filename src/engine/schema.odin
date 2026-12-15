@@ -1217,6 +1217,8 @@ value_coerce_strict :: proc(v: Value, t: Column_Type) -> (Value, Error) {
 					return value_timestamp(Timestamp(i)), ERROR_NONE
 				}
 			}
+			// And a date and time as SQL writes them: `2020-01-02 03:04:05`.
+			if us, ok := pg_timestamp_parse(v.s); ok do return value_timestamp(Timestamp(us)), ERROR_NONE
 		}
 	case .Uuid:
 		#partial switch v.kind {
@@ -1241,6 +1243,8 @@ value_coerce_strict :: proc(v: Value, t: Column_Type) -> (Value, Error) {
 					return value_duration(Duration(i)), ERROR_NONE
 				}
 			}
+			// And an interval as SQL writes one: `1 day 02:00:00`, `3 hours`.
+			if us, ok := pg_interval_parse(v.s); ok do return value_duration(Duration(us)), ERROR_NONE
 		}
 	case .Identity:
 		#partial switch v.kind {

@@ -638,6 +638,11 @@ eval_arithmetic :: proc(op: Binary_Op, left, right: Value) -> (Value, Error) {
 	if !value_is_numeric(left) || !value_is_numeric(right) {
 		return {}, errf(.Invalid_Type, "arithmetic needs numbers")
 	}
+	// Times and intervals keep their kinds, as SQL's do: a timestamp plus an
+	// interval is a timestamp, two timestamps apart are an interval.
+	if left.kind == .Duration || right.kind == .Duration || (left.kind == .Timestamp && right.kind == .Timestamp) {
+		if temporal, handled, temporal_err := eval_temporal(op, left, right); handled do return temporal, temporal_err
+	}
 	if sqlite_rules_on() && (left.kind == .Int || left.kind == .Float || left.kind == .Bool) && (right.kind == .Int || right.kind == .Float || right.kind == .Bool) {
 		return sqlite_arithmetic(op, left, right), ERROR_NONE
 	}
@@ -912,6 +917,26 @@ value_cast :: proc(v: Value, target: Column_Type) -> (Value, Error) {
 	if v.kind == .String {
 		if parsed, ok := value_parse_number(v.s); ok {
 			return value_coerce(parsed, target)
+		}
+		if target.kind == .Bytes {
+			// PostgreSQL's bytea text: `\x` and hex digits, or the text's bytes.
+			if strings.has_prefix(v.s, "\\x") {
+				digits := v.s[2:]
+				if len(digits) % 2 == 0 {
+					out := make([]u8, len(digits) / 2)
+					valid := true
+					for i in 0 ..< len(out) {
+						high, high_ok := hex_digit_value(rune(digits[i * 2]))
+						low, low_ok := hex_digit_value(rune(digits[i * 2 + 1]))
+						valid &&= high_ok && low_ok
+						out[i] = u8(high << 4 | low)
+					}
+					if valid do return value_bytes(out), ERROR_NONE
+					delete(out)
+				}
+				return {}, errf(.Invalid_Type, "invalid hexadecimal data")
+			}
+			return value_bytes(transmute([]u8)strings.clone(v.s)), ERROR_NONE
 		}
 		if target.kind == .Bool {
 			// `t` and `f` are how PostgreSQL writes a bool in its text formats,
@@ -1764,4 +1789,35 @@ column_host_collated :: proc(store: ^Store, column: Column) -> bool {
 	if len(column.collation) == 0 || collation_folds(store, column.collation) do return false
 	_, found := store_collation(store, column.collation)
 	return found
+}
+
+// eval_temporal is arithmetic on timestamps and intervals (microseconds):
+// timestamp ± interval, interval ± interval, timestamp - timestamp, and an
+// interval scaled by a number. handled is false for any other pair, which the
+// numbers' rules answer.
+@(private)
+eval_temporal :: proc(op: Binary_Op, left, right: Value) -> (value: Value, handled: bool, err: Error) {
+	a, b := left.i, right.i
+	#partial switch op {
+	case .Add:
+		if left.kind == .Timestamp && right.kind == .Duration do return value_timestamp(Timestamp(a + b)), true, ERROR_NONE
+		if left.kind == .Duration && right.kind == .Timestamp do return value_timestamp(Timestamp(a + b)), true, ERROR_NONE
+		if left.kind == .Duration && right.kind == .Duration do return value_duration(Duration(a + b)), true, ERROR_NONE
+	case .Sub:
+		if left.kind == .Timestamp && right.kind == .Duration do return value_timestamp(Timestamp(a - b)), true, ERROR_NONE
+		if left.kind == .Timestamp && right.kind == .Timestamp do return value_duration(Duration(a - b)), true, ERROR_NONE
+		if left.kind == .Duration && right.kind == .Duration do return value_duration(Duration(a - b)), true, ERROR_NONE
+	case .Mul, .Div:
+		span, factor := left, right
+		if op == .Mul && right.kind == .Duration do span, factor = right, left
+		if span.kind != .Duration || factor.kind == .Duration || factor.kind == .Timestamp do return {}, false, ERROR_NONE
+		f, ok := value_to_f64(factor)
+		if !ok do return {}, false, ERROR_NONE
+		if op == .Div {
+			if f == 0 do return {}, true, errf(.Invalid_Argument, "division by zero")
+			return value_duration(Duration(i64(f64(span.i) / f))), true, ERROR_NONE
+		}
+		return value_duration(Duration(i64(f64(span.i) * f))), true, ERROR_NONE
+	}
+	return {}, false, ERROR_NONE
 }

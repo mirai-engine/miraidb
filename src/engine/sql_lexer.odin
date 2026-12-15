@@ -297,6 +297,21 @@ lexer_scan :: proc(l: ^Lexer) -> Token {
 			lexer_advance(l)
 			return Token{kind = .Punct, text = "!=", line = line, column = column}
 		}
+		// PostgreSQL's `!~` and `!~*`: does not match a regular expression.
+		if lexer_peek(l) == '~' {
+			lexer_advance(l)
+			if lexer_peek(l) == '*' {
+				lexer_advance(l)
+				return Token{kind = .Punct, text = "!~*", line = line, column = column}
+			}
+			return Token{kind = .Punct, text = "!~", line = line, column = column}
+		}
+	case '~':
+		// `~*` matches a regular expression ignoring case (PostgreSQL).
+		if lexer_peek(l) == '*' {
+			lexer_advance(l)
+			return Token{kind = .Punct, text = "~*", line = line, column = column}
+		}
 	case '|':
 		if lexer_peek(l) == '|' {
 			lexer_advance(l)

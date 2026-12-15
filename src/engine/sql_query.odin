@@ -441,7 +441,7 @@ tx_materialize_lateral :: proc(
 	tx.outer = saved
 	if exec_err.kind != .None do return nil, exec_err
 	defer sql_result_destroy(&result)
-	return materialize_result_table(tx, ref.name, nil, &result)
+	return materialize_result_table(tx, ref.name, ref.columns, &result)
 }
 
 // clone_row_values copies a row onto the caller's allocator.

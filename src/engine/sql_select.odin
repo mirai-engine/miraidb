@@ -579,7 +579,7 @@ sql_exec_select :: proc(tx: ^Tx, stmt: Select_Stmt, params: []Value) -> (Sql_Res
 			// A LATERAL derived table is not materialized here: it is evaluated
 			// once per row of the sources to its left, in the join loop.
 			if ref.subquery == nil || ref.lateral do continue
-			table, derived_err := tx_materialize_cte(tx, Cte{name = ref.name, select_stmt = ref.subquery^}, params, false)
+			table, derived_err := tx_materialize_cte(tx, Cte{name = ref.name, columns = ref.columns, select_stmt = ref.subquery^}, params, false)
 			if derived_err.kind != .None do return {}, derived_err
 			cte_scope_bind(tx, &scope, ref.name, table)
 		}

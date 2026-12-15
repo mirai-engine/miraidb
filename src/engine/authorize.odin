@@ -498,6 +498,7 @@ auth_ref :: proc(walk: ^Auth_Walk, scope: ^Auth_Scope, ref: ^Table_Ref, merged: 
 		names := make([dynamic]string, 0, 4, context.temp_allocator)
 		source.known = auth_select(walk, ref.subquery, &names)
 		source.name = ref.alias
+		for column, i in ref.columns do if i < len(names) do names[i] = column
 		source.columns = names[:]
 		source.silent = true
 		return

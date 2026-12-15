@@ -219,6 +219,24 @@ sql_run_statement :: proc(session: ^Session, statement: Statement, params: []Val
 	defer aggregate_scope_leave(previous)
 	switch stmt in statement {
 	case Select_Stmt, With_Stmt:
+		// nextval() and setval() write their sequence: a query that calls one
+		// runs as a write, as PostgreSQL runs it.
+		if query != nil && !store.sqlite_rules && pg_source_writes(query.source) {
+			tx, locked := tx_begin_write_checked(session)
+			if locked.kind != .None do return {}, locked
+			result, exec_err := sql_run_query(tx, stmt, params, query)
+			if exec_err.kind != .None {
+				tx_rollback(tx)
+				sql_result_destroy(&result)
+				return {}, exec_err
+			}
+			if commit_err := tx_commit(tx); commit_err.kind != .None {
+				sql_result_destroy(&result)
+				return {}, commit_err
+			}
+			result.commit_seq = store.commit_seq
+			return result, ERROR_NONE
+		}
 		tx := tx_begin_read_in(session)
 		result, exec_err := sql_run_query(tx, stmt, params, query)
 		if exec_err.kind == .None {
@@ -230,7 +248,7 @@ sql_run_statement :: proc(session: ^Session, statement: Statement, params: []Val
 		tx_end(tx)
 		result.commit_seq = store.commit_seq
 		return result, exec_err
-	case Insert_Stmt, Update_Stmt, Delete_Stmt, Merge_Stmt, Copy_Stmt, Create_Table_Stmt, Alter_Table_Stmt, Create_Type_Stmt, Drop_Table_Stmt, Create_Index_Stmt, Drop_Index_Stmt, Create_View_Stmt, Drop_View_Stmt, Create_Policy_Stmt, Drop_Policy_Stmt, Truncate_Stmt, Create_Trigger_Stmt, Drop_Trigger_Stmt, Grant_Stmt, Create_Virtual_Table_Stmt, Load_Extension_Stmt:
+	case Insert_Stmt, Update_Stmt, Delete_Stmt, Merge_Stmt, Copy_Stmt, Create_Table_Stmt, Alter_Table_Stmt, Create_Type_Stmt, Drop_Table_Stmt, Create_Index_Stmt, Drop_Index_Stmt, Create_View_Stmt, Drop_View_Stmt, Create_Policy_Stmt, Drop_Policy_Stmt, Truncate_Stmt, Create_Trigger_Stmt, Drop_Trigger_Stmt, Grant_Stmt, Create_Virtual_Table_Stmt, Load_Extension_Stmt, Pg_Utility_Stmt:
 		tx, locked := tx_begin_write_checked(session)
 		if locked.kind != .None do return {}, locked
 		// OR FAIL undoes the failing row alone, which needs the statement journal
@@ -541,7 +559,7 @@ sql_run_statement_in_tx :: proc(tx: ^Tx, statement: Statement, params: []Value, 
 			if (is_insert && insert.conflict_rollback) || (is_update && update.conflict == .Rollback) do tx.rollback_requested = true
 		}
 		return result, err
-	case Create_Table_Stmt, Alter_Table_Stmt, Create_Type_Stmt, Drop_Table_Stmt, Create_Index_Stmt, Drop_Index_Stmt, Create_View_Stmt, Drop_View_Stmt, Create_Policy_Stmt, Drop_Policy_Stmt, Truncate_Stmt, Create_Trigger_Stmt, Drop_Trigger_Stmt, Grant_Stmt, Create_Virtual_Table_Stmt, Load_Extension_Stmt:
+	case Create_Table_Stmt, Alter_Table_Stmt, Create_Type_Stmt, Drop_Table_Stmt, Create_Index_Stmt, Drop_Index_Stmt, Create_View_Stmt, Drop_View_Stmt, Create_Policy_Stmt, Drop_Policy_Stmt, Truncate_Stmt, Create_Trigger_Stmt, Drop_Trigger_Stmt, Grant_Stmt, Create_Virtual_Table_Stmt, Load_Extension_Stmt, Pg_Utility_Stmt:
 		return sql_exec_mutation(tx, stmt, params, query)
 	case Listen_Stmt:
 		store_listen(tx.store, tx_session(tx).owner, stmt.channel)
@@ -968,8 +986,16 @@ sql_exec_mutation :: proc(tx: ^Tx, statement: Statement, params: []Value, query:
 		return sql_exec_create_type(tx, stmt)
 	case Drop_Table_Stmt:
 		indexes := sql_text_index_names(tx, stmt.name)
+		if stmt.cascade {
+			if cascade_err := drop_views_reading(tx, stmt.name); cascade_err.kind != .None do return {}, cascade_err
+		}
+		owned := pg_sequences_owned_by(tx, stmt.name)
 		result, err := sql_exec_drop_table(tx, stmt)
 		if err.kind == .None {
+			// The sequences its SERIAL columns counted from go with it.
+			for sequence in owned {
+				if drop_err := pg_sequence_drop(tx, sequence, true); drop_err.kind != .None do return {}, drop_err
+			}
 			if text_err := sql_text_forget(tx, stmt.name); text_err.kind != .None do return {}, text_err
 			for index in indexes {
 				if text_err := sql_text_forget(tx, index); text_err.kind != .None do return {}, text_err
@@ -1006,9 +1032,18 @@ sql_exec_mutation :: proc(tx: ^Tx, statement: Statement, params: []Value, query:
 		return sql_exec_create_policy(tx, stmt)
 	case Drop_Policy_Stmt:
 		return sql_exec_drop_policy(tx, stmt)
+	case Pg_Utility_Stmt:
+		return sql_exec_pg_utility(tx, stmt, params)
 	case Truncate_Stmt:
 		if truncate_err := tx_truncate(tx, stmt.name); truncate_err.kind != .None {
 			return {}, truncate_err
+		}
+		// RESTART IDENTITY starts the table's sequences over, and its counter.
+		if stmt.restart_identity {
+			for sequence in pg_sequences_owned_by(tx, stmt.name) {
+				if restart_err := pg_sequence_restart(tx, sequence, 0, false); restart_err.kind != .None do return {}, restart_err
+			}
+			if restart_err := tx_restart_identity(tx, stmt.name); restart_err.kind != .None do return {}, restart_err
 		}
 		return Sql_Result{kind = .Affected, affected = 1, commit_seq = tx.store.commit_seq}, ERROR_NONE
 	case Create_Trigger_Stmt:
@@ -1581,6 +1616,8 @@ sql_exec_explain :: proc(tx: ^Tx, stmt: Explain_Stmt, params: []Value) -> (Sql_R
 		append(&lines, strings.concatenate({"describe ", inner.name}))
 	case Truncate_Stmt:
 		append(&lines, strings.concatenate({"truncate ", inner.name}))
+	case Pg_Utility_Stmt:
+		append(&lines, strings.concatenate({strings.to_lower(statement_name(inner), context.temp_allocator), " ", inner.name}))
 	case Vacuum_Stmt:
 		append(&lines, result_own(len(inner.path) > 0 ? "write a compacted copy" : "compact the log"))
 	case Analyze_Stmt:

@@ -394,6 +394,26 @@ sql_exec_create_table :: proc(tx: ^Tx, stmt: Create_Table_Stmt, params: []Value)
 	if stmt.without_rowid && len(schema.primary_key) == 0 {
 		return {}, errf(.Invalid_Argument, "PRIMARY KEY missing on table %s", stmt.name)
 	}
+	// A SERIAL or IDENTITY column that is not the whole primary key counts
+	// from a sequence of its own, as every one does in PostgreSQL; the one
+	// that is keeps the table's counter.
+	serial_sequences := make([dynamic]Pg_Sequence, 0, 0, tx.alloc)
+	for &column, i in schema.columns {
+		if !column.auto_increment || !stmt.columns[i].pg_serial do continue
+		if len(schema.primary_key) == 1 && schema.primary_key[0] == i do continue
+		column.auto_increment = false
+		if schema.auto_increment_column == i do schema.auto_increment_column = NO_COLUMN
+		sequence_name := pg_serial_sequence_name(stmt.name, column.name, tx.alloc)
+		column.default_sql = strings.concatenate({"nextval('", sequence_name, "')"}, tx.alloc)
+		column.not_null = true
+		s := Pg_Sequence{name = sequence_name, step = 1, owner = strings.concatenate({stmt.name, ".", column.name}, tx.alloc)}
+		pg_sequence_defaults(&s, false, false, false)
+		append(&serial_sequences, s)
+	}
+	// The counter goes to the serial column that is the key, if one is.
+	if schema.auto_increment_column == NO_COLUMN {
+		for column, i in schema.columns do if column.auto_increment do schema.auto_increment_column = i
+	}
 	if create_err := tx_create_table(tx, &schema); create_err.kind != .None {
 		if create_err.kind == .Table_Exists && stmt.if_not_exists {
 			error_free(&create_err)
@@ -409,6 +429,9 @@ sql_exec_create_table :: proc(tx: ^Tx, stmt: Create_Table_Stmt, params: []Value)
 	// A client's table is its own (roles.odin, table owners).
 	if !schema.ephemeral {
 		if owner_err := owner_record(tx, stmt.name); owner_err.kind != .None do return {}, owner_err
+	}
+	for s in serial_sequences {
+		if sequence_err := pg_sequence_create(tx, s); sequence_err.kind != .None do return {}, sequence_err
 	}
 	return Sql_Result{kind = .Ack}, ERROR_NONE
 }

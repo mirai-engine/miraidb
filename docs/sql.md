@@ -809,10 +809,19 @@ it.
 | `format_type`, `pg_get_expr`, `pg_get_constraintdef`, `pg_get_indexdef`, `pg_get_viewdef`, `pg_get_serial_sequence`, `pg_typeof`, `quote_ident`, `current_setting`, `set_config`, `has_table_privilege` | the catalog functions, also written `pg_catalog.f(...)`; the privilege functions answer true while one role holds everything |
 | `'t'::regclass`, `'t'::regclass::text`, `'int4'::regtype`, `x::oid` | the relation's (or type's) oid, and its name back |
 | `SET name TO value`, `SET LOCAL`, `SET SESSION`, `SET TIME ZONE`, `SET TRANSACTION ISOLATION LEVEL …`, `RESET name`, `RESET ALL`, `SHOW name` | a setting of the session; `SHOW` of one of PostgreSQL's answers one column named after it, the default until the session sets it. `SET LOCAL` lasts the session |
+| `CREATE SEQUENCE` (`INCREMENT`, `MINVALUE`, `MAXVALUE`, `START`, `CYCLE`, `OWNED BY`), `ALTER SEQUENCE ... RESTART`, `DROP SEQUENCE`, `nextval`, `currval`, `setval`, `lastval` | sequences kept in the engine's table `_pg_sequence`: logged, replayed and rolled back with their transaction (PostgreSQL does not roll a nextval back). A `SELECT` that calls nextval or setval runs as a write (`src/engine/pg_objects.odin`) |
+| `SERIAL`, `BIGSERIAL`, `GENERATED ... AS IDENTITY` on a column that is not the whole primary key, several in a table | the column reads its default from a sequence of its own (`t_c_seq`), which `TRUNCATE ... RESTART IDENTITY` starts over and `DROP TABLE` drops; one that is the key keeps the table's counter |
+| `COMMENT ON TABLE`, `COLUMN`, `VIEW`, `INDEX`, `SEQUENCE ... IS ...` | kept in `_pg_comment`; `obj_description`, `col_description` and `pg_description` read it |
+| `~`, `~*`, `!~`, `!~*`, `SIMILAR TO`, `regexp_replace`, `regexp_match`, `regexp_like` | regular expressions (Odin's `core:text/regex`; PostgreSQL's ARE dialect differs in corners) |
+| `position(a IN b)`, `substring(s FROM i FOR n)`, `trim(BOTH x FROM s)`, `extract(f FROM t)`, `BETWEEN SYMMETRIC` | the SQL spellings of `instr`, `substr`, `trim`, `date_part` |
+| `greatest`, `least`, `md5`, `split_part`, `left`, `right`, `repeat`, `strpos`, `lpad`, `rpad`, `initcap`, `reverse`, `translate`, `chr`, `ascii`, `starts_with`, `gen_random_uuid`, `pg_advisory_lock` and its kin | as PostgreSQL's; an advisory lock is the session's until it unlocks it |
+| `DATE '…'`, `TIMESTAMP '…'`, `INTERVAL '1 day'`, `date_trunc`, `to_char`, timestamp ± interval | typed literals and date arithmetic; over the wire a timestamp, an interval and a bytea print as PostgreSQL prints them (`2020-01-02 03:04:05`, `1 day 02:00:00`, `\x00ff`) |
+| `OFFSET n ROWS`, `FETCH FIRST n ROWS ONLY`, `LIMIT ALL`, `FOR UPDATE`/`SHARE` (with `OF`, `NOWAIT`, `SKIP LOCKED`), `(VALUES ...) v(x)`, `DROP TABLE ... CASCADE`, `VACUUM t`, `EXPLAIN (FORMAT JSON) ...`, `SAVEPOINT` inside a wire transaction | accepted; the row locks are what one writer at a time already gives, `CASCADE` drops the views that read the table |
 | `ILIKE` | case-insensitive `LIKE` |
 
-What is not mapped: `COMMENT ON` (so `obj_description` answers NULL),
-`CREATE SCHEMA`, arrays written `int[]`, `RETURNING` with expressions over
+What is not mapped: enums and domains, `CREATE FUNCTION` and `DO`,
+`DISTINCT ON`, `PREPARE`/`EXECUTE` in SQL, `NULLS LAST` as PostgreSQL's
+default order, `CREATE SCHEMA`, arrays written `int[]`, `RETURNING` with expressions over
 several tables, and the PostgreSQL error-message texts (the SQLSTATE codes are
 sent, see below). A cast to `int` truncates, where PostgreSQL rounds.
 
