@@ -425,6 +425,12 @@ embed_run_statement :: proc(conn: ^Embed_Conn, prepared: ^Stmt_Prepared, params:
 			return ack(conn)
 		case Commit_Stmt:
 			if conn.tx == nil do return {}, errf(.Sql_Not_A_Query, "cannot commit - no transaction is active")
+			// A deferred key that fails at COMMIT leaves the transaction open,
+			// as SQLite leaves it: the program may fix the rows or roll back
+			// (DE-110).
+			if !tx_session(conn.tx).foreign_keys_off {
+				if fk_err := fk_check_deferred(conn.tx); fk_err.kind != .None do return {}, fk_err
+			}
 			tx := conn.tx
 			conn.tx = nil
 			if err := tx_commit(tx); err.kind != .None do return {}, err

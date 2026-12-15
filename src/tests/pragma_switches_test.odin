@@ -85,6 +85,10 @@ test_connection_switches_do_what_sqlite_does :: proc(t: ^testing.T) {
 	switch_exec(t, conn, "BEGIN")
 	switch_exec(t, conn, "INSERT INTO c VALUES (8)")
 	switch_fails(t, conn, "COMMIT")
+	// The failed COMMIT leaves the transaction open, as SQLite does (DE-110):
+	// a parent for the row lets it commit.
+	switch_exec(t, conn, "INSERT INTO p VALUES (8)")
+	switch_exec(t, conn, "COMMIT")
 	switch_exec(t, conn, "PRAGMA defer_foreign_keys = OFF")
 
 	// legacy_alter_table leaves a view as written when its table is renamed.

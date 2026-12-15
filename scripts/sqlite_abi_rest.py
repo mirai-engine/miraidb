@@ -142,6 +142,18 @@ def observe(lib, seen: dict[str, object]) -> None:
         # Outside a read transaction, and in rollback-journal mode: refused.
         seen["snapshot_get"] = lib.sqlite3_snapshot_get(db, b"main", ctypes.byref(snapshot))
     seen["cacheflush"] = lib.sqlite3_db_cacheflush(db)
+
+    # A COMMIT a deferred key fails leaves the transaction open (DE-110).
+    exec_(b"PRAGMA foreign_keys = ON")
+    exec_(b"CREATE TABLE fp(id INTEGER PRIMARY KEY)")
+    exec_(b"CREATE TABLE fc(p REFERENCES fp(id) DEFERRABLE INITIALLY DEFERRED)")
+    exec_(b"BEGIN")
+    exec_(b"INSERT INTO fc VALUES (5)")
+    failed = exec_(b"COMMIT")
+    code = lib.sqlite3_extended_errcode(db)
+    still_open = lib.sqlite3_get_autocommit(db)
+    exec_(b"INSERT INTO fp VALUES (5)")
+    seen["deferred key commit"] = (failed, code, still_open, exec_(b"COMMIT"), lib.sqlite3_get_autocommit(db))
     lib.sqlite3_close(db)
 
     # An automatic extension runs on each connection opened after it.
