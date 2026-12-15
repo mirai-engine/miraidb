@@ -360,6 +360,9 @@ Join_Clause :: struct {
 
 Select_Stmt :: struct {
 	is_distinct: bool,
+	// distinct_on is PostgreSQL's DISTINCT ON (exprs): the first row of each
+	// group of rows those expressions agree on, in the ORDER BY's order.
+	distinct_on: []^Expr,
 	projections: []Select_Item,
 	from:        Table_Ref,
 	joins:       []Join_Clause,
@@ -579,6 +582,9 @@ Create_Type_Stmt :: struct {
 	name:          string,
 	base:          Column_Type,
 	if_not_exists: bool,
+	// enum_labels is PostgreSQL's CREATE TYPE ... AS ENUM: text whose values
+	// are these labels, in this order (pg_objects.odin).
+	enum_labels:   []string,
 }
 
 Alter_Table_Stmt :: struct {
@@ -894,6 +900,10 @@ Pg_Utility_Kind :: enum u8 {
 	Alter_Sequence,
 	Drop_Sequence,
 	Comment,
+	// PREPARE name AS statement, EXECUTE name (args), DEALLOCATE name.
+	Prepare,
+	Execute,
+	Deallocate,
 }
 
 // Pg_Utility_Stmt is CREATE, ALTER or DROP SEQUENCE, or COMMENT ON.
@@ -911,6 +921,9 @@ Pg_Utility_Stmt :: struct {
 	has_start:     bool,
 	restart:       bool,
 	restart_value: ^Expr,
+	// text is what PREPARE prepares; args what EXECUTE binds to its $n.
+	text:          string,
+	args:          []^Expr,
 	if_exists:     bool,
 	if_not_exists: bool,
 }
@@ -1136,6 +1149,12 @@ statement_name :: proc(statement: Statement) -> string {
 			return "DROP SEQUENCE"
 		case .Comment:
 			return "COMMENT"
+		case .Prepare:
+			return "PREPARE"
+		case .Execute:
+			return "EXECUTE"
+		case .Deallocate:
+			return "DEALLOCATE"
 		}
 	case Reindex_Stmt:
 		return "REINDEX"

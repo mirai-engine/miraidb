@@ -1212,6 +1212,11 @@ store_expression :: proc(store: ^Store, text: string) -> (^Expr, Error) {
 // checks_enforce evaluates a table's CHECK constraints against a row about to be
 // written. NULL passes and false refuses, as in SQL.
 checks_enforce :: proc(tx: ^Tx, table: ^Table, values: []Value) -> Error {
+	// A column of an enum type holds one of its labels (pg_objects.odin).
+	for column, i in table.schema.columns {
+		if len(column.named_type) == 0 || i >= len(values) do continue
+		if enum_err := pg_enum_check(tx, column.named_type, values[i]); enum_err.kind != .None do return enum_err
+	}
 	if len(table.schema.checks) == 0 do return ERROR_NONE
 	if tx_session(tx).ignore_check_constraints do return ERROR_NONE
 	sources: [1]Source

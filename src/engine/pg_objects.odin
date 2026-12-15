@@ -1,6 +1,8 @@
 package engine
 
 import "core:fmt"
+import "core:hash"
+import "core:slice"
 import "core:strings"
 
 // PostgreSQL's sequences and comments, kept in tables of the engine's own so
@@ -314,6 +316,8 @@ sql_exec_pg_utility :: proc(tx: ^Tx, stmt: Pg_Utility_Stmt, params: []Value) -> 
 			}
 		}
 		if err := pg_comment_set(tx, stmt.name, stmt.column, text); err.kind != .None do return {}, err
+	case .Prepare, .Execute, .Deallocate:
+		return pg_prepared_run(tx, stmt, params)
 	}
 	return ack, ERROR_NONE
 }
@@ -345,4 +349,125 @@ pg_source_writes :: proc(source: string) -> bool {
 		if matched do return true
 	}
 	return false
+}
+
+// --- PREPARE and EXECUTE ---------------------------------------------------------
+
+// The statements PREPARE keeps are the session's, by name: their text, kept
+// with the session's variables under a prefix no SET can write.
+PG_PREPARED_PREFIX :: "pg_prepared."
+
+@(private)
+pg_prepared_key :: proc(name: string) -> string {
+	return strings.concatenate({PG_PREPARED_PREFIX, strings.to_lower(name, context.temp_allocator)}, context.temp_allocator)
+}
+
+// pg_prepared_run answers PREPARE, EXECUTE and DEALLOCATE. EXECUTE runs the
+// kept text in the statement's transaction, its arguments bound to $1, $2, ...
+pg_prepared_run :: proc(tx: ^Tx, stmt: Pg_Utility_Stmt, params: []Value) -> (Sql_Result, Error) {
+	session := tx_session(tx)
+	ack := Sql_Result{kind = .Ack, commit_seq = tx.store.commit_seq}
+	switch stmt.kind {
+	case .Prepare:
+		key := pg_prepared_key(stmt.name)
+		if _, exists := session.variables[key]; exists do return {}, errf(.Invalid_Argument, "prepared statement \"%s\" already exists", stmt.name)
+		context.allocator = tx.store.alloc
+		if err := session_set_variable(session, key, value_string(stmt.text)); err.kind != .None do return {}, err
+		return ack, ERROR_NONE
+	case .Deallocate:
+		if len(stmt.name) == 0 {
+			names := session_variable_names(session, context.temp_allocator)
+			context.allocator = tx.store.alloc
+			for name in names do if strings.has_prefix(name, PG_PREPARED_PREFIX) do session_unset_variable(session, name)
+			return ack, ERROR_NONE
+		}
+		key := pg_prepared_key(stmt.name)
+		if _, exists := session.variables[key]; !exists do return {}, errf(.Invalid_Argument, "prepared statement \"%s\" does not exist", stmt.name)
+		context.allocator = tx.store.alloc
+		session_unset_variable(session, key)
+		return ack, ERROR_NONE
+	case .Execute:
+		kept, exists := session.variables[pg_prepared_key(stmt.name)]
+		if !exists || kept.kind != .String do return {}, errf(.Invalid_Argument, "prepared statement \"%s\" does not exist", stmt.name)
+		ctx := eval_context(Eval_Ctx{tx = tx, params = params})
+		args := make([]Value, len(stmt.args), tx.alloc)
+		for arg, i in stmt.args {
+			value, eval_err := eval_expr(&ctx, arg)
+			if eval_err.kind != .None do return {}, eval_err
+			args[i] = value_clone(value, tx.alloc)
+		}
+		text := strings.clone(kept.s, tx.alloc)
+		return sql_execute_in_tx_params(tx, text, args)
+	case .Create_Sequence, .Alter_Sequence, .Drop_Sequence, .Comment:
+	}
+	return ack, ERROR_NONE
+}
+
+// --- enums ------------------------------------------------------------------------
+
+// An enum is a named text type (the type table holds it) whose labels are
+// rows of _pg_enum, in their order.
+PG_ENUM_TABLE :: "_pg_enum"
+
+pg_enum_create :: proc(tx: ^Tx, name: string, labels: []string) -> Error {
+	if tx_table_probe(tx, PG_ENUM_TABLE) == nil {
+		create_err := pg_quiet_run(tx, "CREATE TABLE _pg_enum (type TEXT NOT NULL, label TEXT NOT NULL, sort INTEGER NOT NULL, PRIMARY KEY (type, label))", nil)
+		if create_err.kind != .None do return create_err
+	}
+	for label, i in labels {
+		for other in labels[:i] {
+			if other == label do return errf(.Invalid_Argument, "enum label \"%s\" used more than once", label)
+		}
+		if err := pg_quiet_run(tx, "INSERT INTO _pg_enum VALUES (?, ?, ?)", []Value{value_string(name), value_string(label), value_int(i64(i + 1))}); err.kind != .None {
+			return err
+		}
+	}
+	return ERROR_NONE
+}
+
+Pg_Enum :: struct {
+	name:   string,
+	labels: [dynamic]string,
+}
+
+// pg_enums reads every enum the transaction sees, labels in order.
+pg_enums :: proc(tx: ^Tx) -> []Pg_Enum {
+	if tx_table_probe(tx, PG_ENUM_TABLE) == nil do return nil
+	rows := make([dynamic]Row, context.temp_allocator)
+	if collect_err := tx_collect(tx, PG_ENUM_TABLE, &rows); collect_err.kind != .None {
+		error_drop(collect_err)
+		return nil
+	}
+	slice.sort_by(rows[:], proc(a, b: Row) -> bool {
+		if a.values[0].s != b.values[0].s do return a.values[0].s < b.values[0].s
+		return a.values[2].i < b.values[2].i
+	})
+	out := make([dynamic]Pg_Enum, 0, 2, context.temp_allocator)
+	for row in rows {
+		if len(out) == 0 || out[len(out) - 1].name != row.values[0].s {
+			append(&out, Pg_Enum{name = row.values[0].s, labels = make([dynamic]string, 0, 4, context.temp_allocator)})
+		}
+		append(&out[len(out) - 1].labels, row.values[1].s)
+	}
+	return out[:]
+}
+
+// pg_enum_check refuses a value that is not one of its enum's labels; a type
+// that is not an enum takes any value of its base.
+pg_enum_check :: proc(tx: ^Tx, type_name: string, value: Value) -> Error {
+	if value.kind == .Null || tx_table_probe(tx, PG_ENUM_TABLE) == nil do return ERROR_NONE
+	for e in pg_enums(tx) {
+		if !strings.equal_fold(e.name, type_name) do continue
+		text := value.kind == .String ? value.s : value_to_text(value)
+		for label in e.labels do if label == text do return ERROR_NONE
+		return errf(.Invalid_Argument, "invalid input value for enum %s: \"%s\"", e.name, text)
+	}
+	return ERROR_NONE
+}
+
+PG_ENUM_OID_BASE :: u32(0x6000_0000)
+
+pg_enum_oid :: proc(name: string) -> u32 {
+	lowered := strings.to_lower(name, context.temp_allocator)
+	return PG_ENUM_OID_BASE | (hash.fnv32a(transmute([]u8)lowered) & 0x0FFF_FFFF)
 }

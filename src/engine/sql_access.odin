@@ -299,8 +299,8 @@ index_order_for :: proc(
 	index = -1
 	if table == nil || table.paged != nil do return index, false, false
 	if len(stmt.order_by) == 0 || len(stmt.joins) != 0 do return index, false, false
-	if stmt.is_distinct || len(stmt.group_by) > 0 || stmt.having != nil do return index, false, false
-	if len(stmt.compound) > 0 || stmt.is_distinct do return index, false, false
+	if (stmt.is_distinct || len(stmt.distinct_on) > 0) || len(stmt.group_by) > 0 || stmt.having != nil do return index, false, false
+	if len(stmt.compound) > 0 || (stmt.is_distinct || len(stmt.distinct_on) > 0) do return index, false, false
 	for item in stmt.projections {
 		if item.expr == nil do continue
 		if expr_is_aggregate(item.expr) do return index, false, false
@@ -315,6 +315,8 @@ index_order_for :: proc(
 		if item.descending != direction do return index, false, false
 		if item.nulls != .Default do return index, false, false
 	}
+	// An index hands NULL over first: PostgreSQL's order puts it last.
+	if tx_session(tx).postgres do return index, false, false
 	for &candidate, position in table.indexes {
 		if index_is_paged(&candidate) do continue
 		// A partial or expression index does not hold every row by its columns.

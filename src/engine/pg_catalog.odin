@@ -330,6 +330,8 @@ Pg_Table :: struct {
 	table:    ^Table,
 	oid:      u32,
 	declared: map[string]string,
+	// enums are the enum types the walk found, for a column of one.
+	enums:    []Pg_Enum,
 }
 
 // Pg_Snapshot is the catalog walk of one statement.
@@ -337,6 +339,7 @@ Pg_Snapshot :: struct {
 	tables:    [dynamic]Pg_Table,
 	views:     [][2]string,
 	sequences: []Pg_Sequence,
+	enums:     []Pg_Enum,
 }
 
 // pg_snapshot walks what the transaction sees: the program's tables in name
@@ -344,6 +347,7 @@ Pg_Snapshot :: struct {
 // the views.
 pg_snapshot :: proc(tx: ^Tx, alloc: mem.Allocator) -> Pg_Snapshot {
 	snap := Pg_Snapshot{tables = make([dynamic]Pg_Table, 0, 8, alloc)}
+	snap.enums = pg_enums(tx)
 	names := tx_table_names(tx, context.temp_allocator)
 	provisional := tx.store.next_table_id
 	for name in names {
@@ -357,7 +361,7 @@ pg_snapshot :: proc(tx: ^Tx, alloc: mem.Allocator) -> Pg_Snapshot {
 			id = provisional
 		}
 		declared, _ := tx_table_declared_types(tx, name, false, alloc)
-		append(&snap.tables, Pg_Table{table = table, oid = pg_table_oid(id), declared = declared})
+		append(&snap.tables, Pg_Table{table = table, oid = pg_table_oid(id), declared = declared, enums = snap.enums})
 	}
 	snap.views = tx_views(tx, alloc)
 	snap.sequences = pg_sequences(tx, alloc)
@@ -379,6 +383,9 @@ pg_view_oid :: proc(name: string) -> u32 {
 // declared when PostgreSQL knows the name, else the engine's type.
 pg_column_type :: proc(t: Pg_Table, position: int) -> (u32, i32) {
 	column := t.table.schema.columns[position]
+	if len(column.named_type) > 0 {
+		for e in t.enums do if strings.equal_fold(e.name, column.named_type) do return pg_enum_oid(e.name), -1
+	}
 	if declared, has := t.declared[strings.to_lower(column.name, context.temp_allocator)]; has {
 		if oid, typmod := pg_declared_oid(declared); oid != 0 do return oid, typmod
 	}
@@ -998,6 +1005,28 @@ pg_relation_rows :: proc(tx: ^Tx, name: string, alloc: mem.Allocator) -> (column
 			if t.array == 0 do continue
 			emit(&r, t, t.array, strings.concatenate({"_", t.name}, context.temp_allocator), t.oid, 0, 'A', -1)
 		}
+		for e in snap.enums {
+			pg_row(&r)
+			pg_i(&r, "oid", pg_enum_oid(e.name))
+			pg_s(&r, "typname", e.name)
+			pg_i(&r, "typnamespace", PG_NAMESPACE_PUBLIC)
+			pg_i(&r, "typowner", PG_ROLE_OID)
+			pg_i(&r, "typlen", 4)
+			pg_b(&r, "typbyval", true)
+			pg_s(&r, "typtype", "e")
+			pg_s(&r, "typcategory", "E")
+			pg_b(&r, "typispreferred", false)
+			pg_b(&r, "typisdefined", true)
+			pg_s(&r, "typdelim", ",")
+			pg_i(&r, "typrelid", 0)
+			pg_i(&r, "typelem", 0)
+			pg_i(&r, "typarray", 0)
+			pg_b(&r, "typnotnull", false)
+			pg_i(&r, "typbasetype", 0)
+			pg_i(&r, "typtypmod", -1)
+			pg_i(&r, "typndims", 0)
+			pg_i(&r, "typcollation", 0)
+		}
 	case "pg_catalog.pg_index":
 		for t in snap.tables {
 			for &index, i in t.table.schema.indexes {
@@ -1102,6 +1131,16 @@ pg_relation_rows :: proc(tx: ^Tx, name: string, alloc: mem.Allocator) -> (column
 				pg_s(&r, "tablename", t.table.schema.name)
 				pg_s(&r, "indexname", pg_index_name(t.table, &index, context.temp_allocator))
 				pg_s(&r, "indexdef", pg_index_def(t.table, &index, context.temp_allocator))
+			}
+		}
+	case "pg_catalog.pg_enum":
+		for e in snap.enums {
+			for label, i in e.labels {
+				pg_row(&r)
+				pg_i(&r, "oid", pg_enum_oid(e.name) + 1 + u32(i))
+				pg_i(&r, "enumtypid", pg_enum_oid(e.name))
+				pg_i(&r, "enumsortorder", i + 1)
+				pg_s(&r, "enumlabel", label)
 			}
 		}
 	case "pg_catalog.pg_sequences":
@@ -1288,10 +1327,12 @@ pg_relation_rows :: proc(tx: ^Tx, name: string, alloc: mem.Allocator) -> (column
 				case 1082, 1083, 1114, 1184, 1266, 1186:
 					pg_i(&r, "datetime_precision", oid == 1082 ? 0 : 6)
 				}
-				info, array, _ := pg_type_by_oid(oid)
+				info, array, known := pg_type_by_oid(oid)
 				pg_s(&r, "udt_catalog", PG_DATABASE_NAME)
-				pg_s(&r, "udt_schema", "pg_catalog")
-				pg_s(&r, "udt_name", array ? strings.concatenate({"_", info.name}, context.temp_allocator) : info.name)
+				pg_s(&r, "udt_schema", known ? "pg_catalog" : "public")
+				udt := array ? strings.concatenate({"_", info.name}, context.temp_allocator) : info.name
+				if !known do udt = column.named_type
+				pg_s(&r, "udt_name", udt)
 				identity := column.auto_increment && !pg_column_serial(t, position)
 				pg_s(&r, "is_identity", identity ? "YES" : "NO")
 				if identity do pg_s(&r, "identity_generation", "BY DEFAULT")
@@ -1574,6 +1615,9 @@ pg_call :: proc(ctx: ^Eval_Ctx, name: string, args: []Value) -> (value: Value, h
 		if len(args) != 2 do return {}, true, errf(.Invalid_Argument, "format_type() takes a type oid and a typmod")
 		if args[0].kind == .Null do return value_null(), true, ERROR_NONE
 		oid, _ := pg_oid_arg(args[0])
+		if oid >= PG_ENUM_OID_BASE && ctx.tx != nil {
+			for e in pg_enums(ctx.tx) do if pg_enum_oid(e.name) == oid do return value_string(strings.clone(e.name)), true, ERROR_NONE
+		}
 		typmod := i64(-1)
 		if args[1].kind != .Null do typmod, _ = value_to_i64(args[1])
 		return value_string(pg_format_type(oid, i32(typmod), context.allocator)), true, ERROR_NONE
@@ -1810,3 +1854,4 @@ pg_sequence_arg :: proc(ctx: ^Eval_Ctx, v: Value) -> string {
 	for s in snap.sequences do if pg_sequence_oid(s.name) == oid do return s.name
 	return value_to_text(v)
 }
+

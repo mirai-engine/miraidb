@@ -802,7 +802,7 @@ rollback-journal mode, and the hard heap limit waits for D23.
 **Now.** The PostgreSQL front runs the wire protocol, SCRAM, `COPY`, cursors,
 `LISTEN`/`NOTIFY`, arrays, `MERGE`, `LATERAL` and `GROUPING SETS`, each with its
 test. `scripts/pg_gaps.py` measures how much of the rest answers over the wire
-(140 probes, each checked against PostgreSQL 18 with `--reference`): dialect **74 / 95**, catalog **27 / 28**, access **0 / 17**.
+(140 probes, each checked against PostgreSQL 18 with `--reference`): dialect **79 / 95**, catalog **28 / 28**, access **0 / 17**.
 The catalog is a projection of the engine's schemas (`src/engine/pg_catalog.odin`,
 Phase 3.2): `pg_class`, `pg_attribute`, `pg_type`, `pg_index`, `pg_constraint`,
 `pg_attrdef`, `pg_namespace`, the `pg_tables`/`pg_views`/`pg_indexes` views, the
@@ -810,11 +810,12 @@ settings, roles and database rows, and `information_schema`'s tables, columns,
 views and key and constraint usage, with `format_type`, `pg_get_expr`,
 `pg_get_constraintdef`, `pg_get_indexdef`, `regclass` and `current_setting`. A
 table's oid comes from its dense number in the store. What the catalog still
-misses is what the dialect misses: enums. The dialect (Phase 3.4) has
-sequences and SERIAL on any column, comments, regular expressions, the
-string and date functions, typed literals and intervals, and the clauses
-drivers send; it still misses enums and domains, functions and `DO`,
-`DISTINCT ON`, `PREPARE`, PostgreSQL's NULL order and exact decimals (3.3).
+misses nothing the probes ask. The dialect (Phase 3.4) has sequences and
+SERIAL on any column, comments, enums, regular expressions, the string and
+date functions, typed literals and intervals, `DISTINCT ON`, `PREPARE` and
+`EXECUTE`, PostgreSQL's NULL order over the wire, and the clauses drivers
+send; it still misses domains, functions and `DO`, schemas, partitions, some
+JSON operators and exact decimals (3.3).
 Grants and policies have the engine's own spelling.
 
 **Done when.** `scripts/pg_gaps.py --check` runs the probes in CI against a

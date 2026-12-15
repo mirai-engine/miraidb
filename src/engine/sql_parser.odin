@@ -365,6 +365,7 @@ parse_statement :: proc(p: ^Parser) -> Statement {
 		return stmt
 	}
 	if p_is_keyword(p, "comment") do return parse_comment(p)
+	if p_is_keyword(p, "prepare") || p_is_keyword(p, "execute") || p_is_keyword(p, "deallocate") do return parse_prepared(p)
 	if p_match_keyword(p, "analyze") {
 		analyze: Analyze_Stmt
 		// ANALYZE with no table measures every table, which is what the SQL
@@ -1087,7 +1088,22 @@ parse_select :: proc(p: ^Parser, term := false) -> Statement {
 	}
 	windows_mark := len(p.windows)
 	p_expect_keyword(p, "select")
-	if p_match_keyword(p, "distinct") do select.is_distinct = true
+	if p_match_keyword(p, "distinct") {
+		// PostgreSQL's DISTINCT ON (exprs): first row per group.
+		if p_is_keyword(p, "on") {
+			p_advance(p)
+			p_expect_punct(p, "(")
+			on := make([dynamic]^Expr, 0, 1, p.alloc)
+			for {
+				append(&on, parse_expression(p))
+				if !p_match_punct(p, ",") do break
+			}
+			p_expect_punct(p, ")")
+			select.distinct_on = on[:]
+		} else {
+			select.is_distinct = true
+		}
+	}
 	projections := make([dynamic]Select_Item, 0, 4, p.alloc)
 	for {
 		item: Select_Item
@@ -2525,6 +2541,19 @@ parse_create_type :: proc(p: ^Parser) -> Statement {
 	}
 	stmt.name = p_ident(p)
 	if !p_expect_keyword(p, "as") do return stmt
+	if p_match_keyword(p, "enum") {
+		p_expect_punct(p, "(")
+		labels := make([dynamic]string, 0, 4, p.alloc)
+		for p.current.kind == .String {
+			append(&labels, strings.clone(p.current.text, p.alloc))
+			p_advance(p)
+			if !p_match_punct(p, ",") do break
+		}
+		p_expect_punct(p, ")")
+		stmt.enum_labels = labels[:]
+		stmt.base = Column_Type{kind = .String, width = 8}
+		return stmt
+	}
 	base, base_ok, base_name := parse_type_ref(p)
 	if !base_ok {
 		p_fail(p, .Sql_Syntax, "unknown base type %q", base_name)
@@ -4757,4 +4786,50 @@ p_symmetric_bounds :: #force_no_inline proc(p: ^Parser, low, high: ^Expr) -> (^E
 	bounds := make([]^Expr, 2, p.alloc)
 	bounds[0], bounds[1] = low, high
 	return node_call(p, "pg_symmetric_low", bounds), node_call(p, "pg_symmetric_high", bounds)
+}
+
+// parse_prepared reads SQL's PREPARE name [(types)] AS statement, EXECUTE
+// name [(args)] and DEALLOCATE [PREPARE] name | ALL. The prepared statement
+// is kept as text: it is parsed again, with its $n bound, when it runs.
+@(private)
+parse_prepared :: proc(p: ^Parser) -> Statement {
+	stmt: Pg_Utility_Stmt
+	switch {
+	case p_match_keyword(p, "prepare"):
+		stmt.kind = .Prepare
+		stmt.name = p_ident(p)
+		if p_match_punct(p, "(") {
+			for !p_is_punct(p, ")") && p.current.kind != .EOF do p_advance(p)
+			p_expect_punct(p, ")")
+		}
+		p_expect_keyword(p, "as")
+		start := p.current.start
+		for p.current.kind != .EOF do p_advance(p)
+		stmt.text = strings.clone(strings.trim_space(p.query.source[start:]), p.alloc)
+		if len(stmt.text) == 0 do p_fail(p, .Sql_Syntax, "PREPARE needs a statement")
+	case p_match_keyword(p, "execute"):
+		stmt.kind = .Execute
+		stmt.name = p_ident(p)
+		if p_match_punct(p, "(") {
+			args := make([dynamic]^Expr, 0, 2, p.alloc)
+			if !p_is_punct(p, ")") {
+				for {
+					append(&args, parse_expression(p))
+					if !p_match_punct(p, ",") do break
+				}
+			}
+			p_expect_punct(p, ")")
+			stmt.args = args[:]
+		}
+	case:
+		p_advance(p)
+		stmt.kind = .Deallocate
+		p_match_keyword(p, "prepare")
+		if p_match_keyword(p, "all") {
+			stmt.name = ""
+		} else {
+			stmt.name = p_ident(p)
+		}
+	}
+	return stmt
 }

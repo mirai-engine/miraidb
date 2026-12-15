@@ -1212,7 +1212,7 @@ host_join_emit :: proc(walk: ^Join_Walk) -> bool {
 host_agg_shaped :: proc(entry: ^Subscription_Query) -> bool {
 	stmt, ok := entry.query.statement.(Select_Stmt)
 	if !ok || len(entry.join_tables) > 0 || len(stmt.joins) > 0 do return false
-	if stmt.having != nil || stmt.is_distinct do return false
+	if stmt.having != nil || (stmt.is_distinct || len(stmt.distinct_on) > 0) do return false
 	if len(stmt.order_by) > 0 || stmt.limit != nil || stmt.offset != nil do return false
 	if len(stmt.compound) > 0 do return false
 	for item in stmt.projections {
@@ -1998,7 +1998,7 @@ host_join_rebuild :: proc(
 host_query_is_incremental_join :: proc(entry: ^Subscription_Query) -> bool {
 	stmt, ok := entry.query.statement.(Select_Stmt)
 	if !ok || len(stmt.joins) == 0 do return false
-	if len(stmt.group_by) > 0 || stmt.having != nil || stmt.is_distinct do return false
+	if len(stmt.group_by) > 0 || stmt.having != nil || (stmt.is_distinct || len(stmt.distinct_on) > 0) do return false
 	if len(stmt.order_by) > 0 || stmt.limit != nil || stmt.offset != nil do return false
 	if len(stmt.compound) > 0 do return false
 	for item in stmt.projections {
@@ -2257,7 +2257,7 @@ host_query_is_incremental :: proc(entry: ^Subscription_Query) -> bool {
 	if !ok do return false
 	if len(entry.join_tables) > 0 do return false
 	if len(stmt.joins) > 0 || len(stmt.group_by) > 0 || stmt.having != nil do return false
-	if stmt.is_distinct || len(stmt.order_by) > 0 || stmt.limit != nil || stmt.offset != nil do return false
+	if (stmt.is_distinct || len(stmt.distinct_on) > 0) || len(stmt.order_by) > 0 || stmt.limit != nil || stmt.offset != nil do return false
 	for item in stmt.projections {
 		if item.expr != nil && expr_is_aggregate(item.expr) do return false
 	}

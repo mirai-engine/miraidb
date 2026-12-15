@@ -1145,6 +1145,7 @@ pg_handle_session_message :: proc(
 	if session.connection.store != host.store {
 		session_init(&session.connection, host.store)
 		session.connection.owner = session.owner
+		session.connection.postgres = true
 		session.connection.writer_wait, session.connection.writer_wait_ctx = host.writer_wait, host.writer_wait_ctx
 	}
 	outer := host.session

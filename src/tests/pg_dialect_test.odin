@@ -259,3 +259,80 @@ test_drop_table_cascade_drops_its_views :: proc(t: ^testing.T) {
 	testing.expect_value(t, scalar(t, store, "SELECT count(*) FROM information_schema.views").i, i64(1))
 	testing.expect_value(t, scalar(t, store, "SELECT table_name FROM information_schema.views").s, "keep")
 }
+
+// DISTINCT ON keeps the first row of each group, in the ORDER BY's order;
+// PREPARE keeps a statement that EXECUTE runs with its arguments as $1, $2.
+@(test)
+test_postgresql_distinct_on_and_prepared_statements :: proc(t: ^testing.T) {
+	store := pg_store(t)
+	if store == nil do return
+	defer db.store_close(store)
+	run_done(t, store, "CREATE TABLE q6 (a INT, b INT)")
+	run_done(t, store, "INSERT INTO q6 VALUES (1, 2), (1, 1), (2, 5), (2, 3)")
+	first := run_temp(t, store, "SELECT DISTINCT ON (a) a, b FROM q6 ORDER BY a, b")
+	if testing.expect_value(t, len(first.rows), 2) {
+		testing.expect_value(t, first.rows[0][1].i, i64(1))
+		testing.expect_value(t, first.rows[1][1].i, i64(3))
+	}
+	last := run_temp(t, store, "SELECT DISTINCT ON (q6.a) a, b FROM q6 ORDER BY a, b DESC")
+	if testing.expect_value(t, len(last.rows), 2) do testing.expect_value(t, last.rows[0][1].i, i64(2))
+	testing.expect(t, run_error(t, store, "SELECT DISTINCT ON (b) a FROM q6").kind != .None)
+	run_done(t, store, "PREPARE add_one (INT) AS SELECT $1 + 1")
+	testing.expect_value(t, scalar(t, store, "EXECUTE add_one (2)").i, i64(3))
+	testing.expect_value(t, scalar(t, store, "EXECUTE add_one (41)").i, i64(42))
+	testing.expect(t, run_error(t, store, "PREPARE add_one AS SELECT 1").kind != .None)
+	run_done(t, store, "PREPARE put AS INSERT INTO q6 VALUES ($1, $2)")
+	run_done(t, store, "EXECUTE put (9, 9)")
+	testing.expect_value(t, scalar(t, store, "SELECT count(*) FROM q6 WHERE a = 9").i, i64(1))
+	run_done(t, store, "DEALLOCATE add_one")
+	testing.expect(t, run_error(t, store, "EXECUTE add_one (1)").kind != .None)
+	run_done(t, store, "DEALLOCATE ALL")
+	testing.expect(t, run_error(t, store, "EXECUTE put (1, 1)").kind != .None)
+}
+
+// An enum is a text type whose values are its labels: another value is
+// refused, and the catalog lists the type and its labels in order.
+@(test)
+test_postgresql_enums :: proc(t: ^testing.T) {
+	store := pg_store(t)
+	if store == nil do return
+	defer db.store_close(store)
+	run_done(t, store, "CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')")
+	run_done(t, store, "CREATE TABLE person (name TEXT, m mood)")
+	run_done(t, store, "INSERT INTO person VALUES ('a', 'ok'), ('b', NULL)")
+	testing.expect_value(t, scalar(t, store, "SELECT m FROM person WHERE name = 'a'").s, "ok")
+	testing.expect(t, run_error(t, store, "INSERT INTO person VALUES ('c', 'angry')").kind != .None)
+	testing.expect(t, run_error(t, store, "UPDATE person SET m = 'meh' WHERE name = 'a'").kind != .None)
+	labels := run_temp(t, store, "SELECT e.enumlabel FROM pg_catalog.pg_enum e JOIN pg_catalog.pg_type t ON t.oid = e.enumtypid WHERE t.typname = 'mood' ORDER BY e.enumsortorder")
+	if testing.expect_value(t, len(labels.rows), 3) {
+		testing.expect_value(t, labels.rows[0][0].s, "sad")
+		testing.expect_value(t, labels.rows[2][0].s, "happy")
+	}
+	testing.expect_value(t, scalar(t, store, "SELECT pg_catalog.format_type(atttypid, atttypmod) FROM pg_catalog.pg_attribute WHERE attrelid = 'person'::regclass AND attname = 'm'").s, "mood")
+	testing.expect_value(t, scalar(t, store, "SELECT data_type FROM information_schema.columns WHERE table_name = 'person' AND column_name = 'm'").s, "USER-DEFINED")
+	testing.expect(t, run_error(t, store, "CREATE TYPE twice AS ENUM ('a', 'a')").kind != .None)
+}
+
+// A PostgreSQL connection orders NULL last ascending and first descending,
+// as PostgreSQL does, unless the clause says; any other keeps SQLite's.
+@(test)
+test_a_postgresql_connection_orders_null_as_postgresql :: proc(t: ^testing.T) {
+	store := pg_store(t)
+	if store == nil do return
+	defer db.store_close(store)
+	run_done(t, store, "CREATE TABLE nn (a INT)")
+	run_done(t, store, "CREATE INDEX nn_a ON nn (a)")
+	run_done(t, store, "INSERT INTO nn VALUES (2), (NULL), (1)")
+	first_of :: proc(t: ^testing.T, store: ^db.Store, sql: string) -> db.Value_Kind {
+		rows := run_temp(t, store, sql)
+		if len(rows.rows) == 0 do return .Default
+		return rows.rows[0][0].kind
+	}
+	testing.expect_value(t, first_of(t, store, "SELECT a FROM nn ORDER BY a"), db.Value_Kind.Null)
+	store.default_session.postgres = true
+	testing.expect_value(t, first_of(t, store, "SELECT a FROM nn ORDER BY a"), db.Value_Kind.Int)
+	testing.expect_value(t, first_of(t, store, "SELECT a FROM nn ORDER BY a DESC"), db.Value_Kind.Null)
+	testing.expect_value(t, first_of(t, store, "SELECT a FROM nn ORDER BY a NULLS FIRST"), db.Value_Kind.Null)
+	last := run_temp(t, store, "SELECT a FROM nn ORDER BY a")
+	if testing.expect_value(t, len(last.rows), 3) do testing.expect_value(t, last.rows[2][0].kind, db.Value_Kind.Null)
+}

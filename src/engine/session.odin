@@ -117,6 +117,10 @@ Session :: struct {
 	// them off, as SQLite does, and a connection starts from its store's own
 	// session's.
 	foreign_keys_off:   bool,
+	// postgres is a connection that speaks PostgreSQL's wire: an ORDER BY
+	// without NULLS FIRST or LAST puts NULL where PostgreSQL does, last
+	// ascending and first descending, instead of as the smallest value.
+	postgres:           bool,
 	// SQLite's per-connection switches the migrators set (DE-88), each as
 	// SQLite reads it: query_only refuses every write; case_sensitive_like
 	// makes LIKE tell ASCII case apart; recursive_triggers lets a trigger fire

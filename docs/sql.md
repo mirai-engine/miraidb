@@ -818,10 +818,12 @@ it.
 | `DATE '…'`, `TIMESTAMP '…'`, `INTERVAL '1 day'`, `date_trunc`, `to_char`, timestamp ± interval | typed literals and date arithmetic; over the wire a timestamp, an interval and a bytea print as PostgreSQL prints them (`2020-01-02 03:04:05`, `1 day 02:00:00`, `\x00ff`) |
 | `OFFSET n ROWS`, `FETCH FIRST n ROWS ONLY`, `LIMIT ALL`, `FOR UPDATE`/`SHARE` (with `OF`, `NOWAIT`, `SKIP LOCKED`), `(VALUES ...) v(x)`, `DROP TABLE ... CASCADE`, `VACUUM t`, `EXPLAIN (FORMAT JSON) ...`, `SAVEPOINT` inside a wire transaction | accepted; the row locks are what one writer at a time already gives, `CASCADE` drops the views that read the table |
 | `ILIKE` | case-insensitive `LIKE` |
+| `DISTINCT ON (exprs)` | the first row of each group, in the ORDER BY's order; the expressions are columns of the select list |
+| `PREPARE name [(types)] AS statement`, `EXECUTE name (args)`, `DEALLOCATE` | a statement the session keeps as text and runs with its arguments as `$1`, `$2` |
+| `CREATE TYPE name AS ENUM ('a', 'b')` | a text type whose values are its labels (`_pg_enum`); `pg_enum` and `pg_type` list it |
+| an `ORDER BY` over the wire | NULL is last ascending and first descending, as PostgreSQL orders it; `NULLS FIRST`/`LAST` as written. Other connections keep SQLite's order |
 
-What is not mapped: enums and domains, `CREATE FUNCTION` and `DO`,
-`DISTINCT ON`, `PREPARE`/`EXECUTE` in SQL, `NULLS LAST` as PostgreSQL's
-default order, `CREATE SCHEMA`, arrays written `int[]`, `RETURNING` with expressions over
+What is not mapped: domains, `CREATE FUNCTION` and `DO`, `CREATE SCHEMA`, arrays written `int[]`, `RETURNING` with expressions over
 several tables, and the PostgreSQL error-message texts (the SQLSTATE codes are
 sent, see below). A cast to `int` truncates, where PostgreSQL rounds.
 

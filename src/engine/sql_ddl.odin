@@ -59,6 +59,9 @@ sql_exec_create_type :: proc(tx: ^Tx, stmt: Create_Type_Stmt) -> (Sql_Result, Er
 	)
 	sql_result_destroy(&discarded_20)
 	if insert_err.kind != .None do return {}, insert_err
+	if len(stmt.enum_labels) > 0 {
+		if enum_err := pg_enum_create(tx, stmt.name, stmt.enum_labels); enum_err.kind != .None do return {}, enum_err
+	}
 	return Sql_Result{kind = .Ack, commit_seq = tx.store.commit_seq}, ERROR_NONE
 }
 

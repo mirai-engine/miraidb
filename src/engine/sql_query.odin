@@ -74,7 +74,7 @@ quota_reached :: proc(tx: ^Tx, produced: int) -> bool {
 // an output row, so the row quota may fire while the join is still building,
 // which is where the memory spike is (D23).
 select_output_may_shrink :: proc(stmt: Select_Stmt) -> bool {
-	if stmt.is_distinct || len(stmt.group_by) > 0 || stmt.having != nil do return true
+	if (stmt.is_distinct || len(stmt.distinct_on) > 0) || len(stmt.group_by) > 0 || stmt.having != nil do return true
 	for item in stmt.projections {
 		if item.star || item.expr == nil do continue
 		if expr_is_aggregate(item.expr) do return true
@@ -310,7 +310,7 @@ Cte_Prefix_Probe :: struct {
 // BY, grouping, aggregate, DISTINCT, window, join, compound or subquery.
 @(private)
 cte_prefix_query :: proc(stmt: Select_Stmt, name: string) -> bool {
-	if stmt.limit == nil || stmt.is_distinct || len(stmt.order_by) > 0 || len(stmt.group_by) > 0 || stmt.having != nil do return false
+	if stmt.limit == nil || (stmt.is_distinct || len(stmt.distinct_on) > 0) || len(stmt.order_by) > 0 || len(stmt.group_by) > 0 || stmt.having != nil do return false
 	if len(stmt.joins) > 0 || len(stmt.compound) > 0 || stmt.from.subquery != nil || len(stmt.from.args) > 0 || stmt.from.as_of != nil do return false
 	if len(stmt.from.schema) > 0 || !strings.equal_fold(stmt.from.name, name) do return false
 	plain :: proc(expr: ^Expr, user: rawptr) -> bool {

@@ -125,7 +125,7 @@ subquery_fast :: proc(ctx: ^Eval_Ctx, stmt: ^Select_Stmt) -> (result: Sql_Result
 @(private)
 subquery_plan :: proc(tx: ^Tx, stmt: ^Select_Stmt, generation: u64) -> Subquery_Plan {
 	plan := Subquery_Plan{where_clause = stmt.where_clause, generation = generation}
-	if stmt.is_distinct || len(stmt.joins) > 0 || len(stmt.group_by) > 0 || stmt.having != nil do return plan
+	if (stmt.is_distinct || len(stmt.distinct_on) > 0) || len(stmt.joins) > 0 || len(stmt.group_by) > 0 || stmt.having != nil do return plan
 	if len(stmt.order_by) > 0 || stmt.limit != nil || stmt.offset != nil || len(stmt.compound) > 0 do return plan
 	from := stmt.from
 	if len(from.name) == 0 || from.subquery != nil || len(from.schema) > 0 || len(from.args) > 0 || from.as_of != nil do return plan

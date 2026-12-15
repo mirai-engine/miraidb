@@ -326,7 +326,7 @@ select_count_only :: proc(
 	if base == nil || base.paged != nil || base_is_view || system_name || empty_row || has_policies do return {}, false
 	if base.schema.without_rowid || exec.from.as_of != nil || exec.from.subquery != nil do return {}, false
 	if len(stmt.joins) > 0 || len(stmt.compound) > 0 || stmt.where_clause != nil || len(stmt.group_by) > 0 do return {}, false
-	if stmt.having != nil || stmt.is_distinct || len(stmt.order_by) > 0 || stmt.limit != nil || stmt.offset != nil do return {}, false
+	if stmt.having != nil || (stmt.is_distinct || len(stmt.distinct_on) > 0) || len(stmt.order_by) > 0 || stmt.limit != nil || stmt.offset != nil do return {}, false
 	if len(stmt.projections) != 1 || stmt.projections[0].star do return {}, false
 	call, is_call := stmt.projections[0].expr^.(Call_Expr)
 	if !is_call || !call.star || call.is_distinct || call.filter != nil || len(call.order_by) > 0 || len(call.args) > 0 do return {}, false
@@ -376,7 +376,7 @@ sql_exec_stream_select :: proc(
 	// A WITHOUT ROWID table is read in its key's order, which pages do not keep.
 	if base.schema.without_rowid do return {}, false, ERROR_NONE
 	if len(stmt.joins) != 0 || len(stmt.group_by) != 0 || len(stmt.order_by) != 0 do return {}, false, ERROR_NONE
-	if stmt.is_distinct || stmt.having != nil || stmt.from.as_of != nil do return {}, false, ERROR_NONE
+	if (stmt.is_distinct || len(stmt.distinct_on) > 0) || stmt.having != nil || stmt.from.as_of != nil do return {}, false, ERROR_NONE
 	if tx.state.dropped[stmt.from.name] do return {}, false, ERROR_NONE
 	if writes, has := tx.state.writes[stmt.from.name]; has {
 		if writes.truncated ||
@@ -1674,6 +1674,44 @@ sql_exec_select :: proc(tx: ^Tx, stmt: Select_Stmt, params: []Value) -> (Sql_Res
 		output = kept
 	}
 
+	if len(stmt.distinct_on) > 0 {
+		// DISTINCT ON names expressions of the select list: the first row of
+		// each group they agree on stays, in the order ORDER BY sorted.
+		positions := make([]int, len(stmt.distinct_on), context.temp_allocator)
+		for on, k in stmt.distinct_on {
+			positions[k] = distinct_on_position(on, expanded)
+			if positions[k] < 0 {
+				for row in output {
+					free_values(row.values)
+					delete(row.sort_key)
+				}
+				delete(output)
+				return {}, errf(.Sql_Unsupported, "a DISTINCT ON expression must be a column of the select list")
+			}
+		}
+		seen := make(map[string]bool)
+		defer {
+			for key in seen do delete(key)
+			delete(seen)
+		}
+		kept := make([dynamic]Output_Row, 0, len(output))
+		for row in output {
+			picked := make([]Value, len(positions), context.temp_allocator)
+			for position, k in positions do picked[k] = row.values[position]
+			key := encode_output_key(picked)
+			if key in seen {
+				delete(key)
+				free_values(row.values)
+				delete(row.sort_key)
+				continue
+			}
+			seen[key] = true
+			append(&kept, row)
+		}
+		delete(output)
+		output = kept
+	}
+
 	offset := 0
 	limit := -1
 	if stmt.offset != nil {
@@ -1843,7 +1881,12 @@ build_order_key :: proc(
 	w: Byte_Writer
 	bw_init(&w)
 	first_slot := ctx.host_slots != nil ? len(ctx.host_slots^) : 0
+	// PostgreSQL's NULL is larger than any value: last ascending, first
+	// descending, unless the clause says.
+	postgres := ctx.tx != nil && tx_session(ctx.tx).postgres
 	for item, term in order_by {
+		item := item
+		if postgres && item.nulls == .Default do item.nulls = item.descending ? .First : .Last
 		value := eval_order_value(ctx, item.expr, projections, values, names)
 		// An ordinal or an alias sorts under its projection's collation.
 		target := order_target_expr(item.expr, projections, names)
@@ -2161,3 +2204,18 @@ subquery_results_drop :: proc(tx: ^Tx) {
 	tx.subquery_results = nil
 }
 
+// distinct_on_position is the select-list item a DISTINCT ON expression
+// names: the same column, or -1.
+@(private)
+distinct_on_position :: proc(on: ^Expr, projections: []^Expr) -> int {
+	wanted, is_column := on^.(Column_Expr)
+	if !is_column do return -1
+	for projection, i in projections {
+		if projection == nil do continue
+		column, projected := projection^.(Column_Expr)
+		if !projected || !strings.equal_fold(column.name, wanted.name) do continue
+		if len(wanted.table) > 0 && len(column.table) > 0 && !strings.equal_fold(wanted.table, column.table) do continue
+		return i
+	}
+	return -1
+}
