@@ -99,6 +99,30 @@ def observe(lib, seen: dict) -> None:
     observe_pointers(lib, seen, keep)
     observe_utf16(lib, seen, keep)
     observe_bind_destructors(lib, seen, keep)
+    observe_text_reuse(lib, seen)
+
+
+def observe_text_reuse(lib, seen: dict) -> None:
+    """A second sqlite3_column_text of the same column on the same row answers
+    the same pointer, in UTF-8 and in UTF-16; the facade copied the text on
+    every call (FAC-17), and a loop that read a column many times grew until
+    the next step."""
+    text_ptr = lib["sqlite3_column_text"]
+    text_ptr.argtypes, text_ptr.restype = [c_void_p, c_int], c_void_p
+    wide_ptr = lib["sqlite3_column_text16"]
+    wide_ptr.argtypes, wide_ptr.restype = [c_void_p, c_int], c_void_p
+    db = open_memory(lib)
+    stmt = c_void_p()
+    lib.sqlite3_prepare_v2(db, b"SELECT 42, 'abc', 1.5, NULL", -1, ctypes.byref(stmt), None)
+    lib.sqlite3_step(stmt)
+    same = []
+    for column in range(4):
+        first, second = text_ptr(stmt, column), text_ptr(stmt, column)
+        wide_first, wide_second = wide_ptr(stmt, column), wide_ptr(stmt, column)
+        same.append((first == second, wide_first == wide_second, first is None))
+    seen["column_text twice answers one pointer"] = same
+    lib.sqlite3_finalize(stmt)
+    lib.sqlite3_close(db)
 
 
 def open_memory(lib):

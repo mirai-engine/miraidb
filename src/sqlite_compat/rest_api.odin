@@ -205,9 +205,13 @@ sqlite3_system_errno :: proc "c" (handle: rawptr) -> c.int {
 // --- Logging, profiling, extensions --------------------------------------------
 
 // sqlite3_log writes to the error log SQLITE_CONFIG_LOG installs; with none,
-// nothing.
+// nothing. The message is the format as given: the facade does not expand C's
+// printf arguments, so a format with `%` reaches the log unexpanded.
 @(export)
-sqlite3_log :: proc "c" (code: c.int, format: cstring, #c_vararg args: ..any) {}
+sqlite3_log :: proc "c" (code: c.int, format: cstring, #c_vararg args: ..rawptr) {
+	callback := log_callback
+	if callback != nil do callback(log_arg, code, format)
+}
 
 Profile_Callback :: #type proc "c" (arg: rawptr, sql: cstring, nanoseconds: u64)
 

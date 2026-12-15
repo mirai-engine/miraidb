@@ -172,5 +172,10 @@ def observe(lib, seen: dict) -> None:
     seen["destroyed after delete"] = len(destroyed)
     seen["deleted collation"] = rows(b"SELECT 1 ORDER BY 1 COLLATE rev")
     lib.sqlite3_create_collation_v2(db, b"rev", UTF8, c_void_p(3), reverse, destroy_p)
+    # A registration with a bad text encoding fails and, unlike every other
+    # interface, does not run the destructor (SQLite's documentation says the
+    # caller disposes of the data then); an empty name is a name (FAC-18).
+    seen["bad encoding"] = (lib.sqlite3_create_collation_v2(db, b"bad", 99, c_void_p(4), reverse, destroy_p), len(destroyed))
+    seen["empty name"] = (lib.sqlite3_create_collation_v2(db, b"", UTF8, c_void_p(5), reverse, destroy_p), len(destroyed))
     lib.sqlite3_close(db)
     seen["destroyed after close"] = len(destroyed)

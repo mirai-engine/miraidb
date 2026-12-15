@@ -90,6 +90,7 @@ TRANSIENT = c_void_p(-1)
 
 STMTSTATUS_RUN = 6
 EXEC_CALLBACK = ctypes.CFUNCTYPE(c_int, c_void_p, c_int, ctypes.POINTER(c_char_p), ctypes.POINTER(c_char_p))
+LOG_CALLBACK = ctypes.CFUNCTYPE(None, c_void_p, c_int, c_char_p)
 
 
 # Symbols a SQLite build may leave out: the column metadata calls exist only
@@ -113,6 +114,13 @@ def load(path: str):
         function.restype = result
     sqlite_abi_functions.bind(lib)
     sqlite_abi_hooks.bind(lib)
+    # SQLITE_CONFIG_LOG before the library starts installs the log sqlite3_log
+    # writes to; the facade took every option at any time and had no log
+    # (FAC-20).
+    lib.logged = []
+    lib._log_callback = LOG_CALLBACK(lambda arg, code, message: lib.logged.append((arg, code, message)))
+    lib.sqlite3_config.restype = c_int
+    lib.config_log = lib.sqlite3_config(16, lib._log_callback, c_void_p(77))
     # Python's own SQLite is built with SQLITE_OMIT_AUTOINIT: without this call
     # its first sqlite3_open writes through a NULL pointer.
     assert lib.sqlite3_initialize() == 0
@@ -148,6 +156,15 @@ def observe(lib) -> dict[str, object]:
         assert lib.sqlite3_prepare_v2(db, sql, -1, ctypes.byref(stmt), None) == 0, (sql, lib.sqlite3_errmsg(db))
         return stmt
 
+    seen["config: the log before the library starts"] = lib.config_log
+    lib.sqlite3_log.argtypes = [c_int, c_char_p]
+    lib.sqlite3_log(7, b"a plain message")
+    seen["config: sqlite3_log reaches the log"] = list(lib.logged)
+    seen["config: an option once started"] = lib.sqlite3_config(2)
+    seen["config: the log once started, removed"] = lib.sqlite3_config(16, None, None)
+    lib.logged.clear()
+    lib.sqlite3_log(7, b"after removal")
+    seen["config: nothing logged without a log"] = list(lib.logged)
     seen["autocommit at open"] = lib.sqlite3_get_autocommit(db)
     seen["errmsg at open"] = lib.sqlite3_errmsg(db)
     exec_(b"CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)")

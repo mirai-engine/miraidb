@@ -76,7 +76,7 @@ registry_register_collation :: proc(
 	user: rawptr,
 	replace_builtin: bool,
 ) -> Error {
-	if len(name) == 0 do return errf(.Invalid_Argument, "a collation needs a name")
+	// An empty name is a name, as in SQLite (FAC-18).
 	if compare == nil do return errf(.Invalid_Argument, "collation %s has no comparison", name)
 	if collation_is_builtin(name) && !replace_builtin {
 		return errf(.Invalid_Argument, "collation %s is built in and cannot be replaced", name)

@@ -105,8 +105,12 @@ create_collation :: proc(
 	// BINARY, NOCASE and RTRIM may be replaced on the connection, as in SQLite.
 	err := engine.session_register_collation(&db.conn.session, name, collation_call, rawptr(collation), replace_builtin = true)
 	if err.kind != .None {
+		// A failed registration does not run the destructor: SQLite's
+		// documentation leaves the data to the caller then, unlike every
+		// other interface (FAC-18).
 		engine.error_free(&err)
-		collation_destroy(collation)
+		delete(collation.name)
+		free(collation)
 		return SQLITE_ERROR
 	}
 	append(&db.collations, collation)

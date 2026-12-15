@@ -163,6 +163,13 @@ Statement :: struct {
 	// until the next step, reset or finalize, and the engine's own strings are
 	// not NUL-terminated, so each answer is cloned here and freed then.
 	text_cache: [dynamic]cstring,
+	// text_by_column remembers the answer each column gave on this row, so a
+	// second sqlite3_column_text of a column hands back the same pointer, as
+	// SQLite does, instead of a copy per call that piled up until the step
+	// (FAC-17); wide_by_column is the same for sqlite3_column_text16. Their
+	// strings belong to text_cache and wide_cache.
+	text_by_column: [dynamic]cstring,
+	wide_by_column: [dynamic][]u16,
 	// column_names holds the names sqlite3_column_name handed out, by column,
 	// until finalize.
 	column_names: [dynamic]cstring,
@@ -346,6 +353,8 @@ stmt_clear_text_cache :: proc(stmt: ^Statement) {
 	clear(&stmt.text_cache)
 	for units in stmt.wide_cache do delete(units)
 	clear(&stmt.wide_cache)
+	clear(&stmt.text_by_column)
+	clear(&stmt.wide_by_column)
 	stmt_clear_value_cache(stmt)
 }
 
@@ -357,10 +366,13 @@ stmt_clear_text_cache :: proc(stmt: ^Statement) {
 column_text :: proc(stmt: ^Statement, index: int) -> (text: cstring, is_null: bool) {
 	value, ok := engine.embed_column_value(stmt.stmt, index)
 	if !ok || value.kind == .Null do return nil, true
+	if index < len(stmt.text_by_column) && stmt.text_by_column[index] != nil do return stmt.text_by_column[index], false
 	rendered := engine.sqlite_value_text(value, context.allocator)
 	defer delete(rendered)
 	clone := strings.clone_to_cstring(rendered, context.allocator)
 	append(&stmt.text_cache, clone)
+	if index >= len(stmt.text_by_column) do resize(&stmt.text_by_column, index + 1)
+	stmt.text_by_column[index] = clone
 	return clone, false
 }
 
@@ -650,6 +662,8 @@ sqlite3_open :: proc "c" (filename: cstring, ppDb: ^rawptr) -> c.int {
 // only when it is an engine database.
 @(private)
 open_database :: proc(filename: cstring, ppDb: ^rawptr, open_flags: c.int) -> c.int {
+	// SQLite's open initializes the library.
+	library_mark_started(true)
 	if ppDb == nil do return SQLITE_MISUSE
 	if filename == nil {
 		ppDb^ = nil
@@ -1250,6 +1264,8 @@ sqlite3_finalize :: proc "c" (handle: rawptr) -> c.int {
 	engine.handle_forget(handle)
 	stmt_clear_text_cache(stmt)
 	delete(stmt.text_cache)
+	delete(stmt.text_by_column)
+	delete(stmt.wide_by_column)
 	for name in stmt.column_names do delete(name)
 	delete(stmt.column_names)
 	delete(stmt.wide_cache)
@@ -1659,12 +1675,14 @@ sqlite3_libversion :: proc "c" () -> cstring {
 @(export)
 sqlite3_initialize :: proc "c" () -> c.int {
 	context = engine.oom_context()
+	library_mark_started(true)
 	return SQLITE_OK
 }
 
 @(export)
 sqlite3_shutdown :: proc "c" () -> c.int {
 	context = engine.oom_context()
+	library_mark_started(false)
 	return SQLITE_OK
 }
 

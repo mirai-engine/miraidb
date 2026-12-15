@@ -248,10 +248,13 @@ sqlite3_bind_text64 :: proc "c" (handle: rawptr, index: c.int, data: cstring, n:
 column_text16 :: proc(stmt: ^Statement, index: int) -> []u16 {
 	value, ok := engine.embed_column_value(stmt.stmt, index)
 	if !ok || value.kind == .Null do return nil
+	if index < len(stmt.wide_by_column) && stmt.wide_by_column[index] != nil do return stmt.wide_by_column[index]
 	rendered := engine.sqlite_value_text(value, context.allocator)
 	defer delete(rendered)
 	units := utf16_encode(rendered, NATIVE_BIG_ENDIAN)
 	append(&stmt.wide_cache, units)
+	if index >= len(stmt.wide_by_column) do resize(&stmt.wide_by_column, index + 1)
+	stmt.wide_by_column[index] = units
 	return units
 }
 

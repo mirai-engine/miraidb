@@ -15,6 +15,7 @@ import "core:crypto"
 import "core:os"
 import "core:path/filepath"
 import "core:strings"
+import "core:sync"
 import "core:time"
 
 import engine "../engine"
@@ -96,13 +97,44 @@ sqlite3_result_str :: proc "c" (handle: rawptr, s: ^Sqlite_Str, own: c.int) {
 
 // --- Library and connection status ------------------------------------------
 
+// library_started is SQLite's "initialized": sqlite3_initialize and the first
+// open set it, sqlite3_shutdown clears it. sqlite3_config only takes options
+// before it, as in SQLite, where a call afterwards is SQLITE_MISUSE (FAC-20).
+library_started: bool
+
+@(private)
+library_mark_started :: proc "contextless" (started: bool) {
+	sync.atomic_store(&library_started, started)
+}
+
+// log_callback and log_arg are what SQLITE_CONFIG_LOG installed, which
+// sqlite3_log calls.
+Log_Callback :: #type proc "c" (arg: rawptr, code: c.int, message: cstring)
+log_callback: Log_Callback
+log_arg: rawptr
+
+SQLITE_CONFIG_LOG :: 16
+SQLITE_CONFIG_PCACHE_HDRSZ :: 24
+
 // sqlite3_config takes the global options a program sets before the library
-// starts. The engine has no page cache, lookaside or allocator to configure,
-// so each known option is accepted and has nothing to change; one it does not
-// know is SQLITE_ERROR, as in SQLite.
+// starts. The engine has no page cache, lookaside or allocator to configure, so
+// a known option is accepted with nothing to change, except SQLITE_CONFIG_LOG,
+// whose callback sqlite3_log calls; one it does not know is SQLITE_ERROR, and
+// once the library started any but the log and the page-cache header size is
+// SQLITE_MISUSE, as in SQLite. The variable
+// arguments are C's: only the log's two pointers are read.
 @(export)
-sqlite3_config :: proc "c" (op: c.int, #c_vararg args: ..any) -> c.int {
+sqlite3_config :: proc "c" (op: c.int, #c_vararg args: ..rawptr) -> c.int {
+	// The log and the page-cache header size may be set at any time.
+	if sync.atomic_load(&library_started) && op != SQLITE_CONFIG_LOG && op != SQLITE_CONFIG_PCACHE_HDRSZ do return SQLITE_MISUSE
 	switch op {
+	case SQLITE_CONFIG_LOG:
+		list: intrinsics.c_va_list
+		intrinsics.c_va_start(&list, ..args)
+		log_callback = (Log_Callback)(intrinsics.c_va_arg(&list, rawptr))
+		log_arg = intrinsics.c_va_arg(&list, rawptr)
+		intrinsics.c_va_end(&list)
+		return SQLITE_OK
 	case 1 ..= 30, 1000:
 		return SQLITE_OK
 	}
@@ -288,6 +320,11 @@ vfs_default := Sqlite_Vfs {
 @(private)
 vfs_list: ^Sqlite_Vfs = &vfs_default
 
+// vfs_mutex guards the list: SQLite registers and finds a VFS under its master
+// mutex, so two threads may do it at once (FAC-19).
+@(private)
+vfs_mutex: sync.Mutex
+
 @(private)
 vfs_open :: proc "c" (vfs: ^Sqlite_Vfs, name: cstring, file: rawptr, flags: c.int, out_flags: ^c.int) -> c.int {
 	return SQLITE_CANTOPEN
@@ -378,6 +415,8 @@ vfs_get_last_error :: proc "c" (vfs: ^Sqlite_Vfs, n: c.int, out: [^]u8) -> c.int
 @(export)
 sqlite3_vfs_find :: proc "c" (name: cstring) -> ^Sqlite_Vfs {
 	context = engine.oom_context()
+	sync.mutex_lock(&vfs_mutex)
+	defer sync.mutex_unlock(&vfs_mutex)
 	if name == nil do return vfs_list
 	for vfs := vfs_list; vfs != nil; vfs = vfs.next {
 		if vfs.name != nil && string(vfs.name) == string(name) do return vfs
@@ -405,6 +444,8 @@ vfs_unlink :: proc "contextless" (target: ^Sqlite_Vfs) {
 @(export)
 sqlite3_vfs_register :: proc "c" (vfs: ^Sqlite_Vfs, make_default: c.int) -> c.int {
 	if vfs == nil do return SQLITE_MISUSE
+	sync.mutex_lock(&vfs_mutex)
+	defer sync.mutex_unlock(&vfs_mutex)
 	vfs_unlink(vfs)
 	if make_default != 0 || vfs_list == nil {
 		vfs.next = vfs_list
@@ -418,6 +459,8 @@ sqlite3_vfs_register :: proc "c" (vfs: ^Sqlite_Vfs, make_default: c.int) -> c.in
 
 @(export)
 sqlite3_vfs_unregister :: proc "c" (vfs: ^Sqlite_Vfs) -> c.int {
+	sync.mutex_lock(&vfs_mutex)
+	defer sync.mutex_unlock(&vfs_mutex)
 	vfs_unlink(vfs)
 	return SQLITE_OK
 }
