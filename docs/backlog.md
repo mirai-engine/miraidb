@@ -51,7 +51,7 @@ Rules for this file:
 | D24 | closed: `scripts/mirror_fuzz.py` passes 20 seeds of 400 statements against SQLite, a CI gate | — | — |
 | D34 | the threaded suite is green on Linux and Windows, and runs under AddressSanitizer on Windows in CI (`scripts/asan_suite.py`); the Linux CI machine's musl has no sanitizer runtime | the sanitized suite on a glibc Linux | S |
 | D36 | closed: the planner reads a partial index the query implies and an expression index for an equality with its expression; `test_partial_and_expression_indexes_answer_as_sqlite`, `scripts/plan_check.py` | — | — |
-| D37 | `multiwrite01` is 1.5–1.7× SQLite (speed only, traced for a later audit): a writer holds the lock ~9 ms where SQLite holds it ~3 | cheaper leaf repacking, schema changes the mirror patches, time it in CI | M |
+| D37 | `multiwrite01` is ~1.3× SQLite (speed only): the schema changes still re-encode the file, and a connection catches up by reading it whole | schema changes the mirror patches, a catch-up by pages, time it in CI | M |
 | S8 | the `sqlite3_*` facade exports 265 of the 307 functions SQLite's `sqlite.h.in` declares | the other 42: statements, WAL and snapshots, legacy and platform calls | M |
 | D39 | PostgreSQL's surface is not measured in CI; its catalog is `pg_tables` only | a probe gate, the catalog drivers and ORMs read, PostgreSQL's `GRANT` and `CREATE POLICY` | L |
 | D40 | a transaction holds the store's write lock until it commits | two writers that stage at once and conflict only at commit | L |
@@ -682,9 +682,27 @@ of which one is an expression; each still scans as before.
 
 ## D37 — Catching up with a shared file
 
-**Now.** `mptest`'s `multiwrite01` (five processes, one file) takes 3.8–4.5 s
-on Windows against SQLite's 2.4–2.8 (1.5–1.7×; it was 4.6–5.3 s, 1.8–2.0×).
-A trace of every lock each process took (2026-11-26) explained the stalls:
+**Now.** `mptest`'s `multiwrite01` (five processes, one file) takes 2.8–3.2 s
+on Windows against SQLite's 2.4–2.8 (1.28× by the median of seven interleaved
+runs, 2026-12-15; it was 4.2–5.6 s, ~1.9×, and before the trace below 4.6–5.3 s).
+Two things made a writer hold the lock far longer than SQLite's (DE-43):
+
+- *The clients synced every commit.* mptest turns `synchronous` off on every
+  connection before it installs its busy handler. The engine read the file
+  and took the write lock for that PRAGMA, so a client that opened while
+  another was committing failed it as BUSY, which mptest ignores, and every
+  commit of that client synced. A PRAGMA that only sets the connection
+  (`synchronous`, `busy_timeout`, `foreign_keys`, `temp_store`, `cache_size`)
+  now touches nothing of the file, as SQLite's
+  (`test_a_connection_setting_needs_no_lock_on_the_file`).
+- *A commit copied the file for every page it added.* The mirror's image of
+  the file grew by exactly one page each time a commit took a new one, so the
+  64-row UPDATE of each task copied a file of a few megabytes several hundred
+  times, up to 0.8 s under the write lock. The image now grows by half again
+  (`test_a_commit_that_adds_many_pages_does_not_copy_the_file_for_each`).
+
+A trace of every lock each process took (2026-11-26) explained the earlier
+stalls:
 
 - *Waiting, not working.* Reading, parsing and hashing the file came to
   ~60 ms a process; waiting for the write lock and for SHARED to ~1.8 s, most

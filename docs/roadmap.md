@@ -35,7 +35,7 @@ that way.
 
 | # | Item | What is left | Effort | Depends on |
 |---|---|---|---|---|
-| 32 | **D37 — catching up with a shared file** | Five processes on one file run `multiwrite01` in 1.5–1.7× SQLite's time: the stalls are traced and the locks held as SQLite holds them, mptest's own tables are patched. Speed only, left for a later audit: a writer still holds the lock ~9 ms (repacking leaves, schema changes re-encode the file) where SQLite holds it ~3. | M | — |
+| 32 | **D37 — catching up with a shared file** | Five processes on one file run `multiwrite01` in ~1.3× SQLite's time: the stalls are traced and the locks held as SQLite holds them, mptest's own tables are patched, a connection setting takes no lock and a commit no longer copies the file per page (DE-43). Speed only: the schema changes still re-encode the file, and a connection catches up by reading it whole. | M | — |
 | 33 | **S8 — the rest of the C API** | 265 of the 307 functions SQLite's `sqlite.h.in` declares are exported; 42 are left. | M | — |
 | 34 | **D39 — PostgreSQL's surface** | A probe gate for the dialect, the catalog drivers and ORMs read, PostgreSQL's spelling of grants and policies. | L | — |
 | 35 | **D40 — two writers** | A transaction holds the write lock until it commits; stage without it and conflict at commit. | L | — |

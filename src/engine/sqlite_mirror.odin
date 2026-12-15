@@ -104,6 +104,9 @@ Sqlite_Mirror :: struct {
 	alloc:         mem.Allocator,
 	path:          string,
 	image:         []u8, // the file as it will be once the staged pages land
+	// image_buffer is the allocation the image starts: it grows by half again
+	// (mirror_image_resize).
+	image_buffer:  []u8,
 	page_size:     int,
 	usable:        int,
 	page_count:    int,
@@ -188,7 +191,7 @@ mirror_destroy :: proc(m: ^Sqlite_Mirror) {
 		delete(row.sql, m.alloc)
 	}
 	delete(m.master)
-	delete(m.image, m.alloc)
+	delete(m.image_buffer, m.alloc)
 	delete(m.path, m.alloc)
 	free(m, m.alloc)
 }
@@ -309,12 +312,7 @@ mirror_alloc_page :: proc(m: ^Sqlite_Mirror) -> int {
 	}
 	m.page_count += 1
 	needed := m.page_count * m.page_size
-	if needed > len(m.image) {
-		grown := make([]u8, needed, m.alloc)
-		copy(grown, m.image)
-		delete(m.image, m.alloc)
-		m.image = grown
-	}
+	if needed > len(m.image) do mirror_image_resize(m, needed)
 	block := mirror_page(m, m.page_count)
 	for i in 0 ..< len(block) do block[i] = 0
 	return m.page_count
@@ -572,10 +570,7 @@ mirror_freelist_damaged :: proc(m: ^Sqlite_Mirror) -> bool {
 // header fields a commit writes back.
 @(private)
 mirror_take_image :: proc(m: ^Sqlite_Mirror, data: []u8) {
-	if len(m.image) != len(data) {
-		delete(m.image, m.alloc)
-		m.image = make([]u8, len(data), m.alloc)
-	}
+	mirror_image_resize(m, len(data))
 	copy(m.image, data)
 	header := mirror_page(m, 1)
 	// The header's page count holds when it is not zero and was written with
@@ -588,12 +583,27 @@ mirror_take_image :: proc(m: ^Sqlite_Mirror, data: []u8) {
 	m.freelist = int(sqlite_be32(header, 32))
 	m.freelist_free = int(sqlite_be32(header, 36))
 	m.change = sqlite_be32(header, 24)
-	if m.page_count * m.page_size > len(m.image) {
-		grown := make([]u8, m.page_count * m.page_size, m.alloc)
-		copy(grown, m.image)
-		delete(m.image, m.alloc)
-		m.image = grown
+	if m.page_count * m.page_size > len(m.image) do mirror_image_resize(m, m.page_count * m.page_size)
+}
+
+// mirror_image_resize makes the image `size` bytes long, keeping what it
+// holds; what it gains reads as zeros. Its allocation grows by half again
+// when it is outgrown: a commit hands out its new pages one at a time, and an
+// allocation of exactly the image's size copied the whole file for each of
+// them, most of a second for an UPDATE that grew a file of a few megabytes
+// (DE-43, mptest). A file read whole takes exactly its size.
+@(private)
+mirror_image_resize :: proc(m: ^Sqlite_Mirror, size: int) {
+	kept := min(len(m.image), size)
+	if size > len(m.image_buffer) {
+		grown := make([]u8, max(size, len(m.image_buffer) + len(m.image_buffer) / 2), m.alloc)
+		copy(grown, m.image[:kept])
+		delete(m.image_buffer, m.alloc)
+		m.image_buffer = grown
+	} else {
+		for i in kept ..< size do m.image_buffer[i] = 0
 	}
+	m.image = m.image_buffer[:size]
 }
 
 // mirror_table_entry reads one table's place in the file: the rowid of each of

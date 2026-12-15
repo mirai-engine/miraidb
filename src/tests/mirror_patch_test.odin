@@ -3,6 +3,7 @@ package tests
 import "core:fmt"
 import "core:os"
 import "core:testing"
+import "core:time"
 
 import db "../engine"
 
@@ -399,6 +400,32 @@ test_a_table_tree_grows_and_shrinks_in_place :: proc(t: ^testing.T) {
 	if !testing.expectf(t, db.error_ok(again_err), "reopen: %s", again_err.message) do return
 	defer db.embed_close(again)
 	testing.expect_value(t, scalar(t, again.store, "SELECT count(*) || ':' || sum(id) FROM w").s, want)
+}
+
+// A commit that adds thousands of pages to the file takes them one at a time
+// from the end of the image, which grew by exactly one page for each: the
+// whole file was copied for every page, and a 64-row UPDATE of mptest's spent
+// most of a second on it under the write lock (DE-43). Here 3 000 pages
+// copied a file of up to 12 MB each time; the image now grows by half again.
+@(test)
+test_a_commit_that_adds_many_pages_does_not_copy_the_file_for_each :: proc(t: ^testing.T) {
+	path := "_test_mirror_many_pages.db"
+	defer remove_db_files(path)
+	if !mp_export(t, path, []string{"CREATE TABLE g (id INTEGER PRIMARY KEY, b BLOB)"}) do return
+	conn, open_err := db.embed_open(path, {persistent = true, create = false, durable = false})
+	if !testing.expectf(t, db.error_ok(open_err), "open: %s", open_err.message) do return
+	defer db.embed_close(conn)
+	mp_exec(t, conn, "PRAGMA synchronous=OFF")
+	started := time.tick_now()
+	mp_exec(t, conn, "WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 3000) INSERT INTO g (b) SELECT zeroblob(3000) FROM s")
+	took := time.tick_since(started)
+	testing.expectf(t, conn.store.mirror_full_writes == 0, "re-encoded: %s", conn.store.mirror_reason)
+	// Seven seconds before the image grew by half, under a second after; the
+	// sanitizer's build gets more room.
+	limit := 6 * time.Second when .Address in ODIN_SANITIZER_FLAGS else 3 * time.Second
+	testing.expectf(t, took < limit, "a commit of 3000 pages took %v", took)
+	mp_valid(t, path)
+	testing.expect_value(t, scalar(t, conn.store, "SELECT count(*) FROM g").i, i64(3000))
 }
 
 // A row whose payload spills onto overflow pages still keeps up to a page of it
