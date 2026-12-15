@@ -218,17 +218,34 @@ Column_Origin_C :: struct {
 // library is serialized (sqlite3_threadsafe() answers 1), so a connection is
 // used by one thread at a time, as in SQLite. A connection shared by threads
 // used to lose updates, spin, and crash on a file (AUDIT-14 C-2).
+//
+// The handle is pinned until then too (handle_pin): a close on another thread
+// waits for this call to end before it frees the connection (FAC-15).
 @(deferred_out = db_leave)
 db_of :: proc(handle: rawptr) -> ^Database {
-	db := db_of_unlocked(handle)
-	if db != nil do sqlite3_mutex_enter(&db.mutex)
+	if !engine.handle_pin(handle, .Sqlite_Connection) do return nil
+	db := cast(^Database)handle
+	// A handle from a failed open has no connection (FAC-2).
+	if db.conn == nil {
+		engine.handle_unpin(handle)
+		return nil
+	}
+	if handle_gap != nil do handle_gap(handle)
+	sqlite3_mutex_enter(&db.mutex)
 	return db
 }
 
 @(private)
 db_leave :: proc(db: ^Database) {
-	if db != nil do sqlite3_mutex_leave(&db.mutex)
+	if db == nil do return
+	sqlite3_mutex_leave(&db.mutex)
+	engine.handle_unpin(rawptr(db))
 }
+
+// handle_gap runs between a call's pin and its mutex, where a close on another
+// thread used to free the connection under it: a test holds a call there to
+// show that the close waits (tests/facade_close_race_test.odin).
+handle_gap: proc(handle: rawptr)
 
 // db_of_unlocked is db_of without the mutex: for sqlite3_interrupt, which
 // another thread calls while a statement runs, and for the calls that free the
@@ -255,8 +272,9 @@ db_of_handle :: proc(handle: rawptr) -> ^Database {
 // failed open's handle answers too.
 @(deferred_out = db_leave)
 db_of_errors :: proc(handle: rawptr) -> ^Database {
-	db := db_of_handle(handle)
-	if db != nil do sqlite3_mutex_enter(&db.mutex)
+	if !engine.handle_pin(handle, .Sqlite_Connection) do return nil
+	db := cast(^Database)handle
+	sqlite3_mutex_enter(&db.mutex)
 	return db
 }
 
@@ -264,14 +282,18 @@ db_of_errors :: proc(handle: rawptr) -> ^Database {
 // the calling scope ends, as db_of does.
 @(deferred_out = stmt_leave)
 stmt_of :: proc(handle: rawptr) -> ^Statement {
-	stmt := stmt_of_unlocked(handle)
-	if stmt != nil && stmt.db != nil do sqlite3_mutex_enter(&stmt.db.mutex)
+	if !engine.handle_pin(handle, .Sqlite_Statement) do return nil
+	stmt := cast(^Statement)handle
+	if handle_gap != nil do handle_gap(handle)
+	if stmt.db != nil do sqlite3_mutex_enter(&stmt.db.mutex)
 	return stmt
 }
 
 @(private)
 stmt_leave :: proc(stmt: ^Statement) {
-	if stmt != nil && stmt.db != nil do sqlite3_mutex_leave(&stmt.db.mutex)
+	if stmt == nil do return
+	if stmt.db != nil do sqlite3_mutex_leave(&stmt.db.mutex)
+	engine.handle_unpin(rawptr(stmt))
 }
 
 @(private)
@@ -743,17 +765,22 @@ sqlite3_open_v2 :: proc "c" (filename: cstring, ppDb: ^rawptr, flags: c.int, vfs
 sqlite3_close :: proc "c" (handle: rawptr) -> c.int {
 	context = engine.oom_context()
 	// The mutex lives in what this frees: it is taken here and let go before
-	// the free, not by db_of's deferred release.
-	db := db_of_handle(handle)
-	if db == nil do return SQLITE_OK
+	// the free, not by db_of's deferred release. The handle is pinned, and
+	// retired before the free: a call another thread is making with it ends
+	// first (FAC-15).
+	if !engine.handle_pin(handle, .Sqlite_Connection) do return SQLITE_OK
+	db := cast(^Database)handle
 	sqlite3_mutex_enter(&db.mutex)
-	locked := true
+	locked, pinned := true, true
 	defer if locked do sqlite3_mutex_leave(&db.mutex)
+	defer if pinned do engine.handle_unpin(handle)
 	// A handle from a failed open holds only its error.
 	if db.conn == nil {
 		locked = false
 		sqlite3_mutex_leave(&db.mutex)
-		engine.handle_forget(rawptr(db))
+		if !engine.handle_retire(handle, .Sqlite_Connection) do return SQLITE_OK
+		pinned = false
+		engine.handle_unpin(handle)
 		delete(db.statements)
 		filename_free(db.filename)
 		delete(db.last_error)
@@ -764,6 +791,19 @@ sqlite3_close :: proc "c" (handle: rawptr) -> c.int {
 	// nothing: the caller finalizes and closes again (F6). Freeing them here, as
 	// this used to, told a caller that checked for BUSY that everything was gone.
 	if db_in_use(db) {
+		set_error(db, "unable to close due to unfinalized statements or unfinished backups")
+		return SQLITE_BUSY
+	}
+	// No new call gets the handle from here; the ones already in it end
+	// (without the mutex, which they wait for) before anything is freed.
+	locked = false
+	sqlite3_mutex_leave(&db.mutex)
+	if !engine.handle_retire(handle, .Sqlite_Connection) do return SQLITE_OK
+	sqlite3_mutex_enter(&db.mutex)
+	locked = true
+	// One of those calls may have prepared a statement: the connection stays.
+	if db_in_use(db) {
+		engine.handle_register(handle, .Sqlite_Connection)
 		set_error(db, "unable to close due to unfinalized statements or unfinished backups")
 		return SQLITE_BUSY
 	}
@@ -778,7 +818,6 @@ sqlite3_close :: proc "c" (handle: rawptr) -> c.int {
 	}
 	delete(db.statements)
 	delete(keys)
-	engine.handle_forget(rawptr(db))
 	trace_close(db)
 	functions_close(db)
 	collations_close(db)
@@ -796,6 +835,8 @@ sqlite3_close :: proc "c" (handle: rawptr) -> c.int {
 	delete(db.preupdate_boxes)
 	locked = false
 	sqlite3_mutex_leave(&db.mutex)
+	pinned = false
+	engine.handle_unpin(handle)
 	free(db)
 	return SQLITE_OK
 }
@@ -806,15 +847,17 @@ sqlite3_close :: proc "c" (handle: rawptr) -> c.int {
 @(export)
 sqlite3_close_v2 :: proc "c" (handle: rawptr) -> c.int {
 	context = engine.oom_context()
-	db := db_of_handle(handle)
-	if db == nil do return SQLITE_OK
+	if !engine.handle_pin(handle, .Sqlite_Connection) do return SQLITE_OK
+	db := cast(^Database)handle
 	sqlite3_mutex_enter(&db.mutex)
 	if db_in_use(db) {
 		db.zombie = true
 		sqlite3_mutex_leave(&db.mutex)
+		engine.handle_unpin(handle)
 		return SQLITE_OK
 	}
 	sqlite3_mutex_leave(&db.mutex)
+	engine.handle_unpin(handle)
 	return sqlite3_close(handle)
 }
 
@@ -875,9 +918,12 @@ sqlite3_extended_errcode :: proc "c" (handle: rawptr) -> c.int {
 @(export)
 sqlite3_interrupt :: proc "c" (handle: rawptr) {
 	context = engine.oom_context()
-	// Without the mutex: the statement to stop holds it.
-	db := db_of_unlocked(handle)
-	if db == nil do return
+	// Without the mutex: the statement to stop holds it. Pinned, so a close
+	// does not free the connection under it.
+	if !engine.handle_pin(handle, .Sqlite_Connection) do return
+	defer engine.handle_unpin(handle)
+	db := cast(^Database)handle
+	if db.conn == nil do return
 	engine.session_cancel(&db.conn.session)
 }
 
@@ -1243,9 +1289,15 @@ sqlite3_finalize :: proc "c" (handle: rawptr) -> c.int {
 	// the NULL statement its last, empty, prepare gave.
 	if handle == nil do return SQLITE_OK
 	// The statement is freed here: its connection's mutex is taken by hand and
-	// let go before the free.
-	stmt := stmt_of_unlocked(handle)
-	if stmt == nil do return SQLITE_MISUSE
+	// let go before the free. It is retired first, so a call another thread is
+	// making with it ends before (FAC-15), and a second finalize finds it gone.
+	if !engine.handle_pin(handle, .Sqlite_Statement) do return SQLITE_MISUSE
+	if !engine.handle_retire(handle, .Sqlite_Statement) {
+		engine.handle_unpin(handle)
+		return SQLITE_MISUSE
+	}
+	engine.handle_unpin(handle)
+	stmt := cast(^Statement)handle
 	owner := stmt.db
 	if owner != nil do sqlite3_mutex_enter(&owner.mutex)
 	// A step that failed and was not reset: finalize answers its code, as

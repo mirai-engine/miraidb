@@ -36,6 +36,60 @@ Handle_Kind :: enum u8 {
 @(private)
 live_handles: map[rawptr]Handle_Kind
 
+// handle_pins counts the calls that are using a handle right now. A call pins
+// the handle while it checks that it is live, so the check and the use are one
+// step: a close on another thread retires the handle (no new call gets in) and
+// waits for the pins to go before it frees what the handle points at. Without
+// them a call that found the handle live could reach its memory after another
+// thread freed it (AUDIT-16 FAC-15). handles_released wakes the waiter.
+@(private)
+handle_pins: map[rawptr]int
+@(private)
+handles_released: sync.Cond
+
+// handle_pin is handle_is_live that also holds the handle for the caller, who
+// lets go with handle_unpin.
+handle_pin :: proc(handle: rawptr, kind := Handle_Kind.Any) -> bool {
+	if handle == nil do return false
+	sync.lock(&handles_mutex)
+	defer sync.unlock(&handles_mutex)
+	if live_handles == nil do return false
+	stored, found := live_handles[handle]
+	if !found || (kind != .Any && stored != kind) do return false
+	if handle_pins == nil do handle_pins = make(map[rawptr]int, runtime.heap_allocator())
+	handle_pins[handle] += 1
+	return true
+}
+
+handle_unpin :: proc(handle: rawptr) {
+	if handle == nil do return
+	sync.lock(&handles_mutex)
+	defer sync.unlock(&handles_mutex)
+	if handle_pins == nil do return
+	count := handle_pins[handle] - 1
+	if count <= 0 {
+		delete_key(&handle_pins, handle)
+	} else {
+		handle_pins[handle] = count
+	}
+	sync.cond_broadcast(&handles_released)
+}
+
+// handle_retire forgets a live handle, so no new call gets in, and waits until
+// no call but the caller's own `own` pins uses it. It answers false for a
+// handle that is not live, or not of that kind.
+handle_retire :: proc(handle: rawptr, kind := Handle_Kind.Any, own := 1) -> bool {
+	if handle == nil do return false
+	sync.lock(&handles_mutex)
+	defer sync.unlock(&handles_mutex)
+	if live_handles == nil do return false
+	stored, was := live_handles[handle]
+	if !was || (kind != .Any && stored != kind) do return false
+	delete_key(&live_handles, handle)
+	for handle_pins != nil && handle_pins[handle] > own do sync.cond_wait(&handles_released, &handles_mutex)
+	return true
+}
+
 handle_register :: proc(handle: rawptr, kind := Handle_Kind.Any) {
 	if handle == nil do return
 	sync.lock(&handles_mutex)
