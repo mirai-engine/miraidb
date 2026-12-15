@@ -854,8 +854,25 @@ packet) a connection keeps PostgreSQL's session rules:
   portal only to execute it, so this costs nothing in practice.
   `DEALLOCATE` and `DISCARD ALL` are answered by the session.
 
-`psql` and psycopg 3 (text and binary results, server-side parameters, prepared
-statements, transactions, `executemany`) are exercised against the server.
+- A parameter is read as the type the client declared for it, in text or in
+  binary (timestamps, dates, times, numerics, JSON, UUIDs, arrays); one the
+  client left untyped is text unless it is a number, so `'null'` and `'true'`
+  stay text. A parameter that does not read as its type answers `22P02` and the
+  connection goes on.
+- A result column that names a table column announces its declared type where
+  the engine keeps it as text or a number: `date`, `time`, `json`, `jsonb` and
+  `numeric` arrive as a date, a time, a document and a decimal, not a string.
+- `COPY ... FROM STDIN` and `TO STDOUT` work from a simple Query and from an
+  `Execute` (libpq sends the latter), one `CopyData` per row, and `COPY
+  (SELECT ...) TO` copies a query's rows.
+
+`scripts/pg_drivers.py` (a CI gate) runs psycopg 3 and SQLAlchemy 2 against
+the server: parameters of every common type both ways, `= ANY(%s)`, COPY,
+prepared statements and transactions; then `create_all` and SQLAlchemy's
+reflection (tables, columns, keys, indexes, unique constraints, enums), a
+graph of objects with relationships, an update, a unique violation, a
+savepoint, a cascade and `drop_all`. Each check holds against PostgreSQL 18
+too (`--reference`).
 
 ## PRAGMAs
 

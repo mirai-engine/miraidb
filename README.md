@@ -251,8 +251,9 @@ module ABI v1/v2 for out-of-process extensions.
 
 **Network.** `miraidb-server` over HTTP (`/call`, `/query`, `/subscribe`,
 `/unsubscribe`, `/wire`, `/health`, `/metrics`, `/schema`), WebSocket binary frames and the
-PostgreSQL wire protocol (`psql` and psycopg 3 work against it: transactions
-across messages, pipelined extended queries, command tags, SQLSTATE codes);
+PostgreSQL wire protocol (`psql`, psycopg 3 and SQLAlchemy 2 work against it,
+a CI gate runs both: transactions across messages, pipelined extended queries,
+typed parameters and results, COPY, command tags, SQLSTATE codes);
 HMAC-hashed session tokens, HS256 JWTs, per-connection
 identity, connection limits, byte accounting, a bounded outbox, deflate
 compression and per-call work budgets.

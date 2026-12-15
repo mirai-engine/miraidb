@@ -818,11 +818,21 @@ send; it still misses domains, functions and `DO`, schemas, partitions, some
 JSON operators and exact decimals (3.3).
 Grants and policies have the engine's own spelling.
 
+A real driver and a real ORM run in CI (`scripts/pg_drivers.py`, 54 checks,
+each holding against PostgreSQL 18 with `--reference`): psycopg 3 with its
+parameters in text and binary, `= ANY(%s)`, COPY through libpq and prepared
+statements; SQLAlchemy 2's `create_all`, its reflection of a schema through
+the catalog (which needed `unnest` and `generate_subscripts` in the select
+list, `bool_and`, `CAST(x AS REGCLASS)`, three-part column names, `to_regtype`
+and a table's `UNIQUE (a)` as a constraint), relationships, savepoints and
+`drop_all`. While a transaction is open the connection still holds the writer
+(D40): a session left open blocks the other writers.
+
 **Done when.** `scripts/pg_gaps.py --check` runs the probes in CI against a
 counted figure written in the docs, as `scripts/sqlite_gaps.py` does; `pg_type`,
 `pg_class`, `pg_attribute`, `pg_namespace`, `pg_index` and the
 `information_schema` tables answer what psycopg and SQLAlchemy's reflection
-read, with a gate that reflects a schema through them; `GRANT`, `REVOKE` and
+read, with a gate that reflects a schema through them (done: `pg_drivers.py`); `GRANT`, `REVOKE` and
 `CREATE POLICY` parse as PostgreSQL writes them onto the grants and policies the
 engine has; a cancel request stops the running statement.
 

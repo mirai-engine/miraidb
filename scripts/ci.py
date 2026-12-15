@@ -102,6 +102,16 @@ def tail(text: str, lines: int = 6) -> str:
     return "\n".join(text.splitlines()[-lines:])
 
 
+def windows_python_has(python: str, *modules: str) -> bool:
+    """Whether that Python imports every module: an installed package a gate
+    needs, which a machine may not have."""
+    code = "import " + ", ".join(modules)
+    try:
+        return subprocess.run([python, "-c", code], capture_output=True, timeout=60).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def build_gates(args: argparse.Namespace) -> list[Gate]:
     """The gates, in the order they run. `--list` prints them; docs_check.py counts them."""
     odin_env = {"ODIN": args.odin}
@@ -287,6 +297,16 @@ def build_gates(args: argparse.Namespace) -> list[Gate]:
             gates.append(
                 Gate("PostgreSQL surface", [args.windows_python, "scripts/pg_gaps.py", "--check"])
             )
+            # A real driver and a real ORM: psycopg and SQLAlchemy run a
+            # program each against the server. They are installed packages,
+            # not part of Python: where they are missing the gate is skipped,
+            # and the log says so.
+            if args.list or windows_python_has(args.windows_python, "psycopg", "sqlalchemy"):
+                gates.append(
+                    Gate("psycopg and SQLAlchemy", [args.windows_python, "scripts/pg_drivers.py"])
+                )
+            else:
+                print("ci: psycopg or SQLAlchemy is not installed for the Windows Python; skipping the driver gate")
         else:
             print(f"ci: no Windows Python at {args.windows_python}; skipping the DLL smokes")
     if args.list or (args.linux_odin and sys.platform.startswith("linux")):
