@@ -402,6 +402,15 @@ Table_Schema :: struct {
 	// event marks an append-only table: rows can be inserted and read but not
 	// updated, deleted or truncated.
 	event:                bool,
+	// table_id is the table's number in its store, dense and never reused
+	// while the process runs: the store gives it when the table is created
+	// (store_apply) and a copy, an ALTER and a rename keep it. PostgreSQL's
+	// catalog derives the table's oid from it (pg_catalog.odin). 0 is a table
+	// no store holds yet. Never written to a file: a reopen numbers the
+	// tables again, in the order it creates them. It sits in the padding
+	// after the two flags, so a schema (and the Tx that holds one) does not
+	// grow.
+	table_id:             u32,
 	// primary_key lists the column positions, in key order. It may be empty.
 	primary_key:          []int,
 	auto_increment_column: int,

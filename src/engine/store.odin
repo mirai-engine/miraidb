@@ -1579,6 +1579,7 @@ store_open_trusted :: proc(store: ^Store) -> (ok: bool, err: Error) {
 	for table in opened {
 		store.tables[table.schema.name] = table
 		store.next_table_id += 1
+		table.schema.table_id = store.next_table_id
 		store.has_paged = true
 	}
 	store.commit_seq = last
@@ -1820,6 +1821,7 @@ store_apply :: proc(store: ^Store, op: Store_Op, cache: ^Apply_Cache = nil, old:
 		// valid as long as the table exists.
 		store.tables[table.schema.name] = table
 		store.next_table_id += 1
+		table.schema.table_id = store.next_table_id
 		return ERROR_NONE
 	case .Alter_Table:
 		existing, exists := store.tables[op.name]
@@ -1856,6 +1858,7 @@ store_apply :: proc(store: ^Store, op: Store_Op, cache: ^Apply_Cache = nil, old:
 		}
 		replacement.next_row_id = existing.next_row_id
 		replacement.next_sequence = existing.next_sequence
+		replacement.schema.table_id = existing.schema.table_id
 		map_erase(&store.tables, op.name)
 		table_release(existing)
 		store.tables[replacement.schema.name] = replacement
