@@ -128,10 +128,29 @@ Frame_Unit :: enum u8 {
 // from the partition start to the last peer of the row, which is `RANGE UNBOUNDED
 // PRECEDING AND CURRENT ROW`.
 Window_Frame :: struct {
-	has:   bool,
-	unit:  Frame_Unit,
-	start: Frame_Bound,
-	end:   Frame_Bound,
+	has:     bool,
+	unit:    Frame_Unit,
+	// exclude sits beside the other byte fields, in what they pad: an Expr is
+	// as large as its largest kind, which a window is.
+	exclude: Frame_Exclude,
+	start:   Frame_Bound,
+	end:     Frame_Bound,
+}
+
+// Frame_Exclude is a frame's EXCLUDE: which rows around the current one leave
+// its frame. CURRENT ROW takes the row out, GROUP the row and its peers, TIES
+// its peers but not the row.
+Frame_Exclude :: enum u8 {
+	No_Others,
+	Current_Row,
+	Group,
+	Ties,
+}
+
+// Select_Ctes are the CTEs a subquery's own WITH names.
+Select_Ctes :: struct {
+	ctes:      []Cte,
+	recursive: bool,
 }
 
 Window_Expr :: struct {
@@ -359,9 +378,17 @@ Join_Clause :: struct {
 	// natural is NATURAL JOIN: USING over the column names both sides have,
 	// which are known once the tables are (natural_joins_resolve).
 	natural: bool,
+	// span is how many of the joins after a LEFT JOIN belong to its group,
+	// `LEFT JOIN (b JOIN c ON y) ON x`: the group joins as one inner join, and
+	// a row of the left side it gives nothing has every table of it NULL.
+	span: int,
 }
 
 Select_Stmt :: struct {
+	// inner_ctes are the CTEs of a subquery written with its own WITH, `FROM
+	// (WITH c AS (...) SELECT ... FROM c)`: the select materializes them, for
+	// itself alone, before it runs. A statement's own WITH is With_Stmt's.
+	inner_ctes:  ^Select_Ctes,
 	is_distinct: bool,
 	// distinct_on is PostgreSQL's DISTINCT ON (exprs): the first row of each
 	// group of rows those expressions agree on, in the ORDER BY's order.
@@ -408,15 +435,11 @@ Insert_Stmt :: struct {
 	table:     string,
 	columns:   []string,
 	rows:      [][]^Expr,
-	// default_values is INSERT ... DEFAULT VALUES: one row, every column its
-	// default.
-	default_values: bool,
 	// INSERT ... SELECT: the source query, when has_select is set.
 	select_stmt: Select_Stmt,
-	has_select:  bool,
 	returning: ^Returning,
-	// UPSERT: DO NOTHING, or DO UPDATE SET over the conflicting row.
-	conflict_do_nothing: bool,
+	// UPSERT: DO NOTHING, or DO UPDATE SET over the conflicting row
+	// (conflict_do_nothing, with the other flags below).
 	conflict_assignments: []Assignment,
 	// conflict_where is DO UPDATE ... WHERE: a conflicting row it is not true
 	// for is left as it is, and the proposed one is not inserted.
@@ -424,6 +447,21 @@ Insert_Stmt :: struct {
 	// conflict_target is ON CONFLICT (columns): the unique key whose collision
 	// the clause answers; empty for any key.
 	conflict_target: []string,
+	// conflict_more are the ON CONFLICT clauses after the first, tried in
+	// order: the first whose target the row collides on answers it. Only the
+	// last may name no target.
+	conflict_more: []Upsert_Clause,
+	// ctes are the common table expressions of `WITH ... INSERT|UPDATE|DELETE`
+	// (and of `INSERT INTO t WITH ... SELECT`), materialized before the write.
+	ctes:           []Cte,
+	// The flags sit together: a statement is copied by value through every
+	// level of a trigger chain, and a flag alone pads to eight bytes.
+	// default_values is INSERT ... DEFAULT VALUES: one row, every column its
+	// default.
+	default_values: bool,
+	has_select:     bool,
+	conflict_do_nothing: bool,
+	ctes_recursive: bool,
 	// INSERT OR REPLACE: the rows the new one collides with are deleted first.
 	conflict_replace: bool,
 	// INSERT OR IGNORE skips a row that breaks a UNIQUE, PRIMARY KEY, NOT NULL or
@@ -436,10 +474,15 @@ Insert_Stmt :: struct {
 	// conflict_explicit says the statement named its resolution (OR ...,
 	// REPLACE INTO); without one, a constraint's ON CONFLICT decides.
 	conflict_explicit: bool,
-	// ctes are the common table expressions of `WITH ... INSERT|UPDATE|DELETE`
-	// (and of `INSERT INTO t WITH ... SELECT`), materialized before the write.
-	ctes:           []Cte,
-	ctes_recursive: bool,
+}
+
+// Upsert_Clause is one ON CONFLICT clause of an INSERT: what the first one
+// keeps in Insert_Stmt's conflict_* fields.
+Upsert_Clause :: struct {
+	target:      []string,
+	do_nothing:  bool,
+	assignments: []Assignment,
+	condition:   ^Expr,
 }
 
 // Returning lists the rows a mutation reports back: every column with `*`, or

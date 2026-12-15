@@ -496,8 +496,9 @@ is `NULL`, and `DISTINCT` keeps one of each.
   per argument (1 when the set left it out), and a plain expression beside a
   construct multiplies the sets, so `GROUP BY x, ROLLUP(y)` groups by (x, y) and
   (x).
-- `LIMIT`/`OFFSET` take constant non-negative integers (SQLite reads `LIMIT -1` as
-  "no limit"; this engine refuses it).
+- `LIMIT`/`OFFSET` take integers. A negative `LIMIT` is no limit and a negative
+  `OFFSET` is 0, as SQLite reads them; over the PostgreSQL wire both are refused,
+  as PostgreSQL refuses them.
 - Text positions are characters, not bytes: `length('héllo')` is 5,
   `instr('héllo', 'llo')` is 3 and `substr('héllo', 2, 2)` is `él`.
   A text value is still a byte string, so `octet_length('héllo')` is 6 and

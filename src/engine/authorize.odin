@@ -582,6 +582,17 @@ auth_view :: proc(walk: ^Auth_Walk, ref: ^Table_Ref, sql: string) -> Auth_Source
 @(private)
 auth_select :: proc(walk: ^Auth_Walk, select: ^Select_Stmt, names: ^[dynamic]string = nil) -> bool {
 	if walk.err.kind != .None do return false
+	if inner := select.inner_ctes; inner != nil {
+		base := auth_push_ctes(walk, inner.ctes)
+		defer resize(&walk.ctes, base)
+		plain := select^
+		plain.inner_ctes = nil
+		complete := auth_select(walk, &plain, names)
+		inner_ctes := select.inner_ctes
+		select^ = plain
+		select.inner_ctes = inner_ctes
+		return complete
+	}
 	auth_action(walk, {action = .Select})
 	scope := Auth_Scope{sources = make([dynamic]Auth_Source, 0, 2, context.temp_allocator)}
 	if len(select.from.name) > 0 || select.from.subquery != nil do auth_ref(walk, &scope, &select.from, nil)

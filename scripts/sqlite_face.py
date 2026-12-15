@@ -249,6 +249,41 @@ BLOCKS: list[list[str]] = [
         "SELECT id, seq, \"table\", \"from\", \"to\", on_update, on_delete, \"match\" FROM pragma_foreign_key_list('kid') ORDER BY id",
         "SELECT sql FROM sqlite_master WHERE name = 'kid'",
     ],
+    # The rest of DE-80: several ON CONFLICT clauses, tried in order; EXCLUDE
+    # in a window frame; a negative LIMIT or OFFSET; WITH inside a subquery;
+    # a group of joins after a LEFT JOIN.
+    [
+        "CREATE TABLE mu(a INTEGER PRIMARY KEY, b TEXT UNIQUE, n INT)",
+        "INSERT INTO mu VALUES (1, 'x', 0), (2, 'y', 0)",
+        "INSERT INTO mu VALUES (1, 'z', 5), (3, 'y', 7), (4, 'w', 9) ON CONFLICT(a) DO UPDATE SET n = n + 100 ON CONFLICT(b) DO UPDATE SET n = n + 1000 ON CONFLICT DO NOTHING",
+        "SELECT a, b, n FROM mu ORDER BY a",
+        "INSERT INTO mu VALUES (1, 'y', 5) ON CONFLICT(b) DO UPDATE SET n = n + 1 ON CONFLICT(a) DO UPDATE SET n = n + 2",
+        "SELECT a, b, n FROM mu ORDER BY a",
+        "INSERT INTO mu VALUES (9, 'y', 5) ON CONFLICT(a) DO NOTHING",
+        "INSERT INTO mu VALUES (9, 'y', 5) ON CONFLICT DO NOTHING ON CONFLICT(a) DO NOTHING",
+        "CREATE TABLE wx(x INT)",
+        "INSERT INTO wx VALUES (1), (2), (2), (3)",
+        "SELECT x, sum(x) OVER (ORDER BY x ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW), sum(x) OVER (ORDER BY x RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW EXCLUDE GROUP) FROM wx",
+        "SELECT x, sum(x) OVER (ORDER BY x ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE TIES), count(*) OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE NO OTHERS) FROM wx",
+        "SELECT x, first_value(x) OVER (ORDER BY x ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW), count(*) OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE GROUP) FROM wx",
+        "SELECT x FROM wx LIMIT -1",
+        "SELECT x FROM wx LIMIT -5 OFFSET 1",
+        "SELECT x FROM wx LIMIT 1 OFFSET -3",
+        "SELECT * FROM (WITH w AS (SELECT 5 AS q) SELECT q FROM w)",
+        "SELECT (WITH c AS (SELECT max(x) AS m FROM wx) SELECT m FROM c), x FROM wx WHERE x IN (WITH d AS (SELECT 2) SELECT * FROM d)",
+        "WITH w AS (SELECT 1 AS a) SELECT * FROM (WITH w AS (SELECT 2 AS a) SELECT a FROM w), w",
+        "INSERT INTO wx SELECT i FROM (WITH RECURSIVE n(i) AS (SELECT 10 UNION ALL SELECT i + 1 FROM n WHERE i < 12) SELECT i FROM n)",
+        "SELECT count(*), sum(x) FROM wx",
+        "CREATE TABLE gp(id INT, k INT)",
+        "CREATE TABLE gq(id INT, k INT)",
+        "CREATE TABLE gr(id INT, k INT)",
+        "INSERT INTO gp VALUES (1, 1), (2, 2), (3, 3), (4, 1)",
+        "INSERT INTO gq VALUES (1, 1), (2, 3), (5, 1)",
+        "INSERT INTO gr VALUES (1, 1), (3, 3), (4, 1)",
+        "SELECT gp.id, gq.id, gr.id FROM gp LEFT JOIN (gq JOIN gr ON gq.k = gr.k) ON gp.k = gq.k ORDER BY 1, 2, 3",
+        "SELECT gp.id, gq.id, gr.id FROM gp LEFT JOIN (gq JOIN gr ON gq.k = gr.k AND gr.id > 1) ON gp.k = gq.k AND gq.id < 5",
+        "SELECT gp.id, gq.id, gr.id FROM gp LEFT JOIN (gq JOIN gr ON gq.k = gr.k) ON gp.k = gq.k WHERE gr.id IS NULL",
+    ],
     # Tuning pragmas keep what a connection sets, as SQLite does (DE-87).
     # Each statement runs on a connection of its own here: the reads see the
     # defaults and the sets answer what they set;

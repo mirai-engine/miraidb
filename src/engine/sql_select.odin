@@ -468,24 +468,9 @@ sql_exec_stream_select :: proc(
 		append(&stream.accs, acc)
 	}
 
-	limit := -1
-	offset := 0
-	if stmt.offset != nil {
-		offset_ctx := eval_context(Eval_Ctx{tx = tx, params = params})
-		value, value_err := eval_expr(&offset_ctx, stmt.offset)
-		if value_err.kind != .None do return {}, false, value_err
-		parsed, ok := value_to_i64(value)
-		if !ok || parsed < 0 do return {}, false, errf(.Invalid_Argument, "OFFSET must be a non-negative integer")
-		offset = int(parsed)
-	}
-	if stmt.limit != nil {
-		limit_ctx := eval_context(Eval_Ctx{tx = tx, params = params})
-		value, value_err := eval_expr(&limit_ctx, stmt.limit)
-		if value_err.kind != .None do return {}, false, value_err
-		parsed, ok := value_to_i64(value)
-		if !ok || parsed < 0 do return {}, false, errf(.Invalid_Argument, "LIMIT must be a non-negative integer")
-		limit = int(parsed)
-	}
+	limit_ctx := eval_context(Eval_Ctx{tx = tx, params = params})
+	limit, offset, limit_err := statement_limit(&limit_ctx, stmt.limit, stmt.offset)
+	if limit_err.kind != .None do return {}, false, limit_err
 
 	policies := make([dynamic]Policy_Set)
 	defer policy_sets_destroy(&policies)
@@ -575,6 +560,19 @@ sql_exec_stream_select :: proc(
 }
 
 sql_exec_select :: proc(tx: ^Tx, stmt: Select_Stmt, params: []Value) -> (Sql_Result, Error) {
+	// A subquery's own WITH: its CTEs are tables for it alone.
+	if inner := stmt.inner_ctes; inner != nil {
+		scope := cte_scope_begin(tx)
+		defer cte_scope_end(tx, &scope)
+		for cte in inner.ctes {
+			table, cte_err := tx_materialize_cte(tx, cte, params, inner.recursive)
+			if cte_err.kind != .None do return {}, cte_err
+			cte_scope_bind(tx, &scope, cte.name, table)
+		}
+		plain := stmt
+		plain.inner_ctes = nil
+		return sql_exec_select(tx, plain, params)
+	}
 	// The contexts made from here read this select's rows (Eval_Ctx.scope).
 	outer_scope := tx.select_scope
 	tx.select_scope = stmt.id
@@ -927,10 +925,34 @@ sql_exec_select :: proc(tx: ^Tx, stmt: Select_Stmt, params: []Value) -> (Sql_Res
 	}
 	append(&bound_tables, base)
 	append(&bound_aliases, exec.from.alias)
+	// A LEFT JOIN's group (Join_Clause.span) runs as inner joins: each row
+	// remembers the row of the left side it came from, and when the group's last
+	// step is done a left row that gave nothing gets every table of the group
+	// NULL, in its place among the others.
+	group_last := -1
+	group_bound := 0
+	group_starts: [][]Source
+	group_origins := make([dynamic]int)
+	defer {
+		delete(group_starts)
+		delete(group_origins)
+	}
 	for step, step_index in order.steps[1:] {
+		if group_last < 0 && step.kind == .Left && step.span > 0 {
+			group_last = step_index + step.span
+			group_bound = len(bound_tables)
+			group_starts = slice.clone(partials[:])
+			clear(&group_origins)
+			for i in 0 ..< len(partials) do append(&group_origins, i)
+		}
+		grouped := group_last >= 0
+		// Inside a group every step is inner: the NULLs come at its end.
+		step_kind := grouped ? Join_Kind.Inner : step.kind
+		next_origins := make([dynamic]int)
+		defer delete(next_origins)
 		// Only the last step can stop early: the rows it drops are rows later
 		// steps would have joined.
-		stop_at_limit := limit_rows > 0 && step_index == len(order.steps) - 2
+		stop_at_limit := limit_rows > 0 && step_index == len(order.steps) - 2 && !grouped
 		// Each table of a join may name its own commit (D3).
 		step_as_of: u64 = 0
 		if step.ref.as_of != nil {
@@ -1018,7 +1040,7 @@ sql_exec_select :: proc(tx: ^Tx, stmt: Select_Stmt, params: []Value) -> (Sql_Res
 			kept_inner = make([]bool, len(rows))
 		}
 		defer delete(kept_inner)
-		for partial in partials {
+		for partial, partial_index in partials {
 			if session_cancelled(tx_session(tx)) {
 				delete(rows)
 				delete(partials)
@@ -1096,6 +1118,7 @@ sql_exec_select :: proc(tx: ^Tx, stmt: Select_Stmt, params: []Value) -> (Sql_Res
 					if !value_is_truthy(value) do continue
 				}
 				append(&next, slice.clone(candidate, sources_alloc))
+				if grouped do append(&next_origins, group_origins[partial_index])
 				matched = true
 				if kept_inner != nil do kept_inner[row_index] = true
 				if stop_at_limit && len(next) >= limit_rows do break
@@ -1116,7 +1139,7 @@ sql_exec_select :: proc(tx: ^Tx, stmt: Select_Stmt, params: []Value) -> (Sql_Res
 					)
 				}
 			}
-			if (step.kind == .Left || step.kind == .Full) && !matched {
+			if (step_kind == .Left || step_kind == .Full) && !matched {
 				candidate := make([]Source, len(partial) + 1, sources_alloc)
 				copy(candidate, partial)
 				candidate[len(partial)] = Source{table = table, row = Row{}, alias = step.ref.alias}
@@ -1155,6 +1178,36 @@ sql_exec_select :: proc(tx: ^Tx, stmt: Select_Stmt, params: []Value) -> (Sql_Res
 		delete(rows)
 		delete(partials)
 		partials = next
+		if grouped {
+			clear(&group_origins)
+			append(&group_origins, ..next_origins[:])
+		}
+		if grouped && step_index == group_last {
+			// The rows of each left row are together and in its order: a left row
+			// with none takes its place with the group's tables NULL.
+			merged := make([dynamic][]Source, 0, len(partials))
+			k := 0
+			for origin, origin_index in group_starts {
+				found := false
+				for k < len(partials) && group_origins[k] == origin_index {
+					append(&merged, partials[k])
+					k += 1
+					found = true
+				}
+				if found do continue
+				candidate := make([]Source, len(origin) + len(bound_tables) - group_bound, sources_alloc)
+				copy(candidate, origin)
+				for t in group_bound ..< len(bound_tables) {
+					candidate[len(origin) + t - group_bound] = Source{table = bound_tables[t], row = Row{}, alias = bound_aliases[t]}
+				}
+				append(&merged, candidate)
+			}
+			delete(partials)
+			partials = merged
+			delete(group_starts)
+			group_starts = nil
+			group_last = -1
+		}
 	}
 
 	// WHERE
@@ -1744,25 +1797,14 @@ sql_exec_select :: proc(tx: ^Tx, stmt: Select_Stmt, params: []Value) -> (Sql_Res
 		output = kept
 	}
 
-	offset := 0
-	limit := -1
-	if stmt.offset != nil {
-		value, eval_err := eval_expr(&ctx, stmt.offset)
-		if eval_err.kind != .None do return {}, eval_err
-		parsed, ok := value_to_i64(value)
-		if !ok || parsed < 0 {
-			return {}, errf(.Invalid_Argument, "OFFSET must be a non-negative integer")
+	limit, offset, limit_err := statement_limit(&ctx, stmt.limit, stmt.offset)
+	if limit_err.kind != .None {
+		for row in output {
+			free_values(row.values)
+			delete(row.sort_key)
 		}
-		offset = int(parsed)
-	}
-	if stmt.limit != nil {
-		value, eval_err := eval_expr(&ctx, stmt.limit)
-		if eval_err.kind != .None do return {}, eval_err
-		parsed, ok := value_to_i64(value)
-		if !ok || parsed < 0 {
-			return {}, errf(.Invalid_Argument, "LIMIT must be a non-negative integer")
-		}
-		limit = int(parsed)
+		delete(output)
+		return {}, limit_err
 	}
 
 	result := Sql_Result{kind = .Rows}
@@ -1892,6 +1934,32 @@ projection_name :: proc(item: Select_Item) -> string {
 		return strings.clone(item.text)
 	}
 	return result_own("?column?")
+}
+
+// statement_limit reads a statement's LIMIT and OFFSET; -1 is no limit. A
+// negative LIMIT is none and a negative OFFSET is 0, as SQLite reads them; a
+// PostgreSQL connection refuses both, as PostgreSQL does.
+@(private)
+statement_limit :: proc(ctx: ^Eval_Ctx, limit_expr, offset_expr: ^Expr) -> (limit: int, offset: int, err: Error) {
+	limit = -1
+	postgres := ctx.tx != nil && tx_session(ctx.tx).postgres
+	if offset_expr != nil {
+		value, eval_err := eval_expr(ctx, offset_expr)
+		if eval_err.kind != .None do return -1, 0, eval_err
+		parsed, ok := value_to_i64(value)
+		if !ok do return -1, 0, errf(.Invalid_Argument, "OFFSET must be an integer")
+		if parsed < 0 && postgres do return -1, 0, errf(.Invalid_Argument, "OFFSET must not be negative")
+		if parsed > 0 do offset = int(parsed)
+	}
+	if limit_expr != nil {
+		value, eval_err := eval_expr(ctx, limit_expr)
+		if eval_err.kind != .None do return -1, 0, eval_err
+		parsed, ok := value_to_i64(value)
+		if !ok do return -1, 0, errf(.Invalid_Argument, "LIMIT must be an integer")
+		if parsed < 0 && postgres do return -1, 0, errf(.Invalid_Argument, "LIMIT must not be negative")
+		if parsed >= 0 do limit = int(parsed)
+	}
+	return
 }
 
 // build_order_key turns the ORDER BY clause of one output row into one byte

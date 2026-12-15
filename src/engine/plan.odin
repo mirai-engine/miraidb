@@ -340,6 +340,7 @@ Plan_Step :: struct {
 	ref:       Table_Ref,
 	predicate: ^Expr,
 	kind:      Join_Kind, // which rows the step keeps when nothing matches
+	span:      int,       // the joins after a LEFT JOIN its group holds (Join_Clause.span)
 }
 
 // Plan_Order is the execution order of a join, and the fingerprint of how
@@ -415,6 +416,7 @@ plan_join_order :: proc(
 		if i > 0 {
 			steps[i].predicate = stmt.joins[i - 1].on
 			steps[i].kind = stmt.joins[i - 1].kind
+			steps[i].span = stmt.joins[i - 1].span
 		}
 	}
 	return Plan_Order{from = stmt.from, joins = stmt.joins, steps = steps}

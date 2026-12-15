@@ -223,6 +223,12 @@ window_fill :: proc(
 			for index, j in indexes {
 				lo, hi, frame_err := window_frame_bounds(window.frame, j, len(indexes), ctx.params, order_keys, order_numbers)
 				if frame_err.kind != .None do return frame_err
+				// With an EXCLUDE the frame is the rows left; positions count in it.
+				kept := indexes
+				if window.frame.exclude != .No_Others {
+					kept = window_frame_kept(window.frame, j, lo, hi, indexes, order_keys)
+					lo, hi = 0, len(kept) - 1
+				}
 				target := lo
 				switch {
 				case strings.equal_fold(name, "last_value"):
@@ -242,7 +248,7 @@ window_fill :: proc(
 					assign(rows, index, position, value_null())
 					continue
 				}
-				assign(rows, index, position, arg_of(cells, indexes[target], cell_index, 0))
+				assign(rows, index, position, arg_of(cells, kept[target], cell_index, 0))
 			}
 			return ERROR_NONE
 		}
@@ -278,15 +284,20 @@ window_fill :: proc(
 		filter      = window.filter,
 	}
 	// A program's window function is fed incrementally, as SQLite feeds it.
-	if def, is_host := session_aggregate(tx_session(ctx.tx), ctx.tx.store, window.name, len(window.args)); is_host && def.value != nil && def.inverse != nil && window.filter == nil && !window.is_distinct {
+	if def, is_host := session_aggregate(tx_session(ctx.tx), ctx.tx.store, window.name, len(window.args)); is_host && def.value != nil && def.inverse != nil && window.filter == nil && !window.is_distinct && window.frame.exclude == .No_Others {
 		return window_host_frames(ctx, window, def, cells, indexes, cell_index, sources, order_keys, order_numbers, running, rows, position)
 	}
 	if window.frame.has {
 		for j in 0 ..< len(indexes) {
 			lo, hi, frame_err := window_frame_bounds(window.frame, j, len(indexes), ctx.params, order_keys, order_numbers)
 			if frame_err.kind != .None do return frame_err
+			kept := indexes
+			if window.frame.exclude != .No_Others {
+				kept = window_frame_kept(window.frame, j, lo, hi, indexes, order_keys)
+				lo, hi = 0, len(kept) - 1
+			}
 			window_frames += 1
-			value, agg_err := window_aggregate_frame(ctx, window, call, cells, indexes, lo, hi, cell_index, sources)
+			value, agg_err := window_aggregate_frame(ctx, window, call, cells, kept, lo, hi, cell_index, sources)
 			window_frames -= 1
 			if agg_err.kind != .None do return agg_err
 			assign(rows, indexes[j], position, value)
@@ -403,6 +414,22 @@ window_host_frames :: proc(
 	value_deep_free(closing, context.allocator)
 	error_free(&final_err)
 	return failure
+}
+
+// window_frame_kept is the frame [lo, hi] of row j without the rows its
+// EXCLUDE takes out, as the rows' indexes: the row (CURRENT ROW), its peers and
+// the row (GROUP), or its peers but not the row (TIES). Without an ORDER BY
+// every row of the partition is a peer: their keys are all the same.
+@(private)
+window_frame_kept :: proc(frame: Window_Frame, j, lo, hi: int, indexes: []int, order_keys: []string) -> []int {
+	kept := make([dynamic]int, 0, max(hi - lo + 1, 0), context.temp_allocator)
+	first, last := j, j
+	if frame.exclude != .Current_Row do first, last = window_peer_start(order_keys, j), window_peer_end(order_keys, j)
+	for f in lo ..= hi {
+		if f >= first && f <= last && (frame.exclude != .Ties || f != j) do continue
+		append(&kept, indexes[f])
+	}
+	return kept[:]
 }
 
 // window_frame_reads_values reports whether a frame is measured in the ORDER BY

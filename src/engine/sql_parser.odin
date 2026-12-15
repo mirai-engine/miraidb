@@ -1061,10 +1061,17 @@ parse_alter_table :: proc(p: ^Parser) -> Statement {
 
 @(private)
 parse_scalar_subquery :: proc(p: ^Parser) -> ^Select_Stmt {
+	// `(WITH c AS (...) SELECT ...)`: the subquery keeps its CTEs.
+	inner: ^Select_Ctes
+	if p_match_keyword(p, "with") {
+		inner = new(Select_Ctes, p.alloc)
+		inner.ctes, inner.recursive = parse_with_ctes(p)
+	}
 	statement := parse_select(p)
 	if select, ok := statement.(Select_Stmt); ok {
 		out := new(Select_Stmt, p.alloc)
 		out^ = select
+		out.inner_ctes = inner
 		return out
 	}
 	p_fail(p, .Sql_Syntax, "a subquery must be a SELECT")
@@ -1214,10 +1221,11 @@ parse_select :: proc(p: ^Parser, term := false) -> Statement {
 			join.kind = kind
 			join.natural = natural
 			if opened := p_open_join_groups(p); opened > 0 {
-				// A group after an outer join keeps its rows apart from the
-				// table on the left; read flat it would not.
-				if kind != .Inner && kind != .Cross {
-					p_fail(p, .Sql_Unsupported, "a parenthesized join after an outer join is not supported")
+				// A group after a LEFT JOIN keeps its rows apart from the table
+				// on the left (Join_Clause.span); after RIGHT or FULL it is not
+				// read.
+				if kind == .Right || kind == .Full {
+					p_fail(p, .Sql_Unsupported, "a parenthesized join after a RIGHT or FULL join is not supported")
 					break
 				}
 				for _ in 0 ..< opened do append(&groups, len(joins))
@@ -1631,10 +1639,8 @@ parse_table_ref :: proc(p: ^Parser) -> Table_Ref {
 		// `((SELECT ...))`: the extra parentheses change nothing.
 		extra := 0
 		for p_match_punct(p, "(") do extra += 1
-		sub := new(Select_Stmt, p.alloc)
-		if select_stmt, ok := parse_select(p).(Select_Stmt); ok {
-			sub^ = select_stmt
-		}
+		sub := parse_scalar_subquery(p)
+		if sub == nil do sub = new(Select_Stmt, p.alloc)
 		for _ in 0 ..< extra do p_expect_punct(p, ")")
 		p_expect_punct(p, ")")
 		ref.subquery = sub
@@ -1894,13 +1900,38 @@ parse_insert :: proc(p: ^Parser) -> Statement {
 }
 
 // p_upsert_clause reads ON CONFLICT [(columns) [WHERE ...]] DO NOTHING | DO
-// UPDATE SET ... [WHERE ...]. The target's WHERE names a partial index,
-// which any key matching the columns answers here.
+// UPDATE SET ... [WHERE ...], as many times as it is written: SQLite takes
+// several, each but the last with a target. The target's WHERE names a
+// partial index, which any key matching the columns answers here.
 @(private)
 p_upsert_clause :: proc(p: ^Parser, insert: ^Insert_Stmt) {
-	if p_match_keyword(p, "on") {
+	more := make([dynamic]Upsert_Clause, 0, 0, p.alloc)
+	for index := 0; p_is_keyword(p, "on"); index += 1 {
+		clause, targeted := p_one_upsert_clause(p)
+		if index == 0 {
+			insert.conflict_target = clause.target
+			insert.conflict_do_nothing = clause.do_nothing
+			insert.conflict_assignments = clause.assignments
+			insert.conflict_where = clause.condition
+		} else {
+			append(&more, clause)
+		}
+		// Only the last clause may omit its target: an ON after it is the
+		// syntax error SQLite gives.
+		if !targeted do break
+	}
+	insert.conflict_more = more[:]
+}
+
+// p_one_upsert_clause reads one ON CONFLICT clause; targeted says it named its
+// columns.
+@(private)
+p_one_upsert_clause :: proc(p: ^Parser) -> (clause: Upsert_Clause, targeted: bool) {
+	{
+		p_expect_keyword(p, "on")
 		p_expect_keyword(p, "conflict")
 		if p_match_punct(p, "(") {
+			targeted = true
 			// The target names the key by its columns. One written another way (a
 			// COLLATE, an expression) is read as any key, as before.
 			target := make([dynamic]string, 0, 2, p.alloc)
@@ -1914,12 +1945,12 @@ p_upsert_clause :: proc(p: ^Parser, insert: ^Insert_Stmt) {
 				p_advance(p)
 			}
 			p_expect_punct(p, ")")
-			if plain do insert.conflict_target = target[:]
+			if plain do clause.target = target[:]
 			if p_match_keyword(p, "where") do parse_expression(p)
 		}
 		if !p_expect_keyword(p, "do") do return
 		if p_match_keyword(p, "nothing") {
-			insert.conflict_do_nothing = true
+			clause.do_nothing = true
 		} else if p_match_keyword(p, "update") {
 			if !p_expect_keyword(p, "set") do return
 			assignments := make([dynamic]Assignment, 0, 2, p.alloc)
@@ -1931,10 +1962,11 @@ p_upsert_clause :: proc(p: ^Parser, insert: ^Insert_Stmt) {
 				append(&assignments, assignment)
 				if !p_match_punct(p, ",") do break
 			}
-			insert.conflict_assignments = assignments[:]
-			if p_match_keyword(p, "where") do insert.conflict_where = parse_expression(p)
+			clause.assignments = assignments[:]
+			if p_match_keyword(p, "where") do clause.condition = parse_expression(p)
 		}
 	}
+	return
 }
 
 // parse_returning reads the optional RETURNING clause of a mutation.
@@ -3519,7 +3551,7 @@ parse_comparison :: proc(p: ^Parser) -> ^Expr {
 		}
 		if p_match_keyword(p, "in") {
 			p_expect_punct(p, "(")
-			if p_is_keyword(p, "select") || p_is_keyword(p, "values") {
+			if p_is_keyword(p, "select") || p_is_keyword(p, "values") || p_is_keyword(p, "with") {
 				subquery := parse_scalar_subquery(p)
 				p_expect_punct(p, ")")
 				e := new(Expr, p.alloc)
@@ -3993,7 +4025,7 @@ parse_primary_node :: proc(p: ^Parser) -> ^Expr {
 		}
 		if token.text == "(" {
 			p_advance(p)
-			if p_is_keyword(p, "select") || p_is_keyword(p, "values") {
+			if p_is_keyword(p, "select") || p_is_keyword(p, "values") || p_is_keyword(p, "with") {
 				subquery := parse_scalar_subquery(p)
 				p_expect_punct(p, ")")
 				e := new(Expr, p.alloc)
@@ -4253,6 +4285,21 @@ parse_window_spec :: proc(p: ^Parser, window: ^Window_Expr) -> (base: string) {
 		} else {
 			frame.start = parse_frame_bound(p)
 			frame.end = Frame_Bound{kind = .Current_Row}
+		}
+		if p_match_keyword(p, "exclude") {
+			switch {
+			case p_match_keyword(p, "no"):
+				p_expect_keyword(p, "others")
+			case p_match_keyword(p, "current"):
+				p_expect_keyword(p, "row")
+				frame.exclude = .Current_Row
+			case p_match_keyword(p, "group"):
+				frame.exclude = .Group
+			case p_match_keyword(p, "ties"):
+				frame.exclude = .Ties
+			case:
+				p_fail(p, .Sql_Syntax, "EXCLUDE takes NO OTHERS, CURRENT ROW, GROUP or TIES")
+			}
 		}
 		window.frame = frame
 	}
@@ -4763,6 +4810,27 @@ p_close_join_group :: proc(p: ^Parser, groups: ^[dynamic]int, joins: []Join_Clau
 	p_expect_punct(p, ")")
 	opened := pop(groups)
 	if opened < 0 || opened >= len(joins) do return true
+	// A group a LEFT JOIN opened: the joins in it are inner, and its ON is
+	// answered once every table of it has a row.
+	if joins[opened].kind == .Left && opened < len(joins) - 1 {
+		last := len(joins) - 1
+		for member in joins[opened + 1:] {
+			if (member.kind != .Inner && member.kind != .Cross) || member.span > 0 {
+				p_fail(p, .Sql_Unsupported, "an outer join inside a group after a LEFT JOIN is not supported")
+				return false
+			}
+		}
+		joins[opened].span = last - opened
+		if p_match_keyword(p, "on") {
+			condition := parse_expression(p)
+			if joins[last].on == nil {
+				joins[last].on = condition
+			} else {
+				joins[last].on = expr_binary(p, .And, joins[last].on, condition)
+			}
+		}
+		return p.err.kind == .None
+	}
 	if p_match_keyword(p, "on") {
 		condition := parse_expression(p)
 		if joins[opened].on == nil {

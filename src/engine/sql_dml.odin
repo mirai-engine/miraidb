@@ -5,6 +5,31 @@ import "core:sync"
 
 // --- INSERT / UPDATE / DELETE ----------------------------------------------
 
+// upsert_clauses are an INSERT's ON CONFLICT clauses in order; none without
+// one. The first is kept in the statement's conflict_* fields.
+@(private)
+upsert_clauses :: proc(stmt: Insert_Stmt) -> []Upsert_Clause {
+	if !stmt.conflict_do_nothing && len(stmt.conflict_assignments) == 0 do return nil
+	clauses := make([]Upsert_Clause, 1 + len(stmt.conflict_more), context.temp_allocator)
+	clauses[0] = Upsert_Clause{target = stmt.conflict_target, do_nothing = stmt.conflict_do_nothing, assignments = stmt.conflict_assignments, condition = stmt.conflict_where}
+	copy(clauses[1:], stmt.conflict_more)
+	return clauses
+}
+
+// upsert_conflict finds the row an INSERT's row collided with and the ON
+// CONFLICT clause that answers it: the clauses are tried in order, and the
+// first whose target the row collides on is the one. Its own frame: an INSERT
+// a trigger runs nests sql_exec_insert, whose frame each level pays.
+@(private)
+upsert_conflict :: #force_no_inline proc(tx: ^Tx, stmt: Insert_Stmt, table: ^Table, values: []Value) -> (conflict: Row, clause: Upsert_Clause, found: bool) {
+	proposed := row_with_defaults(tx, table, values)
+	for candidate in upsert_clauses(stmt) {
+		conflict, found = find_conflict_row(tx, stmt.table, table, proposed, candidate.target)
+		if found do return conflict, candidate, true
+	}
+	return {}, {}, false
+}
+
 // find_conflict_row locates the row an UPSERT collided with: the row that holds
 // the key of `values` in a unique index the clause's target names (any unique
 // index when it names none), found through the index. Only the primary key
@@ -486,13 +511,13 @@ sql_exec_insert :: proc(tx: ^Tx, stmt: Insert_Stmt, params: []Value) -> (Sql_Res
 		}
 		if insert_err.kind != .None {
 			// UPSERT: a collision on the target columns is not an error.
-			conflict, found := find_conflict_row(tx, stmt.table, table, row_with_defaults(tx, table, values), stmt.conflict_target)
+			conflict, clause, found := upsert_conflict(tx, stmt, table, values)
 			if !found do return {}, insert_err
-			if stmt.conflict_do_nothing {
+			if clause.do_nothing {
 				error_free(&insert_err)
 				continue
 			}
-			if len(stmt.conflict_assignments) == 0 do return {}, insert_err
+			if len(clause.assignments) == 0 do return {}, insert_err
 			// DO UPDATE answers the statement: the collision is not its error.
 			error_free(&insert_err)
 			new_values := make([]Value, len(table.schema.columns), tx.alloc)
@@ -504,13 +529,13 @@ sql_exec_insert :: proc(tx: ^Tx, stmt: Insert_Stmt, params: []Value) -> (Sql_Res
 			conflict_source[0] = Source{table = table, row = conflict}
 			conflict_source[1] = Source{table = table, row = Row{values = values}, alias = "excluded", hidden_unqualified = true}
 			ctx.sources = conflict_source[:]
-			if stmt.conflict_where != nil {
+			if clause.condition != nil {
 				// DO UPDATE ... WHERE: a row it is not true for stays as it is.
-				keep, where_err := eval_expr(&ctx, stmt.conflict_where)
+				keep, where_err := eval_expr(&ctx, clause.condition)
 				if where_err.kind != .None do return {}, where_err
 				if !value_is_truthy(keep) do continue
 			}
-			for assignment in stmt.conflict_assignments {
+			for assignment in clause.assignments {
 				index, found_column := schema_column_index(&table.schema, assignment.column)
 				if !found_column {
 					return {}, errf(.Column_Not_Found, "column %s does not exist in %s", assignment.column, stmt.table)
@@ -522,7 +547,7 @@ sql_exec_insert :: proc(tx: ^Tx, stmt: Insert_Stmt, params: []Value) -> (Sql_Res
 				new_values[index] = coerced
 			}
 			saved_set := tx.update_set
-			tx.update_set = assignment_columns(tx, stmt.conflict_assignments)
+			tx.update_set = assignment_columns(tx, clause.assignments)
 			update_err := tx_update(tx, stmt.table, conflict.id, new_values)
 			tx.update_set = saved_set
 			if update_err.kind != .None do return {}, update_err

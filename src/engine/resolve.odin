@@ -168,7 +168,8 @@ res_statement :: proc(walk: ^Res_Walk, statement: ^Statement) {
 		}
 		for row in s.rows do for expr in row do res_expr(walk, expr)
 		if s.has_select do res_select(walk, &s.select_stmt)
-		if len(s.conflict_assignments) > 0 {
+		for clause in upsert_clauses(s) {
+			if len(clause.assignments) == 0 do continue
 			// DO UPDATE reads the target row and the proposed one as excluded.
 			scope := Res_Scope{sources = make([dynamic]Res_Source, 0, 2, context.temp_allocator)}
 			append(&scope.sources, target)
@@ -177,8 +178,8 @@ res_statement :: proc(walk: ^Res_Walk, statement: ^Statement) {
 			excluded.qualified_only = true
 			append(&scope.sources, excluded)
 			append(&walk.scopes, scope)
-			for assignment in s.conflict_assignments do res_expr(walk, assignment.value)
-			res_expr(walk, s.conflict_where)
+			for assignment in clause.assignments do res_expr(walk, assignment.value)
+			res_expr(walk, clause.condition)
 			pop(&walk.scopes)
 		}
 	case Update_Stmt:
@@ -447,6 +448,17 @@ res_view_columns :: proc(walk: ^Res_Walk, sql: string) -> ([]string, bool) {
 @(private)
 res_select :: proc(walk: ^Res_Walk, select: ^Select_Stmt, names: ^[dynamic]string = nil) -> bool {
 	if walk.err.kind != .None do return false
+	if inner := select.inner_ctes; inner != nil {
+		base := res_push_ctes(walk, inner.ctes, inner.recursive)
+		defer resize(&walk.ctes, base)
+		plain := select^
+		plain.inner_ctes = nil
+		complete := res_select(walk, &plain, names)
+		inner_ctes := select.inner_ctes
+		select^ = plain
+		select.inner_ctes = inner_ctes
+		return complete
+	}
 	scope := Res_Scope{sources = make([dynamic]Res_Source, 0, 2, context.temp_allocator), select = select.id}
 	if len(select.from.name) > 0 || select.from.subquery != nil do res_ref(walk, &scope, &select.from)
 	for &join in select.joins {

@@ -60,7 +60,7 @@ view_write :: proc(tx: ^Tx, name: string, statement: Statement, params: []Value)
 	#partial switch s in statement {
 	case Insert_Stmt:
 		returning = s.returning
-		if s.conflict_do_nothing || len(s.conflict_assignments) > 0 {
+		if len(upsert_clauses(s)) > 0 {
 			return {}, errf(.Sql_Unsupported, "cannot UPSERT a view")
 		}
 		positions := make([]int, len(s.columns) > 0 ? len(s.columns) : width, tx.alloc)
