@@ -597,7 +597,7 @@ sql_run_statement_in_tx :: proc(tx: ^Tx, statement: Statement, params: []Value, 
 	case Close_Cursor_Stmt:
 		return sql_exec_close_cursor(tx, stmt)
 	case Set_Stmt:
-		return sql_exec_set(tx_session(tx), stmt, params, tx.locked)
+		return sql_exec_set(tx_session(tx), stmt, params, tx.locked, tx)
 	case Show_Stmt:
 		return sql_exec_show(tx_session(tx), stmt, tx.locked)
 	case Explain_Stmt:
@@ -980,6 +980,7 @@ sql_exec_mutation :: proc(tx: ^Tx, statement: Statement, params: []Value, query:
 		result, err := sql_exec_alter_table(tx, stmt)
 		if err.kind == .None {
 			if text_err := sql_text_on_alter(tx, stmt, indexes); text_err.kind != .None do return {}, text_err
+			if comment_err := pg_comments_on_alter(tx, stmt); comment_err.kind != .None do return {}, comment_err
 		}
 		return result, err
 	case Create_Type_Stmt:
@@ -999,7 +1000,9 @@ sql_exec_mutation :: proc(tx: ^Tx, statement: Statement, params: []Value, query:
 			if text_err := sql_text_forget(tx, stmt.name); text_err.kind != .None do return {}, text_err
 			for index in indexes {
 				if text_err := sql_text_forget(tx, index); text_err.kind != .None do return {}, text_err
+				if comment_err := pg_comments_forget(tx, index, ""); comment_err.kind != .None do return {}, comment_err
 			}
+			if comment_err := pg_comments_forget(tx, stmt.name, ""); comment_err.kind != .None do return {}, comment_err
 		}
 		return result, err
 	case Create_Index_Stmt:
@@ -1013,6 +1016,7 @@ sql_exec_mutation :: proc(tx: ^Tx, statement: Statement, params: []Value, query:
 		result, err := sql_exec_drop_index(tx, stmt)
 		if err.kind == .None {
 			if text_err := sql_text_forget(tx, stmt.name); text_err.kind != .None do return {}, text_err
+			if comment_err := pg_comments_forget(tx, stmt.name, ""); comment_err.kind != .None do return {}, comment_err
 		}
 		return result, err
 	case Create_View_Stmt:
@@ -1026,6 +1030,7 @@ sql_exec_mutation :: proc(tx: ^Tx, statement: Statement, params: []Value, query:
 		result, err := sql_exec_drop_view(tx, stmt)
 		if err.kind == .None {
 			if text_err := sql_text_forget(tx, stmt.name); text_err.kind != .None do return {}, text_err
+			if comment_err := pg_comments_forget(tx, stmt.name, ""); comment_err.kind != .None do return {}, comment_err
 		}
 		return result, err
 	case Create_Policy_Stmt:
@@ -1302,10 +1307,16 @@ sql_exec_describe :: proc(tx: ^Tx, stmt: Describe_Stmt) -> (Sql_Result, Error) {
 
 // --- SET, SHOW and EXPLAIN -------------------------------------------------
 
-sql_exec_set :: proc(session: ^Session, stmt: Set_Stmt, params: []Value, locked := false) -> (Sql_Result, Error) {
+sql_exec_set :: proc(session: ^Session, stmt: Set_Stmt, params: []Value, locked := false, tx: ^Tx = nil) -> (Sql_Result, Error) {
 	// SET writes the connection's session (A5): its identity or a variable.
 	// A connection is used by one thread at a time, so no lock is taken.
 	store := session.store
+	// SET LOCAL lasts to the end of the transaction it runs in, which gives
+	// the value back; outside a transaction it does nothing, as PostgreSQL's.
+	if stmt.local {
+		if tx == nil do return Sql_Result{kind = .Ack, commit_seq = store.commit_seq}, ERROR_NONE
+		session_local_save(session, tx, stmt.name)
+	}
 	if stmt.value == nil {
 		// RESET, or SET ... TO DEFAULT: the setting goes back to its default.
 		if stmt.all {

@@ -204,6 +204,14 @@ Store :: struct {
 	// each key, and how many times (pg_dialect.odin).
 	advisory_mutex: sync.Mutex,
 	advisory_locks: map[i64]Advisory_Hold,
+	// sequences_given is what each sequence's nextval or setval gave last in
+	// this process, outside any transaction: a rollback does not take a value
+	// back, as PostgreSQL's does not (pg_objects.odin).
+	sequences_mutex: sync.Mutex,
+	sequences_given: map[string]Sequence_Given,
+	// advisory_xact_holds counts the holds transactions took, so a
+	// transaction's end looks for its own only while there are any. Atomic.
+	advisory_xact_holds: int,
 	// token_key is the HMAC key credential digests are built with, loaded on
 	// first use. It lives here rather than on the Host because a token is a
 	// property of the database: an embedded connection that never built a Host
@@ -688,6 +696,8 @@ store_close :: proc(store: ^Store) -> Error {
 	session_destroy(&store.default_session)
 	statement_cache_clear(store)
 	delete(store.advisory_locks)
+	for name in store.sequences_given do delete(name)
+	delete(store.sequences_given)
 	delete(store.commit_ops)
 	tree_cache_clear(store)
 	trigger_lists_clear(store)

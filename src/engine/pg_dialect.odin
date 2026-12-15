@@ -772,9 +772,14 @@ pg_date_call :: proc(name: string, args: []Value) -> (value: Value, handled: boo
 
 // --- advisory locks ----------------------------------------------------------
 
+// Advisory_Hold is who holds an advisory key and how many times: count in
+// all, xact of them for the transaction xact_tx, which gives them back when
+// it ends (pg_advisory_xact_lock).
 Advisory_Hold :: struct {
-	owner: ^Session,
-	count: int,
+	owner:   ^Session,
+	count:   int,
+	xact:    int,
+	xact_tx: ^Tx,
 }
 
 // pg_advisory_key is the lock's key: one bigint, or two ints side by side.
@@ -790,7 +795,7 @@ pg_advisory_key :: proc(args: []Value) -> (i64, bool) {
 // pg_advisory_take takes a key for a session, which may hold it already
 // (the count goes up). It answers false when another session holds it.
 @(private = "file")
-pg_advisory_take :: proc(store: ^Store, session: ^Session, key: i64) -> bool {
+pg_advisory_take :: proc(store: ^Store, session: ^Session, key: i64, xact_tx: ^Tx = nil) -> bool {
 	sync.mutex_lock(&store.advisory_mutex)
 	defer sync.mutex_unlock(&store.advisory_mutex)
 	hold, held := store.advisory_locks[key]
@@ -799,8 +804,52 @@ pg_advisory_take :: proc(store: ^Store, session: ^Session, key: i64) -> bool {
 		context.allocator = store.alloc
 		store.advisory_locks = make(map[i64]Advisory_Hold)
 	}
-	store.advisory_locks[key] = Advisory_Hold{owner = session, count = hold.count + 1}
+	hold.owner = session
+	hold.count += 1
+	if xact_tx != nil {
+		hold.xact += 1
+		hold.xact_tx = xact_tx
+		sync.atomic_add(&store.advisory_xact_holds, 1)
+	}
+	store.advisory_locks[key] = hold
 	return true
+}
+
+// pg_advisory_end_transaction gives back the keys a transaction took with
+// pg_advisory_xact_lock, as its end does in PostgreSQL. tx_discard calls it
+// while any such key is held.
+pg_advisory_end_transaction :: proc(tx: ^Tx) {
+	store := tx.store
+	sync.mutex_lock(&store.advisory_mutex)
+	defer sync.mutex_unlock(&store.advisory_mutex)
+	keys := make([dynamic]i64, 0, 4, context.temp_allocator)
+	for key, hold in store.advisory_locks do if hold.xact_tx == tx do append(&keys, key)
+	for key in keys {
+		hold := store.advisory_locks[key]
+		sync.atomic_sub(&store.advisory_xact_holds, hold.xact)
+		hold.count -= hold.xact
+		hold.xact = 0
+		hold.xact_tx = nil
+		if hold.count <= 0 {
+			delete_key(&store.advisory_locks, key)
+		} else {
+			store.advisory_locks[key] = hold
+		}
+	}
+}
+
+// pg_advisory_end_session gives back every key a session holds: a
+// connection that closes lets its locks go, as PostgreSQL's does.
+pg_advisory_end_session :: proc(store: ^Store, session: ^Session) {
+	if store == nil do return
+	sync.mutex_lock(&store.advisory_mutex)
+	defer sync.mutex_unlock(&store.advisory_mutex)
+	keys := make([dynamic]i64, 0, 4, context.temp_allocator)
+	for key, hold in store.advisory_locks do if hold.owner == session do append(&keys, key)
+	for key in keys {
+		sync.atomic_sub(&store.advisory_xact_holds, store.advisory_locks[key].xact)
+		delete_key(&store.advisory_locks, key)
+	}
 }
 
 // pg_advisory_call answers the advisory lock functions; handled is false for
@@ -815,21 +864,32 @@ pg_advisory_call :: proc(ctx: ^Eval_Ctx, name: string, args: []Value) -> (value:
 	store := ctx.tx.store
 	session := tx_session(ctx.tx)
 	if name == "pg_advisory_unlock_all" {
+		// The session's own holds go; a transaction's stay to its end.
 		sync.mutex_lock(&store.advisory_mutex)
 		defer sync.mutex_unlock(&store.advisory_mutex)
 		keys := make([dynamic]i64, 0, 4, context.temp_allocator)
 		for key, hold in store.advisory_locks do if hold.owner == session do append(&keys, key)
-		for key in keys do delete_key(&store.advisory_locks, key)
+		for key in keys {
+			hold := store.advisory_locks[key]
+			if hold.xact == 0 {
+				delete_key(&store.advisory_locks, key)
+			} else {
+				hold.count = hold.xact
+				store.advisory_locks[key] = hold
+			}
+		}
 		return value_null(), true, ERROR_NONE
 	}
 	key, key_ok := pg_advisory_key(args)
 	if !key_ok do return {}, true, errf(.Invalid_Argument, "%s() takes a bigint key or two int keys", name)
 	switch name {
 	case "pg_try_advisory_lock", "pg_try_advisory_xact_lock":
-		return value_bool(pg_advisory_take(store, session, key)), true, ERROR_NONE
+		xact_tx := name == "pg_try_advisory_xact_lock" ? ctx.tx : nil
+		return value_bool(pg_advisory_take(store, session, key, xact_tx)), true, ERROR_NONE
 	case "pg_advisory_lock", "pg_advisory_xact_lock":
 		// Waits for the session that holds it, as long as the statement may.
-		for !pg_advisory_take(store, session, key) {
+		xact_tx := name == "pg_advisory_xact_lock" ? ctx.tx : nil
+		for !pg_advisory_take(store, session, key, xact_tx) {
 			if session_cancelled(session) do return {}, true, errf(.Cancelled, "query cancelled")
 			time.sleep(time.Millisecond)
 		}
@@ -837,10 +897,12 @@ pg_advisory_call :: proc(ctx: ^Eval_Ctx, name: string, args: []Value) -> (value:
 	case "pg_advisory_unlock":
 		sync.mutex_lock(&store.advisory_mutex)
 		defer sync.mutex_unlock(&store.advisory_mutex)
+		// pg_advisory_unlock gives back a session's hold, not a transaction's.
 		hold, held := store.advisory_locks[key]
-		if !held || hold.owner != session do return value_bool(false), true, ERROR_NONE
+		if !held || hold.owner != session || hold.count <= hold.xact do return value_bool(false), true, ERROR_NONE
 		if hold.count > 1 {
-			store.advisory_locks[key] = Advisory_Hold{owner = session, count = hold.count - 1}
+			hold.count -= 1
+			store.advisory_locks[key] = hold
 		} else {
 			delete_key(&store.advisory_locks, key)
 		}

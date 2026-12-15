@@ -121,6 +121,10 @@ Session :: struct {
 	// without NULLS FIRST or LAST puts NULL where PostgreSQL does, last
 	// ascending and first descending, instead of as the smallest value.
 	postgres:           bool,
+	// local_saves are the values SET LOCAL replaced in the transaction
+	// local_tx, given back when it ends (session_locals_restore).
+	local_saves:        [dynamic]Local_Save,
+	local_tx:           ^Tx,
 	// SQLite's per-connection switches the migrators set (DE-88), each as
 	// SQLite reads it: query_only refuses every write; case_sensitive_like
 	// makes LIKE tell ASCII case apart; recursive_triggers lets a trigger fire
@@ -170,12 +174,63 @@ session_init :: proc(session: ^Session, store: ^Store) {
 	}
 }
 
+// Local_Save is a variable's value before a SET LOCAL, and whether it had one.
+Local_Save :: struct {
+	name:  string,
+	value: Value,
+	had:   bool,
+}
+
+// session_local_save keeps a variable's value before the transaction's first
+// SET LOCAL of it.
+session_local_save :: proc(session: ^Session, tx: ^Tx, name: string) {
+	context.allocator = session.store.alloc
+	if session.local_tx != tx {
+		session_locals_drop(session)
+		session.local_tx = tx
+	}
+	lower := strings.to_lower(name, context.temp_allocator)
+	for kept in session.local_saves do if kept.name == lower do return
+	value, had := session_get_variable(session, name)
+	append(&session.local_saves, Local_Save{name = strings.clone(lower), value = value, had = had})
+}
+
+// session_locals_restore gives back what SET LOCAL replaced: the transaction
+// local_tx ended.
+session_locals_restore :: proc(session: ^Session) {
+	context.allocator = session.store.alloc
+	for i := len(session.local_saves) - 1; i >= 0; i -= 1 {
+		kept := session.local_saves[i]
+		if kept.had {
+			error_drop(session_set_variable(session, kept.name, kept.value))
+		} else {
+			session_unset_variable(session, kept.name)
+		}
+	}
+	session_locals_drop(session)
+}
+
+@(private)
+session_locals_drop :: proc(session: ^Session) {
+	if session.store != nil do context.allocator = session.store.alloc
+	for kept in session.local_saves {
+		delete(kept.name)
+		value_deep_free(kept.value, context.allocator)
+	}
+	delete(session.local_saves)
+	session.local_saves = nil
+	session.local_tx = nil
+}
+
 session_destroy :: proc(session: ^Session) {
+	// A closing connection lets its advisory locks go.
+	pg_advisory_end_session(session.store, session)
 	for name, value in session.variables {
 		delete(name)
 		value_deep_free(value, context.allocator)
 	}
 	delete(session.variables)
+	session_locals_drop(session)
 	registry_destroy(&session.registry)
 	session_detach_all(session)
 	session^ = {}

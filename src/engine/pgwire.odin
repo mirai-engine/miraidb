@@ -206,6 +206,11 @@ pg_error_response :: proc(message: string, code := "XX000") -> []u8 {
 
 // pg_error_from is an engine error as an ErrorResponse with its SQLSTATE.
 pg_error_from :: proc(err: Error) -> []u8 {
+	// A prepared statement's own codes: the kind alone does not tell them.
+	if strings.has_prefix(err.message, "prepared statement \"") {
+		if strings.has_suffix(err.message, "does not exist") do return pg_error_response(err.message, "26000")
+		if strings.has_suffix(err.message, "already exists") do return pg_error_response(err.message, "42P05")
+	}
 	return pg_error_response(err.message, pg_sqlstate(err.kind))
 }
 
@@ -1888,7 +1893,9 @@ pg_transaction_control :: proc(host: ^Host, session: ^Pg_Session, sql: string, o
 		return true
 	case "DEALLOCATE", "DISCARD":
 		// Prepared statements are session state, so these never reach the
-		// engine. psycopg sends `DEALLOCATE ALL` after a rollback.
+		// engine: the protocol's (Parse) and the ones SQL's PREPARE kept in
+		// the engine session alike. psycopg sends `DEALLOCATE ALL` after a
+		// rollback.
 		target := second
 		if target == "PREPARE" && len(words) > 2 {
 			target = strings.to_upper(strings.trim_right(words[2], ";"), context.temp_allocator)
@@ -1900,15 +1907,23 @@ pg_transaction_control :: proc(host: ^Host, session: ^Pg_Session, sql: string, o
 				delete(key)
 			}
 			clear(&session.statements)
+			pg_prepared_forget(&session.connection, "")
 			pg_append(out, pg_command_complete(first == "DISCARD" ? "DISCARD ALL" : "DEALLOCATE ALL"))
 			return true
 		}
 		name := strings.trim_right(words[len(words) - 1], ";")
+		found_protocol := false
 		if existing, found := session.statements[name]; found {
 			delete(existing.sql)
 			delete(existing.param_types)
 			stored_key, _ := delete_key(&session.statements, name)
 			delete(stored_key)
+			found_protocol = true
+		}
+		// A name neither kept is PostgreSQL's error.
+		if !pg_prepared_forget(&session.connection, name) && !found_protocol {
+			pg_append(out, pg_error_response(fmt.tprintf("prepared statement \"%s\" does not exist", name), "26000"))
+			return true
 		}
 		pg_append(out, pg_command_complete("DEALLOCATE"))
 		return true

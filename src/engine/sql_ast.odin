@@ -739,6 +739,8 @@ Set_Stmt :: struct {
 	// value is nil for RESET and SET ... TO DEFAULT; all is RESET ALL.
 	value: ^Expr,
 	all:   bool,
+	// local is SET LOCAL: the setting lasts to the end of the transaction.
+	local: bool,
 }
 
 Show_Stmt :: struct {

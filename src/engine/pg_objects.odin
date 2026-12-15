@@ -4,11 +4,14 @@ import "core:fmt"
 import "core:hash"
 import "core:slice"
 import "core:strings"
+import "core:sync"
 
 // PostgreSQL's sequences and comments, kept in tables of the engine's own so
 // they are logged, replayed and rolled back with the transaction that writes
-// them (a sequence's nextval is rolled back too, which PostgreSQL does not
-// do; a gap-free counter is the stricter of the two).
+// them. A sequence's nextval and setval are not taken back by a rollback, as
+// PostgreSQL's are not: the store keeps what each gave (Store.sequences_given)
+// and reads it before the row. A process that starts again reads the rows,
+// so a value a rolled-back transaction took may be given again after it.
 //
 // A sequence is a row of _pg_sequence: its last value, whether nextval has
 // given it (is_called), the step and bounds, and the column that owns it
@@ -22,6 +25,43 @@ import "core:strings"
 
 PG_SEQUENCE_TABLE :: "_pg_sequence"
 PG_COMMENT_TABLE :: "_pg_comment"
+
+// Sequence_Given is a sequence's last value and whether nextval gave it, as
+// the store keeps them past a rollback.
+Sequence_Given :: struct {
+	last:   i64,
+	called: bool,
+}
+
+// pg_sequence_given_set keeps what a sequence gave, or forgets it (forget)
+// when its row says again what it gives: a RESTART, a DROP.
+@(private)
+pg_sequence_given_set :: proc(store: ^Store, name: string, given: Sequence_Given, forget := false) {
+	sync.mutex_lock(&store.sequences_mutex)
+	defer sync.mutex_unlock(&store.sequences_mutex)
+	context.allocator = store.alloc
+	lower := strings.to_lower(name, context.temp_allocator)
+	key: string
+	found := false
+	for kept in store.sequences_given {
+		if kept == lower {
+			key, found = kept, true
+			break
+		}
+	}
+	if forget {
+		if found {
+			delete_key(&store.sequences_given, key)
+			delete(key)
+		}
+		return
+	}
+	if !found {
+		if store.sequences_given == nil do store.sequences_given = make(map[string]Sequence_Given)
+		key = strings.clone(lower)
+	}
+	store.sequences_given[key] = given
+}
 
 Pg_Sequence :: struct {
 	name:      string,
@@ -115,6 +155,8 @@ pg_sequence_create :: proc(tx: ^Tx, s: Pg_Sequence, if_not_exists := false) -> E
 		if create_err.kind != .None do return create_err
 	}
 	owner := len(s.owner) > 0 ? value_string(s.owner) : value_null()
+	// A sequence of this name a rolled-back transaction made is not this one.
+	pg_sequence_given_set(tx.store, s.name, {}, forget = true)
 	return pg_quiet_run(tx, "INSERT INTO _pg_sequence VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)", []Value {
 		value_string(s.name), value_int(s.start), value_int(s.step), value_int(s.start),
 		value_int(s.min_value), value_int(s.max_value), value_int(s.cycle ? 1 : 0), owner,
@@ -135,6 +177,15 @@ pg_sequence_defaults :: proc(s: ^Pg_Sequence, has_min, has_max, has_start: bool)
 pg_sequence_next :: proc(tx: ^Tx, name: string) -> (i64, Error) {
 	s, found := pg_sequence_find(tx, name)
 	if !found do return 0, errf(.Table_Not_Found, "relation \"%s\" does not exist", name)
+	// What this process gave last counts over the row, which a rollback may
+	// have put back; the lock makes two sessions' nextval give two values.
+	store := tx.store
+	sync.mutex_lock(&store.sequences_mutex)
+	if given, has := store.sequences_given[strings.to_lower(s.name, context.temp_allocator)]; has {
+		s.last = given.last
+		s.called = given.called
+	}
+	sync.mutex_unlock(&store.sequences_mutex)
 	// Before its first nextval (or after setval(..., false) or a RESTART)
 	// the sequence gives the value it holds; after, the one a step on.
 	next := s.last
@@ -146,6 +197,7 @@ pg_sequence_next :: proc(tx: ^Tx, name: string) -> (i64, Error) {
 			next = s.step > 0 ? s.min_value : s.max_value
 		}
 	}
+	pg_sequence_given_set(store, s.name, Sequence_Given{last = next, called = true})
 	if err := pg_quiet_run(tx, "UPDATE _pg_sequence SET last = ?, called = 1 WHERE name = ?", []Value{value_int(next), value_string(s.name)}); err.kind != .None {
 		return 0, err
 	}
@@ -162,7 +214,10 @@ pg_sequence_set :: proc(tx: ^Tx, name: string, value: i64, called: bool) -> Erro
 		return errf(.Invalid_Argument, "setval: value %d is out of bounds for sequence \"%s\" (%d..%d)", value, s.name, s.min_value, s.max_value)
 	}
 	err := pg_quiet_run(tx, "UPDATE _pg_sequence SET last = ?, called = ? WHERE name = ?", []Value{value_int(value), value_int(called ? 1 : 0), value_string(s.name)})
-	if err.kind == .None && called do pg_sequence_remember(tx_session(tx), s.name, value)
+	if err.kind == .None {
+		pg_sequence_given_set(tx.store, s.name, Sequence_Given{last = value, called = called})
+		if called do pg_sequence_remember(tx_session(tx), s.name, value)
+	}
 	return err
 }
 
@@ -172,6 +227,7 @@ pg_sequence_restart :: proc(tx: ^Tx, name: string, start: i64, has_start: bool) 
 	s, found := pg_sequence_find(tx, name)
 	if !found do return errf(.Table_Not_Found, "relation \"%s\" does not exist", name)
 	value := has_start ? start : s.start
+	pg_sequence_given_set(tx.store, s.name, {}, forget = true)
 	return pg_quiet_run(tx, "UPDATE _pg_sequence SET last = ?, called = 0 WHERE name = ?", []Value{value_int(value), value_string(s.name)})
 }
 
@@ -181,6 +237,7 @@ pg_sequence_drop :: proc(tx: ^Tx, name: string, if_exists: bool) -> Error {
 		if if_exists do return ERROR_NONE
 		return errf(.Table_Not_Found, "sequence \"%s\" does not exist", name)
 	}
+	pg_sequence_given_set(tx.store, s.name, {}, forget = true)
 	return pg_quiet_run(tx, "DELETE FROM _pg_sequence WHERE name = ?", []Value{value_string(s.name)})
 }
 
@@ -238,6 +295,33 @@ pg_comment_set :: proc(tx: ^Tx, object, column: string, text: Value) -> Error {
 	return pg_quiet_run(tx, "INSERT INTO _pg_comment VALUES (?, ?, ?) ON CONFLICT (object, sub) DO UPDATE SET comment = excluded.comment", []Value {
 		value_string(lowered_object), value_string(lowered_column), value_string(value_to_text(text)),
 	})
+}
+
+// pg_comments_forget drops the comments of an object that is gone: all of
+// them for an empty column, or that column's.
+pg_comments_forget :: proc(tx: ^Tx, object, column: string) -> Error {
+	if tx_table_probe(tx, PG_COMMENT_TABLE) == nil do return ERROR_NONE
+	lowered_object := value_string(strings.to_lower(object, context.temp_allocator))
+	if len(column) == 0 do return pg_quiet_run(tx, "DELETE FROM _pg_comment WHERE object = ?", []Value{lowered_object})
+	return pg_quiet_run(tx, "DELETE FROM _pg_comment WHERE object = ? AND sub = ?", []Value{lowered_object, value_string(strings.to_lower(column, context.temp_allocator))})
+}
+
+// pg_comments_on_alter keeps the comments with what ALTER TABLE renamed, and
+// drops a dropped column's, as PostgreSQL keeps a comment with its object.
+pg_comments_on_alter :: proc(tx: ^Tx, stmt: Alter_Table_Stmt) -> Error {
+	if tx_table_probe(tx, PG_COMMENT_TABLE) == nil do return ERROR_NONE
+	table := value_string(strings.to_lower(stmt.table, context.temp_allocator))
+	switch {
+	case len(stmt.drop_column) > 0:
+		return pg_comments_forget(tx, stmt.table, stmt.drop_column)
+	case len(stmt.rename_to) > 0 && len(stmt.rename_column) > 0:
+		return pg_quiet_run(tx, "UPDATE _pg_comment SET sub = ? WHERE object = ? AND sub = ?", []Value {
+			value_string(strings.to_lower(stmt.rename_to, context.temp_allocator)), table, value_string(strings.to_lower(stmt.rename_column, context.temp_allocator)),
+		})
+	case len(stmt.rename_to) > 0:
+		return pg_quiet_run(tx, "UPDATE _pg_comment SET object = ? WHERE object = ?", []Value{value_string(strings.to_lower(stmt.rename_to, context.temp_allocator)), table})
+	}
+	return ERROR_NONE
 }
 
 Pg_Comment :: struct {
@@ -366,6 +450,21 @@ pg_prepared_key :: proc(name: string) -> string {
 	return strings.concatenate({PG_PREPARED_PREFIX, strings.to_lower(name, context.temp_allocator)}, context.temp_allocator)
 }
 
+// pg_prepared_forget drops what SQL's PREPARE kept under `name`, or every one
+// for an empty name, and says whether there was one.
+pg_prepared_forget :: proc(session: ^Session, name: string) -> bool {
+	context.allocator = session.store.alloc
+	if len(name) == 0 {
+		names := session_variable_names(session, context.temp_allocator)
+		for kept in names do if strings.has_prefix(kept, PG_PREPARED_PREFIX) do session_unset_variable(session, kept)
+		return true
+	}
+	key := pg_prepared_key(name)
+	if _, exists := session.variables[key]; !exists do return false
+	session_unset_variable(session, key)
+	return true
+}
+
 // pg_prepared_run answers PREPARE, EXECUTE and DEALLOCATE. EXECUTE runs the
 // kept text in the statement's transaction, its arguments bound to $1, $2, ...
 pg_prepared_run :: proc(tx: ^Tx, stmt: Pg_Utility_Stmt, params: []Value) -> (Sql_Result, Error) {
@@ -379,16 +478,9 @@ pg_prepared_run :: proc(tx: ^Tx, stmt: Pg_Utility_Stmt, params: []Value) -> (Sql
 		if err := session_set_variable(session, key, value_string(stmt.text)); err.kind != .None do return {}, err
 		return ack, ERROR_NONE
 	case .Deallocate:
-		if len(stmt.name) == 0 {
-			names := session_variable_names(session, context.temp_allocator)
-			context.allocator = tx.store.alloc
-			for name in names do if strings.has_prefix(name, PG_PREPARED_PREFIX) do session_unset_variable(session, name)
-			return ack, ERROR_NONE
+		if !pg_prepared_forget(session, stmt.name) && len(stmt.name) > 0 {
+			return {}, errf(.Invalid_Argument, "prepared statement \"%s\" does not exist", stmt.name)
 		}
-		key := pg_prepared_key(stmt.name)
-		if _, exists := session.variables[key]; !exists do return {}, errf(.Invalid_Argument, "prepared statement \"%s\" does not exist", stmt.name)
-		context.allocator = tx.store.alloc
-		session_unset_variable(session, key)
 		return ack, ERROR_NONE
 	case .Execute:
 		kept, exists := session.variables[pg_prepared_key(stmt.name)]

@@ -43,7 +43,8 @@ window_order_key :: proc(ctx: ^Eval_Ctx, window: Window_Expr) -> ([]u8, Error) {
 	bw_init(&w)
 	defer bw_destroy(&w)
 	first_slot := ctx.host_slots != nil ? len(ctx.host_slots^) : 0
-	for item, term in window.order_by {
+	for written, term in window.order_by {
+		item := order_item_nulls(ctx, written)
 		value, eval_err := eval_expr(ctx, item.expr)
 		if eval_err.kind != .None do return nil, eval_err
 		// A host collation leaves a slot for the value's rank, filled before

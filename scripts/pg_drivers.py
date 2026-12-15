@@ -182,6 +182,97 @@ def psycopg_checks(report: Report, dsn: str) -> None:
     report.check("executemany", many, 5)
     report.check("a prepared statement runs again",
                  lambda: [run("SELECT %s::int + 1", (i,), prepare=True)[0][0] for i in range(4)], [1, 2, 3, 4])
+
+    # What PostgreSQL keeps outside a transaction, and what it gives back at
+    # its end or the session's (DE-108).
+    def nextval_past_rollback():
+        connection.execute("CREATE SEQUENCE drv_seq")
+        with psycopg.connect(dsn) as other:
+            other.execute("SELECT nextval('drv_seq')")
+            other.rollback()
+        taken = run("SELECT nextval('drv_seq')")[0][0]
+        connection.execute("DROP SEQUENCE drv_seq")
+        return taken
+
+    report.check("a rollback does not give a nextval back", nextval_past_rollback, 2)
+
+    def set_local():
+        with psycopg.connect(dsn) as other:
+            other.execute("SET application_name = 'outer'")
+            other.execute("SET LOCAL application_name = 'inner'")
+            inside = other.execute("SHOW application_name").fetchone()[0]
+            other.commit()
+            after = other.execute("SHOW application_name").fetchone()[0]
+            other.commit()
+            return inside, after
+
+    report.check("SET LOCAL lasts to the end of the transaction", set_local, ("inner", "outer"))
+
+    def advisory_released():
+        locker = psycopg.connect(dsn, autocommit=True)
+        locker.execute("SELECT pg_advisory_lock(4242)")
+        held = run("SELECT pg_try_advisory_lock(4242)")[0][0]
+        locker.close()
+        # The server lets the lock go once it sees the connection close.
+        import time
+        free = False
+        for _ in range(50):
+            if run("SELECT pg_try_advisory_lock(4242)")[0][0]:
+                free = True
+                break
+            time.sleep(0.05)
+        run("SELECT pg_advisory_unlock(4242)")
+        return held, free
+
+    report.check("a closed connection lets its advisory lock go", advisory_released, (False, True))
+
+    def xact_lock():
+        with psycopg.connect(dsn) as other:
+            other.execute("SELECT pg_advisory_xact_lock(77)")
+            during = run("SELECT pg_try_advisory_lock(77)")[0][0]
+            other.commit()
+            after = run("SELECT pg_try_advisory_lock(77)")[0][0]
+            run("SELECT pg_advisory_unlock(77)")
+            return during, after
+
+    report.check("pg_advisory_xact_lock goes with its transaction", xact_lock, (False, True))
+
+    def deallocate(statement):
+        connection.execute("PREPARE drv_plan AS SELECT 1")
+        connection.execute(statement)
+        try:
+            connection.execute("EXECUTE drv_plan")
+            return "still there"
+        except psycopg.Error as error:
+            return error.sqlstate
+
+    report.check("DEALLOCATE drops what PREPARE kept", lambda: deallocate("DEALLOCATE drv_plan"), "26000")
+    report.check("DEALLOCATE ALL drops what PREPARE kept", lambda: deallocate("DEALLOCATE ALL"), "26000")
+
+    def comment_follows():
+        connection.execute("CREATE TABLE drv_c (a INT)")
+        connection.execute("COMMENT ON TABLE drv_c IS 'kept'")
+        connection.execute("COMMENT ON COLUMN drv_c.a IS 'col'")
+        connection.execute("ALTER TABLE drv_c RENAME TO drv_d")
+        connection.execute("ALTER TABLE drv_d RENAME COLUMN a TO b")
+        moved = run("SELECT obj_description('drv_d'::regclass, 'pg_class'), col_description('drv_d'::regclass, 1)")[0]
+        connection.execute("DROP TABLE drv_d")
+        connection.execute("CREATE TABLE drv_d (b INT)")
+        gone = run("SELECT obj_description('drv_d'::regclass, 'pg_class')")[0][0]
+        connection.execute("DROP TABLE drv_d")
+        return tuple(moved), gone
+
+    report.check("a comment follows a rename and goes with its table", comment_follows, (("kept", "col"), None))
+
+    def null_order():
+        rows = run("SELECT x, row_number() OVER (ORDER BY x), row_number() OVER (ORDER BY x DESC) "
+                   "FROM (VALUES (2), (NULL), (1)) AS v(x) ORDER BY x")
+        joined = run("SELECT string_agg(coalesce(x::text, 'n'), ',' ORDER BY x), string_agg(coalesce(x::text, 'n'), ',' ORDER BY x DESC) "
+                     "FROM (VALUES (2), (NULL), (1)) AS v(x)")[0]
+        return [tuple(r) for r in rows], tuple(joined)
+
+    report.check("NULL sorts last in a window's and an aggregate's ORDER BY", null_order,
+                 ([(1, 1, 3), (2, 2, 2), (None, 3, 1)], ("1,2,n", "n,2,1")))
     connection.execute("DROP TABLE drv")
     connection.close()
 

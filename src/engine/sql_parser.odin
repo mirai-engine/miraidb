@@ -4507,14 +4507,14 @@ p_reg_cast :: proc(p: ^Parser, operand: ^Expr) -> (^Expr, bool) {
 // parse_set reads SET after its keyword. `SET name = expr` sets a session
 // variable; PostgreSQL's settings take its forms: `TO` as well as `=`, a list
 // of words or strings (`SET search_path TO "$user", public`), DEFAULT,
-// `SET SESSION` and `SET LOCAL` (the latter kept for the session, which a
-// transaction of one statement cannot tell apart), `SET TIME ZONE`,
+// `SET SESSION` and `SET LOCAL` (the latter to the end of the transaction),
+// `SET TIME ZONE`,
 // `SET NAMES` and `SET TRANSACTION ...`, which sets the transaction's
 // characteristics the single writer already gives every transaction.
 @(private)
 parse_set :: proc(p: ^Parser) -> Statement {
 	stmt: Set_Stmt
-	if !p_match_keyword(p, "session") do p_match_keyword(p, "local")
+	if !p_match_keyword(p, "session") do stmt.local = p_match_keyword(p, "local")
 	if p_match_keyword(p, "characteristics") {
 		p_expect_keyword(p, "as")
 	}

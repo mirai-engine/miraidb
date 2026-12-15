@@ -843,6 +843,9 @@ tx_rollback :: proc(tx: ^Tx) {
 
 @(private)
 tx_discard :: proc(tx: ^Tx) {
+	// Its pg_advisory_xact_lock keys go with it, and its SET LOCALs.
+	if sync.atomic_load(&tx.store.advisory_xact_holds) > 0 do pg_advisory_end_transaction(tx)
+	if tx.session != nil && tx.session.local_tx == tx do session_locals_restore(tx.session)
 	// What a commit did not take is undone with the transaction.
 	if tx.attached_txs != nil do tx_attached_rollback(tx)
 	// A virtual table written in a transaction that did not commit rolls back.

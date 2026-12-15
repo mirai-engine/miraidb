@@ -1809,7 +1809,8 @@ eval_aggregate_chosen :: proc(ctx: ^Eval_Ctx, call: Call_Expr) -> (Value, Error)
 			w: Byte_Writer
 			bw_init(&w)
 			first_slot := host_slots != nil ? len(host_slots^) : 0
-			for item, term in call.order_by {
+			for written, term in call.order_by {
+				item := order_item_nulls(&sub, written)
 				value, order_err := eval_expr(&sub, item.expr)
 				if order_err.kind != .None {
 					bw_destroy(&w)

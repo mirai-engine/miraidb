@@ -1981,12 +1981,8 @@ build_order_key :: proc(
 	w: Byte_Writer
 	bw_init(&w)
 	first_slot := ctx.host_slots != nil ? len(ctx.host_slots^) : 0
-	// PostgreSQL's NULL is larger than any value: last ascending, first
-	// descending, unless the clause says.
-	postgres := ctx.tx != nil && tx_session(ctx.tx).postgres
-	for item, term in order_by {
-		item := item
-		if postgres && item.nulls == .Default do item.nulls = item.descending ? .First : .Last
+	for written, term in order_by {
+		item := order_item_nulls(ctx, written)
 		value := eval_order_value(ctx, item.expr, projections, values, names)
 		// An ordinal or an alias sorts under its projection's collation.
 		target := order_target_expr(item.expr, projections, names)
@@ -2014,6 +2010,17 @@ build_order_key :: proc(
 		for &slot in ctx.host_slots^[first_slot:] do slot.key = out
 	}
 	return out
+}
+
+// order_item_nulls is an ORDER BY term with its NULLs placed: PostgreSQL's
+// NULL is larger than any value, last ascending and first descending, unless
+// the term says; SQLite's is the smallest. A statement's ORDER BY, a window's
+// and an aggregate's all place them so.
+@(private)
+order_item_nulls :: proc(ctx: ^Eval_Ctx, item: Order_Item) -> Order_Item {
+	item := item
+	if item.nulls == .Default && ctx.tx != nil && tx_session(ctx.tx).postgres do item.nulls = item.descending ? .First : .Last
+	return item
 }
 
 // order_key_append encodes one ORDER BY value so that comparing keys byte by
