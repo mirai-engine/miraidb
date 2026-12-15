@@ -123,3 +123,49 @@ test_a_later_commit_waits_for_the_delta_before_it :: proc(t: ^testing.T) {
 	testing.expectf(t, len(state.published) == 2 && state.published[0] == state.first && state.published[1] == state.first + 1, "deltas handed out as %v, the first commit was %d", state.published[:], state.first)
 }
 
+@(private = "file")
+Watch_Turn :: struct {
+	watch: ^db.Statement_Watch,
+	store: ^db.Store,
+	next:  ^thread.Thread,
+}
+
+@(private = "file")
+watch_next_statement :: proc(data: rawptr) {
+	state := (^Watch_Turn)(data)
+	db.statement_watch_begin(state.watch, state.store)
+}
+
+@(private = "file")
+watch_decided :: proc(ctx: rawptr) {
+	state := (^Watch_Turn)(ctx)
+	// The overdue statement ended and the next one starts right where the
+	// watchdog has decided and not yet cancelled.
+	state.next = thread.create_and_start_with_data(state, watch_next_statement)
+	time.sleep(50 * time.Millisecond)
+}
+
+// The watchdog cancels the statement it measured, never one that began after
+// it looked: a statement that starts while the watchdog is deciding waits for
+// it, and starts clean. Reading the start of one statement and cancelling
+// after the next began cancelled a statement that had just started
+// (AUDIT-14 C-7).
+@(test)
+test_the_watchdog_cancels_only_the_statement_it_measured :: proc(t: ^testing.T) {
+	store, open_err := db.store_open("", {persistent = false})
+	if !testing.expectf(t, db.error_ok(open_err), "open: %s", open_err.message) do return
+	defer db.store_close(store)
+	watch := db.Statement_Watch{timeout_us = 1000}
+	db.statement_watch_begin(&watch, store)
+	time.sleep(5 * time.Millisecond)
+	turn := Watch_Turn{watch = &watch, store = store}
+	watch.decided = watch_decided
+	watch.decided_ctx = &turn
+	testing.expect(t, db.statement_watch_look(&watch, store), "an overdue statement was not cancelled")
+	thread.join(turn.next)
+	thread.destroy(turn.next)
+	testing.expect(t, !db.store_cancel_requested(store), "the statement that began after the look was cancelled")
+	watch.decided = nil
+	db.statement_watch_end(&watch)
+	testing.expect(t, !db.statement_watch_look(&watch, store), "a look with nothing running cancelled")
+}

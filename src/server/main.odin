@@ -176,7 +176,7 @@ main :: proc() {
 	if len(server.pg_password) == 0 {
 		server.pg_password = os.get_env("MIRAIDB_PG_PASSWORD", context.allocator)
 	}
-	server.timeout_us = statement_timeout_ms * 1000
+	server.watch.timeout_us = statement_timeout_ms * 1000
 	server.auth_timeout = time.Duration(auth_timeout_ms) * time.Millisecond
 	host.writer_wait = server_writer_wait
 	// Credentials close the server: a client that does not prove who it is gets
@@ -203,7 +203,7 @@ main :: proc() {
 	// One watchdog for the whole server: it watches the statement in flight and
 	// cancels it when it has spent its time, which no other thread can do because
 	// the thread running the statement is inside it.
-	if server.timeout_us > 0 do _ = thread.create_and_start_with_data(&server, statement_watchdog, {})
+	if server.watch.timeout_us > 0 do _ = thread.create_and_start_with_data(&server, statement_watchdog, {})
 
 	address := any_interface ? net.IP4_Any : net.IP4_Loopback
 	endpoint := net.Endpoint{address = address, port = port}
@@ -244,9 +244,9 @@ main :: proc() {
 Server :: struct {
 	host:        ^db.Host,
 	statements:  sync.Mutex,
-	// watch guards statement_running and statement_started_ns between the
-	// statements and the watchdog.
-	watch:       sync.Mutex,
+	// watch is the watchdog's view of the statement in flight, and its
+	// timeout (db.Statement_Watch).
+	watch:       db.Statement_Watch,
 	// threads counts the connection threads alive; auth_timeout is how long a
 	// client may take to say who it is before its socket is closed.
 	threads:      int,
@@ -263,14 +263,6 @@ Server :: struct {
 	// closed refuses a client that has not proved who it is (a token or the
 	// password): set when the server has credentials, or by --closed.
 	closed:      bool,
-	// timeout_us is how long one statement may run before the watchdog cancels
-	// it; zero leaves it unbounded. The three fields below are the watchdog's
-	// view of the statement in flight.
-	timeout_us:            i64,
-	statement_running:     bool,
-	// statement_started_ns is a monotonic tick in nanoseconds, not a wall clock:
-	// a clock jump must not look like a statement running for an hour.
-	statement_started_ns:  i64,
 }
 
 // statement_begin takes the statement lock and tells the watchdog a statement
@@ -279,21 +271,14 @@ Server :: struct {
 @(private)
 statement_begin :: proc(server: ^Server) {
 	sync.mutex_lock(&server.statements)
-	// A cancellation belongs to the statement that was running when it was asked
-	// for; the next one starts clean. The watchdog decides under the same small
-	// lock, so it never cancels a statement that began after it looked.
-	sync.mutex_lock(&server.watch)
-	db.store_clear_cancel(server.host.store)
-	server.statement_started_ns = time.tick_now()._nsec
-	server.statement_running = true
-	sync.mutex_unlock(&server.watch)
+	// The watchdog decides under the watch's own lock, so it never cancels a
+	// statement that began after it looked (AUDIT-14 C-7).
+	db.statement_watch_begin(&server.watch, server.host.store)
 }
 
 @(private)
 statement_end :: proc(server: ^Server) {
-	sync.mutex_lock(&server.watch)
-	server.statement_running = false
-	sync.mutex_unlock(&server.watch)
+	db.statement_watch_end(&server.watch)
 	sync.mutex_unlock(&server.statements)
 }
 
@@ -309,15 +294,7 @@ statement_watchdog :: proc(data: rawptr) {
 	server := (^Server)(data)
 	for {
 		time.sleep(2 * time.Millisecond)
-		// What it reads and what it cancels are one statement's: it read the
-		// start of one and the flag of the next, and cancelled the next one,
-		// a statement that had just begun (AUDIT-14 C-7).
-		sync.mutex_lock(&server.watch)
-		if server.statement_running {
-			elapsed_us := (time.tick_now()._nsec - server.statement_started_ns) / 1000
-			if elapsed_us >= server.timeout_us do db.store_cancel(server.host.store)
-		}
-		sync.mutex_unlock(&server.watch)
+		_ = db.statement_watch_look(&server.watch, server.host.store)
 	}
 }
 
