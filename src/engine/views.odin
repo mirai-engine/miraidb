@@ -142,6 +142,12 @@ tx_source_table :: proc(
 		return parent_table, true, parent_err
 	}
 	if len(schema) > 0 && strings.equal_fold(schema, tx.attach_name) do return tx_source_table(tx, name, args)
+	// PostgreSQL's catalog relations are built from the live schema
+	// (pg_catalog.odin), like a view.
+	if len(schema) == 0 && pg_relation_known(name) {
+		materialized, catalog_err := tx_materialize_pg_relation(tx, name)
+		return materialized, true, catalog_err
+	}
 	if strings.equal_fold(schema, "main") {
 		return tx_source_table(tx, name, args)
 	}
@@ -197,6 +203,15 @@ tx_source_table :: proc(
 			error_drop(table_err)
 			materialized, sequence_err := tx_materialize_sqlite_sequence(tx, name)
 			return materialized, true, sequence_err
+		}
+		// PostgreSQL finds pg_catalog's relations before any other schema's,
+		// so `pg_type` without its schema is the catalog's when no table of
+		// that name exists. Not through the SQLite face, whose names are
+		// SQLite's.
+		if relation, is_catalog := pg_unqualified_relation(tx, name); is_catalog {
+			error_drop(table_err)
+			materialized, catalog_err := tx_materialize_pg_relation(tx, relation)
+			return materialized, true, catalog_err
 		}
 		// SQLite's catalog is read like a view (sqlite_schema.odin).
 		if is_schema, temp := sqlite_schema_name(name); is_schema {

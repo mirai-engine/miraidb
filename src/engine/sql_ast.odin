@@ -669,7 +669,9 @@ Savepoint_Stmt :: struct {
 
 Set_Stmt :: struct {
 	name:  string,
+	// value is nil for RESET and SET ... TO DEFAULT; all is RESET ALL.
 	value: ^Expr,
+	all:   bool,
 }
 
 Show_Stmt :: struct {

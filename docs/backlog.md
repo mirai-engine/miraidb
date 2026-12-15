@@ -795,10 +795,16 @@ rollback-journal mode, and the hard heap limit waits for D23.
 **Now.** The PostgreSQL front runs the wire protocol, SCRAM, `COPY`, cursors,
 `LISTEN`/`NOTIFY`, arrays, `MERGE`, `LATERAL` and `GROUPING SETS`, each with its
 test. `scripts/pg_gaps.py` measures how much of the rest answers over the wire
-(140 probes, each checked against PostgreSQL 18 with `--reference`): dialect **46 / 95**, catalog **4 / 28**, access **0 / 17**.
-The catalog has `pg_tables` and part of `information_schema` only, so a driver's
-or an ORM's reflection fails, and grants and policies have the engine's own
-spelling.
+(140 probes, each checked against PostgreSQL 18 with `--reference`): dialect **50 / 95**, catalog **25 / 28**, access **0 / 17**.
+The catalog is a projection of the engine's schemas (`src/engine/pg_catalog.odin`,
+Phase 3.2): `pg_class`, `pg_attribute`, `pg_type`, `pg_index`, `pg_constraint`,
+`pg_attrdef`, `pg_namespace`, the `pg_tables`/`pg_views`/`pg_indexes` views, the
+settings, roles and database rows, and `information_schema`'s tables, columns,
+views and key and constraint usage, with `format_type`, `pg_get_expr`,
+`pg_get_constraintdef`, `pg_get_indexdef`, `regclass` and `current_setting`. A
+table's oid comes from its dense number in the store. What the catalog still
+misses is what the dialect misses: comments, sequences and enums. Grants and
+policies have the engine's own spelling.
 
 **Done when.** `scripts/pg_gaps.py --check` runs the probes in CI against a
 counted figure written in the docs, as `scripts/sqlite_gaps.py` does; `pg_type`,

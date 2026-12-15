@@ -639,7 +639,9 @@ eval_call_builtin :: proc(ctx: ^Eval_Ctx, call: Call_Expr, lowered: string, disp
 	// name this engine, so a driver that logs them says what it talks to.
 	case "version":
 		if len(args) != 0 do return {}, errf(.Invalid_Argument, "version() takes no arguments")
-		return value_string(ENGINE_VERSION_TEXT), ERROR_NONE
+		// A PostgreSQL client reads the release from it (`PostgreSQL 14.0 ...`);
+		// a SQLite database has sqlite_version() instead.
+		return value_string(sqlite_rules_on() ? ENGINE_VERSION_TEXT : PG_VERSION_TEXT), ERROR_NONE
 	case "current_database", "current_catalog":
 		if len(args) != 0 do return {}, errf(.Invalid_Argument, "%s() takes no arguments", lowered)
 		return value_string("miraidb"), ERROR_NONE
@@ -883,6 +885,11 @@ eval_call_builtin :: proc(ctx: ^Eval_Ctx, call: Call_Expr, lowered: string, disp
 		text, too_big := sqlite_printf_values(pattern, args[1:])
 		if too_big do return {}, errf(.Invalid_Argument, "string or blob too big")
 		return value_string(text), ERROR_NONE
+	}
+	// PostgreSQL's catalog functions (pg_catalog.odin), which a SQLite
+	// database does not have. After the builtins, so they cost them nothing.
+	if !sqlite_rules_on() {
+		if value, handled, pg_err := pg_call(ctx, dispatch, args); handled do return value, pg_err
 	}
 	// A host function answers last, so the builtins keep their names. The count
 	// picks the function, as in SQLite: a name registered with other counts is

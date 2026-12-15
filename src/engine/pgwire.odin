@@ -166,7 +166,7 @@ pg_ready_for_query :: proc(status: u8) -> []u8 {
 // UTF-8, timestamps are integers in ISO format and `\` in a string is a
 // character, not an escape.
 PG_STARTUP_PARAMETERS :: [][2]string {
-	{"server_version", "14.0"},
+	{"server_version", PG_SERVER_VERSION},
 	{"server_encoding", "UTF8"},
 	{"client_encoding", "UTF8"},
 	{"DateStyle", "ISO, MDY"},

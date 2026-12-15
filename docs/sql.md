@@ -803,12 +803,15 @@ it.
 | `TIMESTAMP [WITH[OUT] TIME ZONE]`, `TIMESTAMPTZ` | `TIMESTAMP` (microseconds, no zone) |
 | `NUMERIC(p, s)`, `DECIMAL`, `MONEY` | `DOUBLE`: binary floating point, the scale is not enforced (exact decimals are backlog D10) |
 | `DOUBLE PRECISION`, `REAL`, `INT2`/`INT4`/`INT8`, `BYTEA`, `UUID`, `BOOLEAN` | the types of the same name |
-| `version()`, `current_database()`, `current_schema`, `current_user`, `session_user` | session values that name this engine |
+| `version()`, `current_database()`, `current_schema`, `current_user`, `session_user` | session values that name this engine; `version()` reads `PostgreSQL 14.0 (miraidb …)`, the release the front reports, and `miraidb …` on a SQLite database |
 | `public.t` | `t` |
-| `information_schema.tables`, `information_schema.columns`, `pg_catalog.pg_tables` | system tables built from the live schema, with PostgreSQL's column names |
+| `pg_catalog.pg_class`, `pg_attribute`, `pg_type`, `pg_namespace`, `pg_index`, `pg_constraint`, `pg_attrdef`, `pg_tables`, `pg_views`, `pg_indexes`, `pg_roles`, `pg_database`, `pg_settings` and the other relations a driver reads; `information_schema.tables`, `columns`, `views`, `table_constraints`, `key_column_usage`, `constraint_column_usage`, `referential_constraints`, `check_constraints`, `schemata` | relations built from the live schema for each statement, with PostgreSQL's columns, oids and type names (`src/engine/pg_catalog.odin`). Without its schema a `pg_` name is the catalog's when no table of that name exists, as PostgreSQL searches `pg_catalog` first |
+| `format_type`, `pg_get_expr`, `pg_get_constraintdef`, `pg_get_indexdef`, `pg_get_viewdef`, `pg_get_serial_sequence`, `pg_typeof`, `quote_ident`, `current_setting`, `set_config`, `has_table_privilege` | the catalog functions, also written `pg_catalog.f(...)`; the privilege functions answer true while one role holds everything |
+| `'t'::regclass`, `'t'::regclass::text`, `'int4'::regtype`, `x::oid` | the relation's (or type's) oid, and its name back |
+| `SET name TO value`, `SET LOCAL`, `SET SESSION`, `SET TIME ZONE`, `SET TRANSACTION ISOLATION LEVEL …`, `RESET name`, `RESET ALL`, `SHOW name` | a setting of the session; `SHOW` of one of PostgreSQL's answers one column named after it, the default until the session sets it. `SET LOCAL` lasts the session |
 | `ILIKE` | case-insensitive `LIKE` |
 
-What is not mapped: other `pg_catalog` tables (so `psql`'s `\d` does not work),
+What is not mapped: `COMMENT ON` (so `obj_description` answers NULL),
 `CREATE SCHEMA`, arrays written `int[]`, `RETURNING` with expressions over
 several tables, and the PostgreSQL error-message texts (the SQLSTATE codes are
 sent, see below). A cast to `int` truncates, where PostgreSQL rounds.

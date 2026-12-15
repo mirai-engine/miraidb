@@ -348,8 +348,18 @@ res_ref :: proc(walk: ^Res_Walk, scope: ^Res_Scope, ref: ^Table_Ref) {
 		return
 	}
 	if is_json_table_function(ref.name) || is_pragma_function(ref.name) || is_system_table(ref.name) do return
+	if pg_relation_known(ref.name) {
+		source.columns = pg_relation_column_names(ref.name, walk.alloc)
+		source.known = true
+		return
+	}
 	if strings.equal_fold(ref.name, "sqlite_sequence") && tx_table_probe(walk.tx, ref.name) == nil && sqlite_sequence_exists(walk.tx) {
 		source.columns = SEQUENCE_COLUMNS
+		source.known = true
+		return
+	}
+	if relation, is_catalog := pg_unqualified_relation(walk.tx, ref.name); is_catalog {
+		source.columns = pg_relation_column_names(relation, walk.alloc)
 		source.known = true
 		return
 	}

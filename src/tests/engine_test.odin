@@ -5561,7 +5561,7 @@ test_postgres_dialect :: proc(t: ^testing.T) {
 	}
 
 	// Session functions, with and without parentheses.
-	testing.expect_value(t, scalar(t, store, "SELECT version()").s, db.ENGINE_VERSION_TEXT)
+	testing.expect_value(t, scalar(t, store, "SELECT version()").s, db.PG_VERSION_TEXT)
 	testing.expect_value(t, scalar(t, store, "SELECT current_database()").s, "miraidb")
 	testing.expect_value(t, scalar(t, store, "SELECT current_schema").s, "public")
 	testing.expect_value(t, scalar(t, store, "SELECT current_user").s, "miraidb")

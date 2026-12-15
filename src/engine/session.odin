@@ -239,6 +239,24 @@ session_set_variable :: proc(session: ^Session, name: string, value: Value) -> E
 	return ERROR_NONE
 }
 
+// session_unset_variable forgets a SET value: RESET, or SET ... TO DEFAULT.
+session_unset_variable :: proc(session: ^Session, name: string) {
+	lookup := strings.to_lower(name, context.temp_allocator)
+	key, value, found := map_entry_of(&session.variables, lookup)
+	if !found do return
+	delete_key(&session.variables, lookup)
+	value_deep_free(value, context.allocator)
+	delete(key)
+}
+
+@(private = "file")
+map_entry_of :: proc(m: ^map[string]Value, lookup: string) -> (string, Value, bool) {
+	for key, value in m {
+		if key == lookup do return key, value, true
+	}
+	return "", {}, false
+}
+
 session_get_variable :: proc(session: ^Session, name: string) -> (Value, bool) {
 	value, found := session.variables[strings.to_lower(name, context.temp_allocator)]
 	if !found do return {}, false

@@ -277,10 +277,16 @@ parse_statement :: proc(p: ^Parser) -> Statement {
 	}
 	if p_is_keyword(p, "set") {
 		p_advance(p)
+		return parse_set(p)
+	}
+	if p_is_keyword(p, "reset") {
+		p_advance(p)
 		stmt: Set_Stmt
-		stmt.name = p_ident(p)
-		p_expect_punct(p, "=")
-		stmt.value = parse_expression(p)
+		if p_match_keyword(p, "all") {
+			stmt.all = true
+		} else {
+			stmt.name = p_ident(p)
+		}
 		return stmt
 	}
 	if p_is_keyword(p, "show") {
@@ -3478,6 +3484,12 @@ parse_unary_node :: proc(p: ^Parser) -> ^Expr {
 	// `x::type` is PostgreSQL's cast. It binds tighter than any operator, so
 	// `-1::text` is `-(1::text)` and `a::int + 1` casts `a` alone.
 	for expr != nil && p_match_punct(p, "::") {
+		// `x::regclass` is a relation's oid and `x::regclass::text` its name;
+		// regtype the same for a type (pg_catalog.odin).
+		if call, is_reg := p_reg_cast(p, expr); is_reg {
+			expr = call
+			continue
+		}
 		target, target_ok := parse_cast_target(p)
 		if !target_ok do return nil
 		e := new(Expr, p.alloc)
@@ -3684,6 +3696,8 @@ parse_primary_node :: proc(p: ^Parser) -> ^Expr {
 				return e
 			}
 			column_name := p_ident(p)
+			// `pg_catalog.format_type(...)`: a function named with its schema.
+			if p_is_punct(p, "(") && pg_function_schema(name) do return parse_call(p, column_name)
 			// A dotted chain is a qualified column: `database.table.column`
 			// keeps everything before the last part as the table name, which is
 			// how an attached table is named (`side.other_items.name`).
@@ -4151,4 +4165,111 @@ parse_call :: #force_no_inline proc(p: ^Parser, name: string) -> ^Expr {
 	}
 	call^ = call_expr
 	return call
+}
+
+// pg_function_schema says a qualifier before a function's name is one of
+// PostgreSQL's schemas, which every function of the engine is in.
+@(private)
+pg_function_schema :: proc(name: string) -> bool {
+	return strings.equal_fold(name, "pg_catalog") || strings.equal_fold(name, "public")
+}
+
+// p_reg_cast reads a cast to one of PostgreSQL's object-identifier types:
+// `::regclass` names a relation by its oid, and a following `::text` (or
+// `::name`, `::varchar`) its name again; `::regtype` a type. They are calls,
+// since the engine has no such type to hold the value. `::oid` is a number.
+@(private)
+p_reg_cast :: proc(p: ^Parser, operand: ^Expr) -> (^Expr, bool) {
+	is_reg := p_is_keyword(p, "regclass") || p_is_keyword(p, "regtype")
+	if !is_reg && !p_is_keyword(p, "oid") do return nil, false
+	if p_is_keyword(p, "oid") {
+		p_advance(p)
+		e := new(Expr, p.alloc)
+		e^ = Cast_Expr{operand = operand, target = Column_Type{kind = .Int, width = 8}, type_name = "oid"}
+		return e, true
+	}
+	function := p_is_keyword(p, "regclass") ? "pg_regclass" : "pg_regtype"
+	p_advance(p)
+	lexer, saved := p_mark(p)
+	if p_match_punct(p, "::") {
+		if p_is_keyword(p, "text") || p_is_keyword(p, "name") || p_is_keyword(p, "varchar") {
+			p_advance(p)
+			function = function == "pg_regclass" ? "pg_regclass_name" : "pg_regtype_name"
+		} else {
+			p_reset(p, lexer, saved)
+		}
+	}
+	args := make([]^Expr, 1, p.alloc)
+	args[0] = operand
+	return node_call(p, function, args), true
+}
+
+// parse_set reads SET after its keyword. `SET name = expr` sets a session
+// variable; PostgreSQL's settings take its forms: `TO` as well as `=`, a list
+// of words or strings (`SET search_path TO "$user", public`), DEFAULT,
+// `SET SESSION` and `SET LOCAL` (the latter kept for the session, which a
+// transaction of one statement cannot tell apart), `SET TIME ZONE`,
+// `SET NAMES` and `SET TRANSACTION ...`, which sets the transaction's
+// characteristics the single writer already gives every transaction.
+@(private)
+parse_set :: proc(p: ^Parser) -> Statement {
+	stmt: Set_Stmt
+	if !p_match_keyword(p, "session") do p_match_keyword(p, "local")
+	if p_match_keyword(p, "characteristics") {
+		p_expect_keyword(p, "as")
+	}
+	if p_match_keyword(p, "transaction") {
+		// ISOLATION LEVEL ..., READ ONLY | READ WRITE, [NOT] DEFERRABLE.
+		stmt.name = "transaction_isolation"
+		words := make([dynamic]string, 0, 4, p.alloc)
+		for p.current.kind == .Ident || (p.current.kind == .Punct && p.current.text == ",") {
+			if p.current.kind == .Ident do append(&words, strings.to_lower(p.current.text, p.alloc))
+			p_advance(p)
+		}
+		text := strings.join(words[:], " ", p.alloc)
+		level := "serializable"
+		if strings.contains(text, "read committed") do level = "read committed"
+		if strings.contains(text, "repeatable read") do level = "repeatable read"
+		if strings.contains(text, "read uncommitted") do level = "read uncommitted"
+		stmt.value = expr_literal(p, value_string(strings.clone(level, p.alloc)))
+		return stmt
+	}
+	if p_match_keyword(p, "time") {
+		p_expect_keyword(p, "zone")
+		stmt.name = "TimeZone"
+	} else if p_match_keyword(p, "names") {
+		stmt.name = "client_encoding"
+	} else {
+		stmt.name = p_ident(p)
+		if !p_match_punct(p, "=") do p_expect_keyword(p, "to")
+	}
+	if p_match_keyword(p, "default") do return stmt
+	if _, is_setting := pg_setting(stmt.name); !is_setting && stmt.name != "TimeZone" && stmt.name != "client_encoding" {
+		stmt.value = parse_expression(p)
+		return stmt
+	}
+	// A setting's value is words, numbers and strings, as written.
+	parts := make([dynamic]string, 0, 2, p.alloc)
+	for {
+		#partial switch p.current.kind {
+		case .Quoted_Ident:
+			append(&parts, strings.concatenate({"\"", p.current.text, "\""}, p.alloc))
+		case .Ident, .String, .Number:
+			append(&parts, strings.clone(p.current.text, p.alloc))
+		case .Punct:
+			if p.current.text != "-" {
+				p_fail(p, .Sql_Syntax, "unexpected token %q", p.current.text)
+				return stmt
+			}
+			p_advance(p)
+			append(&parts, strings.concatenate({"-", p.current.text}, p.alloc))
+		case:
+			p_fail(p, .Sql_Syntax, "SET %s needs a value", stmt.name)
+			return stmt
+		}
+		p_advance(p)
+		if !p_match_punct(p, ",") do break
+	}
+	stmt.value = expr_literal(p, value_string(strings.join(parts[:], ", ", p.alloc)))
+	return stmt
 }

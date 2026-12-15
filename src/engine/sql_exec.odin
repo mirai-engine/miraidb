@@ -1271,6 +1271,16 @@ sql_exec_set :: proc(session: ^Session, stmt: Set_Stmt, params: []Value, locked 
 	// SET writes the connection's session (A5): its identity or a variable.
 	// A connection is used by one thread at a time, so no lock is taken.
 	store := session.store
+	if stmt.value == nil {
+		// RESET, or SET ... TO DEFAULT: the setting goes back to its default.
+		if stmt.all {
+			names := session_variable_names(session, context.temp_allocator)
+			for name in names do session_unset_variable(session, name)
+		} else {
+			session_unset_variable(session, stmt.name)
+		}
+		return Sql_Result{kind = .Ack, commit_seq = store.commit_seq}, ERROR_NONE
+	}
 	set_ctx := eval_context(Eval_Ctx{params = params})
 	value, eval_err := eval_expr(&set_ctx, stmt.value)
 	if eval_err.kind != .None do return {}, eval_err
@@ -1402,6 +1412,19 @@ sql_exec_show :: proc(session: ^Session, stmt: Show_Stmt, locked := false) -> (S
 			copy(result.rows, rows[:])
 			delete(rows)
 			return result, ERROR_NONE
+		}
+		// One of PostgreSQL's settings answers as PostgreSQL's SHOW does: one
+		// column named after it, what the session set or the default.
+		if setting, is_setting := pg_setting(stmt.name); is_setting {
+			sql_result_destroy(&result)
+			delete(rows)
+			out := Sql_Result{kind = .Rows, commit_seq = store.commit_seq}
+			out.columns = show_columns(strings.to_lower(setting.name, context.temp_allocator))
+			text := pg_setting_value(session, setting.name) or_else setting.value
+			out.rows = make([][]Value, 1)
+			out.rows[0] = make([]Value, 1)
+			out.rows[0][0] = value_string(strings.clone(text))
+			return out, ERROR_NONE
 		}
 		value, found := session_get_variable(session, stmt.name)
 		if !found {
