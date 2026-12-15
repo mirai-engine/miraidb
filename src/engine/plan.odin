@@ -122,7 +122,7 @@ plan_access :: proc(
 		// What this index hands over, not what the whole predicate keeps: the
 		// filter that is left runs anyway.
 		kept := stats_estimate_rows(store, table, expr, params)
-		if on_expression do kept = min(kept, PLAN_EXPRESSION_ROWS)
+		if on_expression && is_equality(expr) do kept = min(kept, PLAN_EXPRESSION_ROWS)
 		companion: ^Expr = nil
 		if !is_equality(expr) {
 			if other, found := plan_range_companion(table, ref, expr, conjuncts[:]); found {

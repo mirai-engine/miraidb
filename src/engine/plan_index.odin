@@ -11,8 +11,10 @@ import "core:strings"
 // but IS false). That is SQLite's rule.
 //
 // An expression index files each row under the value of its expression. It
-// answers an equality whose one side is that expression, written the same way,
-// and whose other side is a constant. The rows come back under every key the
+// answers a comparison (`=`, `<`, `<=`, `>`, `>=`, BETWEEN) whose one side is
+// that expression, written the same way, and whose other side is a constant.
+// A range reads the keys on its side of the constant's key, for each kind the
+// constant can be filed as, so it may hand over more rows than it keeps. The rows come back under every key the
 // constant equals: a number is filed by its kind (an integer and an unsigned
 // integer of the same value are two keys), and the index does not know which
 // kind the expression gave. The WHERE runs on every row the index hands over,
@@ -38,7 +40,7 @@ plan_index_for_column :: proc(table: ^Table, ref: Table_Ref, column: int, conjun
 }
 
 // plan_expression_index is the index over one expression that answers `expr`,
-// an equality between that expression and a constant.
+// a comparison between that expression and a constant, or a BETWEEN of it.
 plan_expression_index :: proc(
 	store: ^Store,
 	table: ^Table,
@@ -47,19 +49,39 @@ plan_expression_index :: proc(
 	conjuncts: []^Expr,
 	params: []Value,
 ) -> (int, bool) {
-	binary, is_binary := expr^.(Binary_Expr)
-	if !is_binary || binary.op != .Eq do return -1, false
 	for i in 0 ..< len(table.indexes) {
 		schema := table_index_schema(table, i)
-		if len(schema.columns) != 1 || len(schema.exprs) != 1 do continue
+		// The index's first part is the expression; parts after it narrow
+		// nothing here, and the keys that start with the expression's are the
+		// rows it holds for it.
+		if len(schema.exprs) == 0 do continue
 		part := table_index_part_expr(table, i, 0)
 		if part == nil do continue
-		value, matched := plan_part_value(table, ref, binary, part)
-		if !matched || !plan_part_probe_ready(store, part, value, params) do continue
+		if !plan_expression_answers(store, table, ref, expr, part, params) do continue
 		if len(schema.where_sql) > 0 && !plan_partial_implied(table, ref, i, conjuncts) do continue
 		return i, true
 	}
 	return -1, false
+}
+
+// plan_expression_answers says whether an index over `part` can read the rows
+// of `expr`.
+@(private)
+plan_expression_answers :: proc(store: ^Store, table: ^Table, ref: Table_Ref, expr: ^Expr, part: ^Expr, params: []Value) -> bool {
+	#partial switch e in expr^ {
+	case Binary_Expr:
+		#partial switch e.op {
+		case .Eq, .Lt, .Le, .Gt, .Ge:
+		case:
+			return false
+		}
+		value, matched := plan_part_value(table, ref, e, part)
+		return matched && plan_part_probe_ready(store, part, value, params)
+	case Between_Expr:
+		if e.negated || !plan_expr_same(table, ref, e.operand, part) do return false
+		return plan_part_probe_ready(store, part, e.low, params) && plan_part_probe_ready(store, part, e.high, params)
+	}
+	return false
 }
 
 // plan_part_value is the side of `binary` that is not the index's expression,
@@ -69,6 +91,33 @@ plan_part_value :: proc(table: ^Table, ref: Table_Ref, binary: Binary_Expr, part
 	if plan_expr_same(table, ref, binary.left, part) do return binary.right, true
 	if plan_expr_same(table, ref, binary.right, part) do return binary.left, true
 	return nil, false
+}
+
+// plan_part_collation_ready is plan_part_probe_ready without the constant: a
+// join probes with a value of the outer row.
+@(private)
+plan_part_collation_ready :: proc(store: ^Store, part: ^Expr, value: ^Expr) -> bool {
+	if _, is_column := part^.(Column_Expr); is_column do return false
+	if _, collated := collate_name(value); collated do return false
+	if name, has := collate_name(part); has && len(name) > 0 && !collation_folds(store, name) do return false
+	return true
+}
+
+// plan_expression_orders_safely says that an expression index's keys run in
+// the order an ORDER BY sorts the expression's values. A number is filed by
+// its kind, and the kinds an unsigned or 128-bit column or a boolean gives
+// sort apart from the others' (expression_probe_values), so a table with such a
+// column sorts instead.
+plan_expression_orders_safely :: proc(table: ^Table) -> bool {
+	for column in table.schema.columns {
+		#partial switch column.type.kind {
+		case .Uint, .Bool:
+			return false
+		case .Int:
+			if column.type.width == 16 do return false
+		}
+	}
+	return true
 }
 
 // plan_part_probe_ready reports whether an equality of the index's expression
@@ -234,11 +283,15 @@ candidates_from_expression :: proc(
 	index: int,
 	params: []Value,
 ) -> ([dynamic]Row_Id, bool) {
-	binary, is_binary := expr^.(Binary_Expr)
-	if !is_binary || binary.op != .Eq do return nil, false
 	part := table_index_part_expr(table, index, 0)
 	if part == nil do return nil, false
 	ref := Table_Ref{name = table.schema.name, alias = table_alias}
+	if between, is_between := expr^.(Between_Expr); is_between {
+		return candidates_from_expression_between(tx, between, table, ref, index, part, params)
+	}
+	binary, is_binary := expr^.(Binary_Expr)
+	if !is_binary do return nil, false
+	if binary.op != .Eq do return candidates_from_expression_range(tx, binary, table, ref, index, part, params)
 	value_expr, matched := plan_part_value(table, ref, binary, part)
 	if !matched || !plan_part_probe_ready(tx.store, part, value_expr, params) do return nil, false
 	value, constant := eval_constant(value_expr, params)
@@ -268,6 +321,121 @@ candidates_from_expression :: proc(
 	}
 	// Rows under two keys come back in row order, as one key's do.
 	if probes > 1 do row_ids_sort(ids[:])
+	return ids, true
+}
+
+// expression_range_keys are the keys a range over an expression starts or
+// stops at: the constant's, folded by the expression's collation, in each kind
+// the constant can be filed as (expression_probe_values).
+@(private)
+expression_range_keys :: proc(table: ^Table, part: ^Expr, value: Value) -> [dynamic]string {
+	collation, _ := collate_name(part)
+	keys := make([dynamic]string, context.temp_allocator)
+	for probe in expression_probe_values(table, part, value) {
+		folded := probe
+		if len(collation) > 0 do folded = collate_ordered_value(folded, collation)
+		key := value_key_bytes(folded)
+		append(&keys, strings.clone(string(key), context.temp_allocator))
+		delete(key)
+	}
+	return keys
+}
+
+// expression_ids_unique sorts the rows several scans handed over and drops the
+// ones two scans both found.
+@(private)
+expression_ids_unique :: proc(ids: ^[dynamic]Row_Id) {
+	row_ids_sort(ids[:])
+	kept := 0
+	for id, i in ids {
+		if i > 0 && id == ids[kept - 1] do continue
+		ids[kept] = id
+		kept += 1
+	}
+	resize(ids, kept)
+}
+
+// candidates_from_expression_range answers `expr < c`, `<=`, `>` and `>=` (or
+// the constant on the left): for each kind the constant can be filed as, the
+// keys from the start up to its key, or from its key to the end. The keys of
+// another kind on that side come along, and the WHERE drops them.
+@(private)
+candidates_from_expression_range :: proc(
+	tx: ^Tx,
+	binary: Binary_Expr,
+	table: ^Table,
+	ref: Table_Ref,
+	index: int,
+	part: ^Expr,
+	params: []Value,
+) -> ([dynamic]Row_Id, bool) {
+	value_expr, matched := plan_part_value(table, ref, binary, part)
+	if !matched || !plan_part_probe_ready(tx.store, part, value_expr, params) do return nil, false
+	value, constant := eval_constant(value_expr, params)
+	if !constant do return nil, false
+	ids := make([dynamic]Row_Id)
+	if value.kind == .Null do return ids, true
+	op := binary.op
+	// `c < expr` is `expr > c`.
+	if !plan_expr_same(table, ref, binary.left, part) {
+		#partial switch op {
+		case .Lt:
+			op = .Gt
+		case .Le:
+			op = .Ge
+		case .Gt:
+			op = .Lt
+		case .Ge:
+			op = .Le
+		}
+	}
+	for key in expression_range_keys(table, part, value) {
+		found: [dynamic]Row_Id
+		#partial switch op {
+		case .Lt:
+			found = table_index_scan(table, index, "", key, false)
+		case .Le:
+			found = table_index_scan(table, index, "", key, true)
+		case:
+			// The boundary comes along for `>`; the WHERE drops it.
+			found = table_index_scan(table, index, key, "", true)
+		}
+		append(&ids, ..found[:])
+		delete(found)
+	}
+	expression_ids_unique(&ids)
+	return ids, true
+}
+
+// candidates_from_expression_between answers `expr BETWEEN low AND high`: for
+// each kind both ends are filed as, the keys between theirs. When the two ends
+// are filed in different kinds the scan runs from the low end on, and the
+// WHERE keeps what is below the high one.
+@(private)
+candidates_from_expression_between :: proc(
+	tx: ^Tx,
+	between: Between_Expr,
+	table: ^Table,
+	ref: Table_Ref,
+	index: int,
+	part: ^Expr,
+	params: []Value,
+) -> ([dynamic]Row_Id, bool) {
+	if !plan_part_probe_ready(tx.store, part, between.low, params) || !plan_part_probe_ready(tx.store, part, between.high, params) do return nil, false
+	low, low_ok := eval_constant(between.low, params)
+	high, high_ok := eval_constant(between.high, params)
+	if !low_ok || !high_ok do return nil, false
+	ids := make([dynamic]Row_Id)
+	if low.kind == .Null || high.kind == .Null do return ids, true
+	lows := expression_range_keys(table, part, low)
+	highs := expression_range_keys(table, part, high)
+	paired := len(lows) == len(highs)
+	for key, i in lows {
+		found := table_index_scan(table, index, key, paired ? highs[i] : "", true)
+		append(&ids, ..found[:])
+		delete(found)
+	}
+	expression_ids_unique(&ids)
 	return ids, true
 }
 

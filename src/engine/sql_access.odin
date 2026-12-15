@@ -317,14 +317,29 @@ index_order_for :: proc(
 	}
 	// An index hands NULL over first: PostgreSQL's order puts it last.
 	if tx_session(tx).postgres do return index, false, false
+	// A partial index holds only the rows its WHERE keeps: it orders the
+	// statement's rows when the statement's WHERE implies it. An expression
+	// index orders by its expression (plan_index.odin).
+	conjuncts := make([dynamic]^Expr, context.temp_allocator)
+	split_and(stmt.where_clause, &conjuncts)
 	for &candidate, position in table.indexes {
 		if index_is_paged(&candidate) do continue
-		// A partial or expression index does not hold every row by its columns.
-		if !index_is_plain(candidate.schema) do continue
+		if len(candidate.schema.where_sql) > 0 && !plan_partial_implied(table, ref, position, conjuncts[:]) do continue
+		if len(candidate.schema.exprs) > 0 && !plan_expression_orders_safely(table) do continue
 		if len(candidate.schema.columns) != len(stmt.order_by) do continue
 		if direction && !candidate.unique do continue
 		matched := true
 		for item, i in stmt.order_by {
+			if part := table_index_part_expr(table, position, i); part != nil {
+				// A program's collation is not folded into the keys, so they do
+				// not run in its order.
+				name, collated := collate_name(part)
+				if !plan_expr_same(table, ref, item.expr, part) || (collated && len(name) > 0 && !collation_folds(tx.store, name)) {
+					matched = false
+					break
+				}
+				continue
+			}
 			reference, is_column := item.expr^.(Column_Expr)
 			if !is_column {
 				matched = false
@@ -354,6 +369,9 @@ Index_Probe :: struct {
 	index:  int,
 	column: int,
 	value:  ^Expr,
+	// part is the inner expression an expression index files, when the probe
+	// reads one (column is then -1).
+	part:   ^Expr,
 }
 
 // join_index_probe reads the ON clause of one join step and finds an equality it
@@ -371,20 +389,31 @@ join_index_probe :: proc(
 	conjuncts := make([dynamic]^Expr)
 	defer delete(conjuncts)
 	split_and(predicate, &conjuncts)
+	ref := Table_Ref{name = table.schema.name, alias = alias}
 	for expr in conjuncts {
 		binary, is_binary := expr^.(Binary_Expr)
 		if !is_binary || binary.op != .Eq do continue
 		// Either side may be the inner column; the other is the value to probe.
 		sides := [2][2]^Expr{{binary.left, binary.right}, {binary.right, binary.left}}
 		for side in sides {
+			// An expression index of the inner table whose expression this side
+			// is: the probe reads the keys of the outer value (DE-05).
+			for i in 0 ..< len(table.indexes) {
+				part := table_index_part_expr(table, i, 0)
+				if part == nil || !plan_expr_same(table, ref, side[0], part) do continue
+				if !plan_part_collation_ready(statement_store(), part, side[1]) do continue
+				if len(table_index_schema(table, i).where_sql) > 0 && !plan_partial_implied(table, ref, i, conjuncts[:]) do continue
+				return Index_Probe{index = i, column = -1, value = side[1], part = part}, true
+			}
 			reference, is_column := side[0]^.(Column_Expr)
 			if !is_column do continue
 			if len(reference.table) > 0 && !qualifier_names(reference.table, table.schema.name, alias) do continue
 			column_index, found := schema_column_index(&table.schema, reference.name)
 			if !found do continue
 			for &index, i in table.indexes {
-				if len(index.schema.columns) == 0 do continue
-				if !index_is_plain(index.schema) do continue
+				if len(index.schema.columns) == 0 || len(index.schema.exprs) > 0 do continue
+				// A partial index answers when the ON clause implies its WHERE.
+				if len(index.schema.where_sql) > 0 && !plan_partial_implied(table, ref, i, conjuncts[:]) do continue
 				// A probe answers an index that leads with the column it binds.
 				if index.schema.columns[0] != column_index do continue
 				return Index_Probe{index = i, column = column_index, value = side[1]}, true
@@ -413,6 +442,7 @@ join_probe_rows :: proc(
 		error_free(&eval_err)
 		return nil, false
 	}
+	if probe.part != nil do return join_probe_expression_rows(tx, table, name, probe, value, column_affinity(ctx, probe.value))
 	coerced, coerce_err := value_coerce(value, table.schema.columns[probe.column].type)
 	if coerce_err.kind != .None {
 		error_free(&coerce_err)
@@ -439,6 +469,48 @@ join_probe_rows :: proc(
 	defer delete(key)
 	ids := table_index_scan_prefix(table, probe.index, string(key))
 	defer delete(ids)
+	for id in ids {
+		if row, exists := tx_get(tx, name, id); exists do append(&rows, row)
+	}
+	return rows, true
+}
+
+// join_probe_expression_rows reads the rows an expression index files under
+// the outer value, in each kind the value can be filed as, in row order.
+@(private)
+join_probe_expression_rows :: proc(tx: ^Tx, table: ^Table, name: string, probe: Index_Probe, value: Value, outer: Column_Affinity) -> (rows: [dynamic]Row, ok: bool) {
+	if value.kind == .Null do return rows, true
+	// The comparison gives the expression (which has no affinity) the outer
+	// column's: a numeric one makes a text value of the expression a number,
+	// which no key of the outer value finds, so that join scans. A text one
+	// makes a number of the expression text: the number the outer text reads
+	// as is probed too.
+	if outer == .Numeric do return nil, false
+	values := make([dynamic]Value, context.temp_allocator)
+	append(&values, ..expression_probe_values(table, probe.part, value))
+	if (outer == .Text || outer == .Blob) && value.kind == .String {
+		if number, is_number := value_parse_number(value.s); is_number do append(&values, ..expression_probe_values(table, probe.part, number))
+	}
+	collation, _ := collate_name(probe.part)
+	ids := make([dynamic]Row_Id, context.temp_allocator)
+	seen := make([dynamic]string, context.temp_allocator)
+	for candidate in values {
+		folded := candidate
+		if len(collation) > 0 do folded = collate_ordered_value(folded, collation)
+		key := value_key_bytes(folded)
+		repeated := false
+		for earlier in seen do if earlier == string(key) do repeated = true
+		if repeated {
+			delete(key)
+			continue
+		}
+		append(&seen, strings.clone(string(key), context.temp_allocator))
+		found := table_index_scan_prefix(table, probe.index, string(key))
+		delete(key)
+		append(&ids, ..found[:])
+		delete(found)
+	}
+	row_ids_sort(ids[:])
 	for id in ids {
 		if row, exists := tx_get(tx, name, id); exists do append(&rows, row)
 	}

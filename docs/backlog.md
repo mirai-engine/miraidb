@@ -50,7 +50,7 @@ Rules for this file:
 | D23 | closed: a refused allocation fails its statement with `.Out_Of_Memory` (`SQLITE_NOMEM`); `test_allocation_failure_walk` | — | — |
 | D24 | closed: `scripts/mirror_fuzz.py` passes 20 seeds of 400 statements against SQLite, a CI gate | — | — |
 | D34 | the threaded suite is green on Linux and Windows, and runs under AddressSanitizer on Windows in CI (`scripts/asan_suite.py`); the Linux CI machine's musl has no sanitizer runtime | the sanitized suite on a glibc Linux | S |
-| D36 | closed: the planner reads a partial index the query implies and an expression index for an equality with its expression; `test_partial_and_expression_indexes_answer_as_sqlite`, `scripts/plan_check.py` | — | — |
+| D36 | closed: the planner reads a partial index the query implies and an expression index for an equality, a range, an ORDER BY or a join on its expression; `test_partial_and_expression_indexes_answer_as_sqlite`, `scripts/plan_check.py` | — | — |
 | D37 | `multiwrite01` is ~1.3× SQLite (speed only): the schema changes still re-encode the file, and a connection catches up by reading it whole | schema changes the mirror patches, a catch-up by pages, time it in CI | M |
 | S8 | the `sqlite3_*` facade exports all 306 functions SQLite's `sqlite.h.in` declares | done (3.6): the WAL and snapshot calls answer as a rollback-journal database does; WAL itself is DE-85 | — |
 | D39 | PostgreSQL's surface is not measured in CI; its catalog is `pg_tables` only | a probe gate, the catalog drivers and ORMs read, PostgreSQL's `GRANT` and `CREATE POLICY` | L |
@@ -676,9 +676,14 @@ scan, and the differential corpus queries both indexes it creates.
 
 A range reads a partial index as an equality does.
 
-**Left, not tracked:** a range through an expression index, an `ORDER BY` or a
-join probe through a partial or expression one, and an index over several parts
-of which one is an expression; each still scans as before.
+**Then (T11, DE-05):** a range (`<`, `<=`, `>`, `>=`, `BETWEEN`) through an
+expression index, in each kind the constant can be filed as; an `ORDER BY` read
+from a partial index the `WHERE` implies or from an expression index (not on a
+table with an unsigned, 128-bit or boolean column, whose numbers file apart,
+nor under a program's collation); a join probe through either, giving the
+expression the outer column's affinity; and an index over several parts that
+leads with an expression. `test_order_by_and_joins_read_partial_and_expression_indexes`
+checks rows and plans against SQLite.
 
 ## D37 — Catching up with a shared file
 

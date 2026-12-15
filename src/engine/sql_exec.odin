@@ -1698,6 +1698,10 @@ explain_query_plan_detail :: proc(line: string) -> string {
 	if strings.has_prefix(line, "join ") {
 		rest := line[len("join "):]
 		if cut := strings.index(rest, " ("); cut >= 0 do rest = rest[:cut]
+		// `join b using index b_x` probes that index, as SQLite says it.
+		if cut := strings.index(rest, " using index "); cut >= 0 {
+			return fmt.aprintf("SEARCH %s USING INDEX %s", rest[:cut], rest[cut + len(" using index "):])
+		}
 		return fmt.aprintf("SEARCH %s", rest)
 	}
 	if strings.has_prefix(line, "order by") {

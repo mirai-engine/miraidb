@@ -152,7 +152,10 @@ is true for, and a query reads it when its own terms imply that `WHERE`: each
 term of the index's is one of the query's, written the same way, or is
 `x IS NOT NULL` where the query compares `x`. An index over an expression
 (`CREATE INDEX by_mail ON users (lower(email))`) answers an equality between
-that expression, written the same way, and a constant: `WHERE lower(email) = ?`.
+that expression, written the same way, and a constant: `WHERE lower(email) = ?`,
+a range or a `BETWEEN` of it, an `ORDER BY` of it, and a join on it. An
+`ORDER BY` reads a partial index too when the `WHERE` implies the index's, and
+so does a join when its `ON` does.
 A comparison under another collation than the index's (`lower(email) = 'a'
 COLLATE NOCASE`) scans, as SQLite does. ANALYZE measures columns, not
 expressions: an equality with an indexed expression is priced at 10 rows, as
