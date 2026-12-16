@@ -290,6 +290,17 @@ BLOCKS: list[list[str]] = [
         "CREATE TABLE dv(a TEXT DEFAULT 'it''s', b INT DEFAULT 5, c INT DEFAULT (1 + 2), d TEXT DEFAULT CURRENT_TIMESTAMP, e REAL DEFAULT -1.5, f BLOB DEFAULT x'ab', g DEFAULT NULL, h DEFAULT +7, i DEFAULT TRUE, j TEXT DEFAULT '', k TEXT NOT NULL DEFAULT 'x' CHECK (k <> 'DEFAULT 9'), l INT DEFAULT(4), m TEXT CHECK (m <> 'a') DEFAULT 'z', n INT DEFAULT - 2)",
         "SELECT name, dflt_value FROM pragma_table_info('dv') ORDER BY cid",
     ],
+    # ADD COLUMN reads a signed number as the literal it is.
+    [
+        "CREATE TABLE ac(a)",
+        "INSERT INTO ac VALUES (1)",
+        "ALTER TABLE ac ADD COLUMN b INT DEFAULT -3",
+        "ALTER TABLE ac ADD COLUMN c REAL DEFAULT +2.5",
+        "ALTER TABLE ac ADD COLUMN d INT DEFAULT (-4)",
+        "ALTER TABLE ac ADD COLUMN e INT DEFAULT - 5",
+        "SELECT * FROM ac",
+        "SELECT name, dflt_value FROM pragma_table_info('ac') ORDER BY cid",
+    ],
     # Tuning pragmas keep what a connection sets, as SQLite does (DE-87).
     # Each statement runs on a connection of its own here: the reads see the
     # defaults and the sets answer what they set;

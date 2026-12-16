@@ -550,6 +550,22 @@ test_pragma_table_info_answers_the_declaration :: proc(t: ^testing.T) {
 	testing.expect_value(t, scalar(t, store, "SELECT \"notnull\" FROM pragma_table_info('rb')").i, i64(0))
 }
 
+// ADD COLUMN reads a signed number as a literal, as SQLite 3.54.1 does, and
+// the row already there takes it.
+@(test)
+test_add_column_reads_a_signed_default :: proc(t: ^testing.T) {
+	store := fresh_db(t, "add_column_signed")
+	if store == nil do return
+	defer cleanup_db(store, "add_column_signed")
+	run_done(t, store, "CREATE TABLE ac (a)")
+	run_done(t, store, "INSERT INTO ac VALUES (1)")
+	run_done(t, store, "ALTER TABLE ac ADD COLUMN b INT DEFAULT -3")
+	run_done(t, store, "ALTER TABLE ac ADD COLUMN c REAL DEFAULT +2.5")
+	run_done(t, store, "ALTER TABLE ac ADD COLUMN d INT DEFAULT (-4)")
+	testing.expect_value(t, scalar(t, store, "SELECT b || ',' || c || ',' || d FROM ac").s, "-3,2.5,-4")
+	testing.expect_value(t, scalar(t, store, "SELECT group_concat(dflt_value, '|') FROM pragma_table_info('ac') WHERE name <> 'a'").s, "-3|+2.5|-4")
+}
+
 @(test)
 test_update_of_triggers :: proc(t: ^testing.T) {
 	// UPDATE OF fires only when the SET names one of its columns (the value

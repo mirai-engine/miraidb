@@ -1045,11 +1045,12 @@ parse_alter_table :: proc(p: ^Parser) -> Statement {
 		stmt.column.not_null = true
 	}
 	if p_match_keyword(p, "default") {
-		expr := parse_primary(p)
-		if literal, is_literal := expr^.(Literal_Expr); is_literal {
+		// A signed number is a literal too, as SQLite reads it: `DEFAULT -3`.
+		expr := parse_unary(p)
+		if value, is_literal := added_default_literal(expr); is_literal {
 			stmt.column.has_default = true
-			stmt.column.default_value = literal.value
-			if stmt.column.not_null && literal.value.kind == .Null {
+			stmt.column.default_value = value
+			if stmt.column.not_null && value.kind == .Null {
 				p_fail(p, .Sql_Syntax, "a NOT NULL column cannot default to NULL")
 			}
 		} else {
@@ -1057,6 +1058,34 @@ parse_alter_table :: proc(p: ^Parser) -> Statement {
 		}
 	}
 	return stmt
+}
+
+// added_default_literal reads an added column's default: a literal, or a
+// number under a sign.
+@(private)
+added_default_literal :: proc(expr: ^Expr) -> (Value, bool) {
+	if expr == nil do return {}, false
+	#partial switch node in expr^ {
+	case Literal_Expr:
+		return node.value, true
+	case Unary_Expr:
+		if node.op != .Neg && node.op != .Plus do return {}, false
+		operand, is_literal := added_default_literal(node.operand)
+		if !is_literal do return {}, false
+		#partial switch operand.kind {
+		case .Int, .Uint, .Float:
+		case:
+			return {}, false
+		}
+		if node.op == .Plus do return operand, true
+		negated, err := eval_unary(.Neg, operand)
+		if err.kind != .None {
+			error_free(&err)
+			return {}, false
+		}
+		return negated, true
+	}
+	return {}, false
 }
 
 @(private)
