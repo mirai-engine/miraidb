@@ -8526,6 +8526,43 @@ test_column_collation_and_generated :: proc(t: ^testing.T) {
 	db.store_close(reopened)
 }
 
+// A table the export cannot keep the text of (a generated column) is declared
+// again from the engine's model, and a text DEFAULT is written as its literal.
+// That literal lives in the temporary allocator: freeing it with the default
+// one corrupted the heap of every program that wrote such a table to a file.
+@(test)
+test_export_rebuilt_table_text_default :: proc(t: ^testing.T) {
+	store := fresh_db(t, "rebuilt_default")
+	if store == nil do return
+	defer cleanup_db(store, "rebuilt_default")
+	run_done(t, store, "CREATE TABLE gx (a INT, b INT GENERATED ALWAYS AS (a * 2) VIRTUAL, c TEXT NOT NULL DEFAULT 'it''s')")
+	run_done(t, store, "INSERT INTO gx (a) VALUES (3)")
+
+	path := "_test_rebuilt_default.sqlite"
+	os.remove(path)
+	defer remove_db_files(path)
+	_, _, export_err := db.sqlite_file_write(store, path)
+	if !testing.expectf(t, db.error_ok(export_err), "export: %s", export_err.message) do return
+	imported, import_err := db.embed_open(path)
+	if !testing.expectf(t, db.error_ok(import_err), "import: %s", import_err.message) do return
+	defer db.embed_close(imported)
+	// The rebuilt declaration keeps the default, quote and all: a row that
+	// leaves the column out reads it.
+	insert := db.embed_prepare(imported, "INSERT INTO gx (a) VALUES (4)")
+	if testing.expect(t, insert != nil) {
+		_, step_err := db.embed_step(insert)
+		testing.expect(t, db.error_drop(step_err))
+		db.embed_finalize(insert)
+	}
+	stmt := db.embed_prepare(imported, "SELECT group_concat(c, '|') FROM gx")
+	if testing.expect(t, stmt != nil) {
+		_, step_err := db.embed_step(stmt)
+		testing.expect(t, db.error_drop(step_err))
+		testing.expect_value(t, db.embed_column_text(stmt, 0), "it's|it's")
+		db.embed_finalize(stmt)
+	}
+}
+
 // A column JOIN ... USING (or NATURAL JOIN) shares is the join's, unqualified:
 // the left side's value, or the right side's where an outer join left the
 // left one NULL. Every answer here is SQLite 3.54.1's.

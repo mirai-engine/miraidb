@@ -930,10 +930,9 @@ sqlite_master_sql :: proc(table: ^Table, store: ^Store = nil) -> string {
 		if column.has_default && len(column.default_sql) == 0 {
 			#partial switch column.default_value.kind {
 			case .Int, .Uint, .Float, .String:
-				literal := value_sql_literal(column.default_value)
+				// The literal lives in the temporary allocator.
 				strings.write_string(&builder, " DEFAULT ")
-				strings.write_string(&builder, literal)
-				if column.default_value.kind == .String do delete(literal)
+				strings.write_string(&builder, value_sql_literal(column.default_value))
 			}
 		}
 		if len(column.default_sql) > 0 {
