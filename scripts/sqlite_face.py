@@ -284,6 +284,12 @@ BLOCKS: list[list[str]] = [
         "SELECT gp.id, gq.id, gr.id FROM gp LEFT JOIN (gq JOIN gr ON gq.k = gr.k AND gr.id > 1) ON gp.k = gq.k AND gq.id < 5",
         "SELECT gp.id, gq.id, gr.id FROM gp LEFT JOIN (gq JOIN gr ON gq.k = gr.k) ON gp.k = gq.k WHERE gr.id IS NULL",
     ],
+    # dflt_value is the DEFAULT as written: a string with its quotes, an
+    # expression without its parentheses, a keyword as spelled (DE-96).
+    [
+        "CREATE TABLE dv(a TEXT DEFAULT 'it''s', b INT DEFAULT 5, c INT DEFAULT (1 + 2), d TEXT DEFAULT CURRENT_TIMESTAMP, e REAL DEFAULT -1.5, f BLOB DEFAULT x'ab', g DEFAULT NULL, h DEFAULT +7, i DEFAULT TRUE, j TEXT DEFAULT '', k TEXT NOT NULL DEFAULT 'x' CHECK (k <> 'DEFAULT 9'), l INT DEFAULT(4), m TEXT CHECK (m <> 'a') DEFAULT 'z', n INT DEFAULT - 2)",
+        "SELECT name, dflt_value FROM pragma_table_info('dv') ORDER BY cid",
+    ],
     # Tuning pragmas keep what a connection sets, as SQLite does (DE-87).
     # Each statement runs on a connection of its own here: the reads see the
     # defaults and the sets answer what they set;

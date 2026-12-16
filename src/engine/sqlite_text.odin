@@ -439,3 +439,123 @@ sql_text_declared_types :: proc(text: string, alloc: mem.Allocator, normalize :=
 	}
 	return out
 }
+
+// sql_text_default_texts reads each column's DEFAULT from a CREATE TABLE
+// text, as pragma table_info answers it: the term as written, a string with
+// its quotes, a parenthesised expression without its parentheses. A column
+// without a DEFAULT has no entry.
+sql_text_default_texts :: proc(text: string, alloc: mem.Allocator) -> map[string]string {
+	out := make(map[string]string, 8, alloc)
+	for item in sqlite_table_items(text, context.temp_allocator) {
+		column, is_column := sqlite_parse_column(item, context.temp_allocator)
+		if !is_column do continue
+		if term, found := sql_text_default_term(item); found {
+			out[strings.to_lower(column.name, alloc)] = strings.clone(term, alloc)
+		}
+	}
+	return out
+}
+
+// sql_text_default_term finds the DEFAULT keyword of one column definition,
+// a word of its own outside quotes, and returns the term after it. `SET
+// DEFAULT` is a foreign key's action and `BY DEFAULT` an identity's, not the
+// column's default.
+@(private)
+sql_text_default_term :: proc(item: string) -> (string, bool) {
+	in_quote: u8 = 0
+	previous := ""
+	i := 0
+	for i < len(item) {
+		c := item[i]
+		if in_quote != 0 {
+			if c == in_quote do in_quote = 0
+			i += 1
+			continue
+		}
+		switch c {
+		case '"', '\'', '`':
+			in_quote = c
+		case '[':
+			in_quote = ']'
+		}
+		if !sqlite_word_byte(upper_byte(c)) {
+			i += 1
+			continue
+		}
+		end := i
+		for end < len(item) && sqlite_word_byte(upper_byte(item[end])) do end += 1
+		word := item[i:end]
+		if strings.equal_fold(word, "DEFAULT") && !strings.equal_fold(previous, "SET") && !strings.equal_fold(previous, "BY") {
+			return sql_text_term(strings.trim_left(item[end:], " \t\r\n")), true
+		}
+		previous = word
+		i = end
+	}
+	return "", false
+}
+
+// sql_text_term is the first term of a text: a parenthesised expression (its
+// inside), a quoted string or blob (quotes kept), or a signed word or number.
+@(private)
+sql_text_term :: proc(text: string) -> string {
+	if len(text) == 0 do return ""
+	switch text[0] {
+	case '(':
+		depth := 0
+		in_quote: u8 = 0
+		for i in 0 ..< len(text) {
+			c := text[i]
+			if in_quote != 0 {
+				if c == in_quote do in_quote = 0
+				continue
+			}
+			switch c {
+			case '"', '\'', '`':
+				in_quote = c
+			case '[':
+				in_quote = ']'
+			case '(':
+				depth += 1
+			case ')':
+				depth -= 1
+				if depth == 0 do return strings.trim_space(text[1:i])
+			}
+		}
+		return text
+	case '\'', '"', '`', '[':
+		return text[:sql_text_quoted_end(text, 0)]
+	case 'x', 'X':
+		if len(text) > 1 && text[1] == '\'' do return text[:sql_text_quoted_end(text, 1)]
+	}
+	end := 0
+	if text[0] == '+' || text[0] == '-' {
+		end = 1
+		for end < len(text) && is_sqlite_space(text[end]) do end += 1
+	}
+	for end < len(text) && !is_sqlite_space(text[end]) && text[end] != ',' && text[end] != ')' do end += 1
+	return text[:end]
+}
+
+// sql_text_quoted_end is the end of the quoted text starting at `at`, past its
+// closing quote; a doubled quote stays inside.
+@(private)
+sql_text_quoted_end :: proc(text: string, at: int) -> int {
+	closing := text[at] == '[' ? u8(']') : text[at]
+	i := at + 1
+	for i < len(text) {
+		if text[i] == closing {
+			if closing != ']' && i + 1 < len(text) && text[i + 1] == closing {
+				i += 2
+				continue
+			}
+			return i + 1
+		}
+		i += 1
+	}
+	return len(text)
+}
+
+@(private)
+upper_byte :: proc(c: u8) -> u8 {
+	return c >= 'a' && c <= 'z' ? c - 32 : c
+}

@@ -393,11 +393,20 @@ sql_exec_pragma :: proc(store: ^Store, body: string, locked: bool, tx: ^Tx = nil
 				if view_result, is_view := pragma_view_info(store, tx, argument); is_view do return view_result, ERROR_NONE
 				if catalog_result, is_catalog := pragma_catalog_info(store, tx, argument); is_catalog do return catalog_result, ERROR_NONE
 			}
+			if name == "table_xinfo" do return pragma_result([]string{"cid", "name", "type", "notnull", "dflt_value", "pk", "hidden"}, nil, store.commit_seq), ERROR_NONE
 			return pragma_result([]string{"cid", "name", "type", "notnull", "dflt_value", "pk"}, nil, store.commit_seq), ERROR_NONE
 		}
+		// table_xinfo adds `hidden`: 2 for a generated column SQLite computes
+		// when read (VIRTUAL, its default), 3 for one it stores; table_info
+		// leaves generated columns out and counts the others from 0.
+		extended := name == "table_xinfo"
 		result := Sql_Result{kind = .Rows, commit_seq = store.commit_seq}
-		result.columns = pragma_columns("cid", "name", "type", "notnull", "dflt_value", "pk")
-		result.rows = make([][]Value, len(table.schema.columns))
+		if extended {
+			result.columns = pragma_columns("cid", "name", "type", "notnull", "dflt_value", "pk", "hidden")
+		} else {
+			result.columns = pragma_columns("cid", "name", "type", "notnull", "dflt_value", "pk")
+		}
+		rows := make([dynamic][]Value, 0, len(table.schema.columns))
 		// The type is the one the column was declared with, as SQLite answers:
 		// from the text the table was created with, or the file's own text
 		// for an imported table; the engine's type name otherwise.
@@ -408,10 +417,24 @@ sql_exec_pragma :: proc(store: ^Store, body: string, locked: bool, tx: ^Tx = nil
 				table_text, has_text = kept.sql, true
 			}
 		}
-		if has_text do declared = sql_text_declared_types(table_text, context.temp_allocator)
+		// The default is answered as written, the same way: a string keeps its
+		// quotes and an expression its spelling (DE-96).
+		defaults: map[string]string
+		// A rowid alias declared NOT NULL says so too, as SQLite answers it.
+		declared_not_null: map[string]bool
+		if has_text {
+			declared = sql_text_declared_types(table_text, context.temp_allocator)
+			defaults = sql_text_default_texts(table_text, context.temp_allocator)
+			declared_not_null = make(map[string]bool, 8, context.temp_allocator)
+			for text_column in sqlite_columns_from_sql(table_text, context.temp_allocator) {
+				if text_column.not_null do declared_not_null[strings.to_lower(text_column.name, context.temp_allocator)] = true
+			}
+		}
 		for column, i in table.schema.columns {
-			row := make([]Value, 6)
-			row[0] = value_int(i64(i))
+			if column.generated && !extended do continue
+			row := make([]Value, extended ? 7 : 6)
+			row[0] = value_int(i64(len(rows)))
+			if extended do row[0] = value_int(i64(i))
 			row[1] = pragma_text(column.name)
 			if type_text, has_type := declared[strings.to_lower(column.name, context.temp_allocator)]; has_type {
 				row[2] = pragma_text(type_text)
@@ -422,15 +445,27 @@ sql_exec_pragma :: proc(store: ^Store, body: string, locked: bool, tx: ^Tx = nil
 			// its NULL becomes the next rowid rather than a refusal.
 			rowid_alias := len(table.schema.primary_key) == 1 && table.schema.primary_key[0] == i &&
 				column.type.kind == .Int && !table.schema.without_rowid
-			row[3] = value_int(column.not_null && !rowid_alias ? 1 : 0)
-			if column.has_default {
+			not_null := column.not_null && !rowid_alias
+			if declared_not_null[strings.to_lower(column.name, context.temp_allocator)] do not_null = true
+			row[3] = value_int(not_null ? 1 : 0)
+			if default_text, has_default_text := defaults[strings.to_lower(column.name, context.temp_allocator)]; has_default_text {
+				row[4] = value_string(strings.clone(default_text))
+			} else if len(column.default_sql) > 0 {
+				row[4] = value_string(strings.clone(column.default_sql))
+			} else if column.has_default {
 				row[4] = value_string(value_format(column.default_value, context.allocator))
 			} else {
 				row[4] = value_null()
 			}
 			row[5] = value_int(is_pragma_pk(table.schema.primary_key, i) ? 1 : 0)
-			result.rows[i] = row
+			if extended {
+				hidden: i64 = 0
+				if column.generated do hidden = pragma_generated_stored(table_text, column.name) ? 3 : 2
+				row[6] = value_int(hidden)
+			}
+			append(&rows, row)
 		}
+		result.rows = rows[:]
 		return result, ERROR_NONE
 	case "index_list":
 		table, found := pragma_table(store, tx, argument)
@@ -1488,4 +1523,17 @@ pragma_session :: proc(store: ^Store, tx: ^Tx, session: ^Session) -> ^Session {
 	if tx != nil do return tx_session(tx)
 	if session != nil do return session
 	return &store.default_session
+}
+
+// pragma_generated_stored says a generated column was declared STORED: the
+// word in its own definition in the table's CREATE text. The schema does not
+// keep it, and SQLite's default, VIRTUAL, is what a column without the word is.
+@(private)
+pragma_generated_stored :: proc(table_text, column_name: string) -> bool {
+	for item in sqlite_table_items(table_text, context.temp_allocator) {
+		column, is_column := sqlite_parse_column(item, context.temp_allocator)
+		if !is_column || !strings.equal_fold(column.name, column_name) do continue
+		return sqlite_has_word(strings.to_upper(item, context.temp_allocator), "STORED")
+	}
+	return false
 }
