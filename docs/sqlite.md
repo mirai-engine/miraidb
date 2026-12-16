@@ -174,6 +174,20 @@ page cache, memory map or WAL. The native format answers what the engine does,
 as the classes above say. `secure_delete` and `locking_mode=EXCLUSIVE` stay as
 they are on both, as they would promise what the engine does not do.
 
+`pragma table_info` and `table_xinfo` answer the declaration as SQLite does,
+since it is what an ORM's reflection reads: the declared type, `dflt_value`
+as written (a string with its quotes, an expression without its parentheses,
+`CURRENT_TIMESTAMP` as spelled), `notnull` for a rowid alias declared NOT
+NULL, and xinfo's `hidden` (2 for a VIRTUAL generated column, 3 for a STORED
+one; `table_info` leaves them out). `scripts/sqlite_orm.py` (a CI gate where
+SQLAlchemy is installed) runs one SQLAlchemy 2 program through the facade and
+through SQLite on a file: `create_all`, the reflection Alembic's
+autogenerate reads (again after a reopen), relationships loaded three ways,
+savepoints, cascades, `ON CONFLICT`, windows, CTEs and a batch migration's
+copy and rename, each with SQLite's answer. A generated column does not yet
+survive a reopen of a file the facade wrote: the table is declared again from
+the engine's model, which writes it as a plain column.
+
 `user_version` and `application_id` are 32-bit integers stored with the data
 (the internal table `_sqlite_header`), as SQLite keeps them in the file header:
 every connection sees them, a reopen reads them back, the transaction they are

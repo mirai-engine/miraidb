@@ -200,6 +200,13 @@ def build_gates(args: argparse.Namespace) -> list[Gate]:
             # The statements AUDIT-14 found answering wrong on the SQLite face,
             # through the facade and through SQLite: the same answers.
             gates.append(Gate("SQLite face vs SQLite", [args.windows_python, "scripts/sqlite_face.py"]))
+            # An ORM on the facade (DE-96): SQLAlchemy's schema, objects and
+            # statements, through the facade and through SQLite, the same
+            # answers. An installed package: skipped, and said, where missing.
+            if args.list or windows_python_has(args.windows_python, "sqlalchemy"):
+                gates.append(Gate("SQLAlchemy on the facade", [args.windows_python, "scripts/sqlite_orm.py"]))
+            else:
+                print("ci: SQLAlchemy is not installed for the Windows Python; skipping the facade ORM gate")
             # Two processes on one SQLite file, through the facade and through
             # SQLite itself: SQLite's locks and change counter, across processes.
             gates.append(
