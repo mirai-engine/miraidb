@@ -259,10 +259,14 @@ def main() -> int:
         # NET-2, NET-6).
         status, result = http_query(port, "CREATE VIEW mine AS SELECT 1 AS one", token)
         check("HTTP: a client creates a view, which the engine records in _view", status == 200 and "is the host's" not in str(result), (status, result))
-        for statement in ("CREATE TABLE _leak (v TEXT)", "UPDATE _view SET sql = 'SELECT 2' WHERE name = 'mine'",
+        for statement in ("CREATE TABLE _policy (v TEXT)", "UPDATE _view SET sql = 'SELECT 2' WHERE name = 'mine'",
                           "PRAGMA synchronous = OFF", "PRAGMA history_retention = 'commits=1'"):
             status, result = http_query(port, statement, token)
             check(f"HTTP: a client may not run {statement}", "is the host's" in str(result), (status, result))
+        # A name with a leading `_` that is none of the engine's is the
+        # client's own table (DE-115).
+        status, result = http_query(port, "CREATE TABLE __EFMigrationsHistory (id TEXT PRIMARY KEY)", token)
+        check("HTTP: a client creates its own table named with a leading _", status == 200 and "is the host's" not in str(result), (status, result))
 
         connection, status_line, pending = ws_connect(port)
         check("WebSocket: the upgrade completes", b"101" in status_line, status_line)
