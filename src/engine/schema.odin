@@ -413,6 +413,9 @@ Table_Schema :: struct {
 	// ephemeral marks a temporary table: it is applied but never logged, so it
 	// disappears on reopen.
 	ephemeral:            bool,
+	// derived marks the table a statement made of a subquery or a CTE it
+	// reads: it has no rowid to answer, as in SQLite (DE-119). Never stored.
+	derived:              bool,
 	// event marks an append-only table: rows can be inserted and read but not
 	// updated, deleted or truncated.
 	event:                bool,

@@ -175,11 +175,13 @@ eval_expr :: proc(ctx: ^Eval_Ctx, expr: ^Expr) -> (Value, Error) {
 		}
 		if !found && rowid_alias_name(e.name) {
 			// One reachable table with a rowid answers; two make the name
-			// ambiguous, as they do in SQLite.
+			// ambiguous, as they do in SQLite. A subquery or a CTE the
+			// statement materialized has none (DE-119).
 			rowid: Value
 			reachable := 0
 			for source in ctx.sources {
 				if source.table == nil || source.hidden_unqualified do continue
+				if source.table.schema.derived do continue
 				candidate, has_rowid := rowid_value(source)
 				if !has_rowid do continue
 				rowid = candidate

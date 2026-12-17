@@ -412,6 +412,7 @@ materialize_result_table :: proc(
 	schema := Table_Schema {
 		name    = strings.clone(name, tx.alloc),
 		columns = columns,
+		derived = true,
 	}
 	table, table_err := table_create(&schema)
 	if table_err.kind != .None do return nil, table_err
@@ -874,6 +875,7 @@ tx_materialize_recursive_cte :: proc(tx: ^Tx, cte: Cte, params: []Value, probe: 
 	table, table_err := table_create(&Table_Schema {
 		name    = strings.clone(cte.name, tx.alloc),
 		columns = columns,
+		derived = true,
 	})
 	if table_err.kind != .None do return nil, table_err
 	append(&tx.temp_tables, table)

@@ -534,6 +534,11 @@ BLOCKS: list[list[str]] = [
         "@names SELECT rowid, * FROM r",
         "@names SELECT _rowid_, oid, r.rowid, rowid AS x FROM r",
         "@names SELECT r.rowid FROM r JOIN r AS s ON s.a = r.a",
+        # A subquery beside a table has no rowid: the table's answers (DE-119).
+        "@names SELECT rowid, k FROM r, (SELECT 1 AS k)",
+        "SELECT rowid, k FROM (SELECT 2 AS k), r",
+        "WITH w AS (SELECT 3 AS k) SELECT rowid, k FROM r JOIN w",
+        "WITH RECURSIVE w(k) AS (SELECT 1 UNION ALL SELECT k + 1 FROM w WHERE k < 2) SELECT rowid, k FROM r JOIN w ORDER BY k",
         "CREATE TABLE r3 (a INTEGER PRIMARY KEY, oid)",
         "INSERT INTO r3 VALUES (1, 7)",
         "@names SELECT oid, rowid FROM r3",
