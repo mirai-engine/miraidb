@@ -5550,7 +5550,8 @@ test_postgres_dialect :: proc(t: ^testing.T) {
 	// `::` binds tighter than any operator and takes a precision.
 	testing.expect_value(t, scalar(t, store, "SELECT '41'::bigint + 1").i, i64(42))
 	testing.expect_value(t, scalar(t, store, "SELECT 7::text || 'x'").s, "7x")
-	testing.expect_value(t, scalar(t, store, "SELECT '2.5'::numeric(4, 1) * 2").f, 5.0)
+	// numeric is exact and keeps its scale: 5.0, as PostgreSQL prints it.
+	testing.expect_value(t, db.value_format(scalar(t, store, "SELECT '2.5'::numeric(4, 1) * 2"), context.temp_allocator), "5.0")
 	testing.expect_value(t, scalar(t, store, "SELECT name FROM person WHERE id::text = '2'").s, "luis")
 
 	// `$n` binds the n-th value and may repeat.

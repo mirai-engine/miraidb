@@ -841,7 +841,14 @@ pg_decode_text_param :: proc(text: string, oid: u32) -> (Value, bool) {
 	case 20, 21, 23, 26:
 		number, ok := parse_i64_decimal(strings.trim_space(text))
 		return value_int(number), ok
-	case 700, 701, 1700:
+	case 1700:
+		// A numeric parameter is exact, as the column it is compared with or
+		// stored in; past 38 digits it is the nearest real.
+		trimmed := strings.trim_space(text)
+		if exact, ok := decimal_parse_value(trimmed); ok do return exact, true
+		number, ok := strconv.parse_f64(trimmed)
+		return value_float(number), ok
+	case 700, 701:
 		trimmed := strings.trim_space(text)
 		if number, ok := parse_i64_decimal(trimmed); ok && pg_text_is_decimal(trimmed) do return value_int(number), true
 		number, ok := strconv.parse_f64(trimmed)
@@ -957,9 +964,7 @@ pg_decode_binary_numeric :: proc(data: []u8) -> (Value, bool) {
 		strings.write_string(&builder, strings.to_string(fraction)[:scale])
 	}
 	text := strings.to_string(builder)
-	if scale == 0 {
-		if number, ok := parse_i64_decimal(text); ok do return value_int(number), true
-	}
+	if exact, ok := decimal_parse_value(text); ok do return exact, true
 	number, ok := strconv.parse_f64(text)
 	return value_float(number), ok
 }
@@ -1153,26 +1158,7 @@ pg_array_oid :: proc(element: u32) -> u32 {
 }
 
 pg_type_oid :: proc(v: Value) -> u32 {
-	switch v.kind {
-	case .Bool:
-		return 16
-	case .Int:
-		return 20
-	case .Uint:
-		return 20
-	case .Float:
-		return 701
-	case .String:
-		return 25
-	case .Bytes:
-		return 17
-	case .Uuid:
-		return 2950
-	case .Timestamp:
-		return 1114
-	case .Duration:
-		return 1186
-	case .Array:
+	if v.kind == .Array {
 		// The array's own type: PostgreSQL numbers one per element type, and a
 		// driver reads the elements according to it. An empty array is text[].
 		for item in v.list {
@@ -1180,10 +1166,8 @@ pg_type_oid :: proc(v: Value) -> u32 {
 			if oid != 25 do return pg_array_oid(oid)
 		}
 		return 1009
-	case .Null, .Default, .Product, .Int128, .Uint128, .Identity, .Connection:
-		return 25
 	}
-	return 25
+	return type_info(v.kind).pg_oid
 }
 
 pg_parameter_description :: proc(types: []u32) -> []u8 {

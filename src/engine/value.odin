@@ -42,6 +42,9 @@ Value_Kind :: enum u8 {
 	Duration,
 	Identity,
 	Connection,
+	// Decimal is an exact number: a 128-bit coefficient and a scale
+	// (decimal.odin), PostgreSQL's numeric.
+	Decimal,
 }
 
 // Value_Payload is the 16-byte payload of a Value. Every field starts at the
@@ -75,8 +78,19 @@ Value :: struct {
 	// with the value through an expression, and is not stored: a value
 	// written to a table loses it, as in SQLite.
 	subtype: u8,
+	// scale is a Decimal's count of digits after the point, in the padding
+	// too; it is part of the value and is stored with it.
+	scale: u8,
 	using payload: Value_Payload,
 }
+
+// A Value is 24 bytes: the tag, the subtype and the scale in the first word,
+// then the 16-byte payload. Every row, key and stack of the evaluator holds
+// them, so a type that grows it pays everywhere (the type registry,
+// type_registry.odin).
+#assert(size_of(Value_Payload) == 16)
+#assert(size_of(Value) == 24)
+#assert(offset_of(Value, payload) == 8)
 
 // JSON_SUBTYPE is the subtype SQLite's JSON functions give their text ('J').
 JSON_SUBTYPE :: u8(74)
@@ -251,52 +265,11 @@ value_is_null :: proc(v: Value) -> bool {
 
 // value_is_numeric reports whether the value takes part in numeric arithmetic.
 value_is_numeric :: proc(v: Value) -> bool {
-	#partial switch v.kind {
-	case .Int, .Uint, .Float, .Timestamp, .Int128, .Uint128, .Duration, .Connection:
-		return true
-	case:
-		return false
-	}
+	return type_info(v.kind).numeric
 }
 
 value_kind_name :: proc(kind: Value_Kind) -> string {
-	switch kind {
-	case .Null:
-		return "null"
-	case .Default:
-		return "default"
-	case .Bool:
-		return "bool"
-	case .Int:
-		return "int"
-	case .Uint:
-		return "uint"
-	case .Float:
-		return "float"
-	case .String:
-		return "string"
-	case .Bytes:
-		return "bytes"
-	case .Timestamp:
-		return "timestamp"
-	case .Uuid:
-		return "uuid"
-	case .Array:
-		return "array"
-	case .Product:
-		return "product"
-	case .Int128:
-		return "int128"
-	case .Uint128:
-		return "uint128"
-	case .Duration:
-		return "duration"
-	case .Identity:
-		return "identity"
-	case .Connection:
-		return "connection"
-	}
-	return "unknown"
+	return type_info(kind).name
 }
 
 // value_clone deep-copies a value into `alloc`. Composite and byte values are
@@ -345,11 +318,7 @@ values_destroy :: proc(values: []Value) {
 // value_wire_size estimates the bytes a value contributes on the wire. It is a
 // hint for sizing buffers and quotas, not an exact encoding length.
 value_wire_size :: proc(v: Value) -> u64 {
-	switch v.kind {
-	case .Null, .Default:
-		return 1
-	case .Bool:
-		return 1
+	#partial switch v.kind {
 	case .String:
 		return u64(len(v.s))
 	case .Bytes:
@@ -358,16 +327,8 @@ value_wire_size :: proc(v: Value) -> u64 {
 		total := u64(0)
 		for item in v.list do total += value_wire_size(item)
 		return total
-	case .Int, .Uint, .Float, .Timestamp, .Duration, .Connection:
-		return 8
-	case .Int128, .Uint128:
-		return 16
-	case .Uuid:
-		return 16
-	case .Identity:
-		return 32
 	}
-	return 8
+	return type_info(v.kind).wire_size
 }
 
 // value_equal is structural equality. Numeric values compare across kinds, so
@@ -404,7 +365,7 @@ value_equal :: proc(a, b: Value) -> bool {
 			}
 		}
 		return true
-	case .Int, .Uint, .Float, .Int128, .Uint128, .Duration, .Connection:
+	case .Int, .Uint, .Float, .Int128, .Uint128, .Duration, .Connection, .Decimal:
 		return numeric_equal(a, b)
 	}
 	return false
@@ -429,6 +390,8 @@ value_identical :: proc(a, b: Value) -> bool {
 		return a.u == b.u
 	case .Int128, .Uint128:
 		return a.big == b.big
+	case .Decimal:
+		return a.big == b.big && a.scale == b.scale
 	case .String:
 		return a.s == b.s
 	case .Bytes:
@@ -546,7 +509,7 @@ value_compare :: proc(a, b: Value) -> (order: slice.Ordering, ok: bool) {
 		return slice_ordering(slice.cmp(len(a.list), len(b.list))), true
 	case .Null:
 		return .Equal, true
-	case .Int, .Uint, .Float, .Int128, .Uint128, .Duration, .Connection:
+	case .Int, .Uint, .Float, .Int128, .Uint128, .Duration, .Connection, .Decimal:
 		return numeric_compare_exact(a, b), true
 	}
 	return .Equal, false
@@ -559,6 +522,27 @@ is_unsigned_kind :: proc(kind: Value_Kind) -> bool {
 
 @(private)
 numeric_compare_exact :: proc(a, b: Value) -> slice.Ordering {
+	// A decimal against a real is compared as reals, as PostgreSQL casts
+	// numeric to double precision there; against an integer, exactly.
+	if a.kind == .Decimal || b.kind == .Decimal {
+		if a.kind == .Float || b.kind == .Float {
+			x, _ := value_to_f64(a)
+			y, _ := value_to_f64(b)
+			if x < y do return .Less
+			if x > y do return .Greater
+			return .Equal
+		}
+		x, x_ok := decimal_of(a)
+		y, y_ok := decimal_of(b)
+		// Only an unsigned 128-bit integer past i128 is not a decimal.
+		if !x_ok do return .Greater
+		if !y_ok do return .Less
+		switch decimal_compare(x, y) {
+		case -1: return .Less
+		case 1: return .Greater
+		}
+		return .Equal
+	}
 	// A float on either side promotes the comparison to double.
 	if a.kind != .Float && b.kind != .Float {
 		a_unsigned := is_unsigned_kind(a.kind)
@@ -695,6 +679,12 @@ value_hash :: proc(v: Value) -> u64 {
 	case .Int128, .Uint128:
 		h = mix(h, u64(value_big(v)))
 		h = mix(h, u64(value_big(v) >> 64))
+	case .Decimal:
+		// 1.5 and 1.50 are equal, so they hash alike.
+		c, s := decimal_normal(v)
+		h = mix(h, u64(u128(c)))
+		h = mix(h, u64(u128(c) >> 64))
+		h = mix(h, u64(s))
 	case .Duration:
 		h = mix(h, u64(v.i))
 	case .Connection:
@@ -734,6 +724,8 @@ value_format_to :: proc(b: ^strings.Builder, v: Value) {
 		write_i128(b, i128(value_big(v)))
 	case .Uint128:
 		write_u128(b, value_big(v))
+	case .Decimal:
+		decimal_write(b, v)
 	case .Duration:
 		fmt.sbprintf(b, "%d", v.i)
 	case .Connection:
@@ -902,6 +894,11 @@ value_to_i64 :: proc(v: Value) -> (i64, bool) {
 	case .Connection:
 		if v.u > u64(max(i64)) do return 0, false
 		return i64(v.u), true
+	case .Decimal:
+		// Rounded to the nearest integer, as PostgreSQL casts numeric to bigint.
+		c, ok := decimal_rescale(decimal_coefficient(v), int(v.scale), 0)
+		if !ok || c < i128(min(i64)) || c > i128(max(i64)) do return 0, false
+		return i64(c), true
 	}
 	return 0, false
 }
@@ -928,6 +925,10 @@ value_to_u64 :: proc(v: Value) -> (u64, bool) {
 		return u64(v.i), true
 	case .Connection:
 		return v.u, true
+	case .Decimal:
+		c, ok := decimal_rescale(decimal_coefficient(v), int(v.scale), 0)
+		if !ok || c < 0 || c > i128(max(u64)) do return 0, false
+		return u64(c), true
 	}
 	return 0, false
 }
@@ -948,6 +949,8 @@ value_to_f64 :: proc(v: Value) -> (f64, bool) {
 		return f64(v.i), true
 	case .Connection:
 		return f64(v.u), true
+	case .Decimal:
+		return decimal_to_f64(v), true
 	}
 	return 0, false
 }
@@ -963,7 +966,7 @@ value_is_truthy :: proc(v: Value) -> bool {
 		return v.i != 0
 	case .Uint:
 		return v.u != 0
-	case .Int128, .Uint128:
+	case .Int128, .Uint128, .Decimal:
 		return value_big(v) != 0
 	case .Duration:
 		return v.i != 0

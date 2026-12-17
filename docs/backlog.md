@@ -40,7 +40,7 @@ Rules for this file:
 | D4 | closed: each index of a table a commit wrote is patched where its entries sort, automatic indexes included (A4.3, 2026-12-09) | — | — |
 | D5 | paged tables: no leaf merge, one version per row | the rest of the page store (with D17) | L |
 | D8 | closed: every write path is walked by a fault (`src/tests/fault_walk_test.odin`), and the reopen holds exactly the commits that reported success | — | — |
-| D10 | decimals are floats, timestamps have no zone | decimal scale, `TIMESTAMPTZ`, streaming blobs | M |
+| D10 | timestamps have no zone, blobs are copied whole | `TIMESTAMPTZ`, streaming blobs (decimals done) | M |
 | D11 | closed: triggers and policies follow their transaction; RAISE; a dropped table takes its triggers and policies | — | — |
 | D12 | a module is a process with a work budget | a deterministic sandbox | L |
 | D14 | one process owns one log | log shipping to followers | XL |
@@ -414,8 +414,15 @@ What the walks found, each fixed:
 
 ## D10 — Precision and time
 
-**Now.** `Int128` is two `u64`s; decimals are floats; timestamps are
-microseconds since the epoch without a zone; blobs are copied whole.
+**Now.** `Int128` is two `u64`s. `NUMERIC` and `DECIMAL` are exact
+(`src/engine/decimal.odin`): a 128-bit coefficient and a scale in the 24-byte
+value, with PostgreSQL's rules for the scale of a sum, a product and a quotient,
+`NUMERIC(p, s)` rounding half away from zero, and a literal with a point being
+numeric on a PostgreSQL connection. The kind was added through the type registry
+(`src/engine/type_registry.odin`), and `#assert`s hold `Value` at 24 bytes.
+Timestamps are microseconds since the epoch without a zone. Blobs are
+still copied whole: streaming them needs values that are not all in memory
+(Fase 5, step 5.3).
 
 **Done when.** Decimal arithmetic with a declared scale, `TIMESTAMPTZ`
 normalising to UTC, streaming blob reads, and conformance cases for rounding.
@@ -807,7 +814,7 @@ rollback-journal mode, and the hard heap limit waits for D23.
 **Now.** The PostgreSQL front runs the wire protocol, SCRAM, `COPY`, cursors,
 `LISTEN`/`NOTIFY`, arrays, `MERGE`, `LATERAL` and `GROUPING SETS`, each with its
 test. `scripts/pg_gaps.py` measures how much of the rest answers over the wire
-(140 probes, each checked against PostgreSQL 18 with `--reference`): dialect **79 / 95**, catalog **28 / 28**, access **0 / 17**.
+(140 probes, each checked against PostgreSQL 18 with `--reference`): dialect **82 / 95**, catalog **28 / 28**, access **0 / 17**.
 The catalog is a projection of the engine's schemas (`src/engine/pg_catalog.odin`,
 Phase 3.2): `pg_class`, `pg_attribute`, `pg_type`, `pg_index`, `pg_constraint`,
 `pg_attrdef`, `pg_namespace`, the `pg_tables`/`pg_views`/`pg_indexes` views, the

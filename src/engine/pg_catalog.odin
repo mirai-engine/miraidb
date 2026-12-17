@@ -252,6 +252,8 @@ pg_kind_oid :: proc(t: Column_Type) -> u32 {
 		return 1186
 	case .Uuid:
 		return 2950
+	case .Decimal:
+		return 1700
 	case .Array:
 		inner := pg_kind_oid(Column_Type{kind = t.inner_kind, width = t.inner_width})
 		info, _, _ := pg_type_by_oid(inner)
@@ -431,6 +433,12 @@ pg_column_default :: proc(t: Pg_Table, position: int, alloc: mem.Allocator) -> s
 		return strings.concatenate({sq_literal(value), "::text"}, alloc)
 	case .Bool:
 		return strings.clone(value.b ? "true" : "false", alloc)
+	case .Decimal:
+		// The default as written, not at the column's scale: `DEFAULT 1.5` on a
+		// NUMERIC(8,2) reads 1.5 in PostgreSQL. The written text is gone, so the
+		// trailing zeros of the scale are left out.
+		c, s := decimal_normal(value)
+		return value_format(value_decimal(c, s), alloc)
 	}
 	return value_format(value, alloc)
 }
@@ -1609,7 +1617,7 @@ pg_value_type :: proc(v: Value) -> string {
 		return "boolean"
 	case .Int:
 		return v.i >= i64(min(i32)) && v.i <= i64(max(i32)) ? "integer" : "bigint"
-	case .Uint, .Int128, .Uint128:
+	case .Uint, .Int128, .Uint128, .Decimal:
 		return "numeric"
 	case .Float:
 		return "double precision"

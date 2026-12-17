@@ -503,6 +503,12 @@ sqlite_rules_on :: proc() -> bool {
 	return aggregate_scope != nil && aggregate_scope.store != nil && aggregate_scope.store.sqlite_rules
 }
 
+// postgres_on reports a statement of a PostgreSQL connection: its literals
+// with a point are numeric (Literal_Expr.decimal).
+postgres_on :: proc() -> bool {
+	return aggregate_scope != nil && aggregate_scope.postgres
+}
+
 // statement_store is the store whose statement this thread is running, or nil.
 statement_store :: proc() -> ^Store {
 	return aggregate_scope != nil ? aggregate_scope.store : nil

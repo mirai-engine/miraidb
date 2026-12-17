@@ -17,11 +17,7 @@ Agg_Acc :: struct {
 	name:       string,
 	seen:       int,
 	best:       Value,
-	sum_int:    i64,
-	sum_float:  f64,
-	sum_128:    i128,
-	uses_float: bool,
-	uses_128:   bool,
+	sum:        Sum_State,
 	builder:    strings.Builder,
 	list:       [dynamic]Value,
 	has_text:   bool,
@@ -119,38 +115,7 @@ agg_stream_add :: proc(row_ctx: ^Eval_Ctx, stream: ^Agg_Stream) -> Error {
 			if !value_is_numeric(operand) {
 				return errf(.Invalid_Type, "%s() expects numbers", acc.name)
 			}
-			if operand.kind == .Float && !acc.uses_float {
-				// The integers added before the first REAL are part of the sum: SQLite's
-				// sum() of 1 and 2.5 is 3.5. It used to answer 2.5.
-				acc.uses_float = true
-				acc.sum_float = acc.uses_128 ? f64(acc.sum_128) : f64(acc.sum_int)
-			}
-			if acc.uses_float {
-				number, _ := value_to_f64(operand)
-				acc.sum_float += number
-			} else if operand.kind == .Int128 || operand.kind == .Uint128 {
-				if !acc.uses_128 {
-					acc.uses_128 = true
-					acc.sum_128 = i128(acc.sum_int)
-				}
-				acc.sum_128 += value_as_i128(operand)
-			} else if acc.uses_128 {
-				number, _ := value_to_i64(operand)
-				acc.sum_128 += i128(number)
-			} else {
-				number, _ := value_to_i64(operand)
-				total, overflow := intrinsics.overflow_add(acc.sum_int, number)
-				if overflow && acc.name == "sum" do return integer_overflow_error()
-				if overflow {
-					// avg() and total() go on in floating point, as SQLite's
-					// do: the average of two i64 max was an overflow error
-					// (AUDIT-16 SQL-17).
-					acc.uses_float = true
-					acc.sum_float = f64(acc.sum_int) + f64(number)
-				} else {
-					acc.sum_int = total
-				}
-			}
+			if sum_err := sum_state_add(&acc.sum, operand, acc.name); sum_err.kind != .None do return sum_err
 		case "array_agg":
 			append(&acc.list, value_clone(value, context.allocator))
 		case "bool_and", "bool_or", "every":
@@ -207,17 +172,8 @@ agg_stream_value :: proc(acc: ^Agg_Acc) -> (Value, Error) {
 		return value_int(i64(acc.seen)), ERROR_NONE
 	case "min", "max", "bool_and", "bool_or", "every":
 		return value_clone(acc.best, context.allocator), ERROR_NONE
-	case "total":
-		return value_float(acc.sum_float), ERROR_NONE
-	case "sum":
-		if acc.seen == 0 do return value_null(), ERROR_NONE
-		if acc.uses_float do return value_float(acc.sum_float), ERROR_NONE
-		if acc.uses_128 do return value_int128(acc.sum_128), ERROR_NONE
-		return value_int(acc.sum_int), ERROR_NONE
-	case "avg":
-		if acc.seen == 0 do return value_null(), ERROR_NONE
-		total := acc.uses_float ? acc.sum_float : (acc.uses_128 ? f64(acc.sum_128) : f64(acc.sum_int))
-		return value_float(total / f64(acc.seen)), ERROR_NONE
+	case "total", "sum", "avg":
+		return sum_state_result(&acc.sum, acc.name, acc.seen)
 	case "group_concat", "string_agg":
 		if !acc.has_text do return value_null(), ERROR_NONE
 		return value_string(strings.clone(strings.to_string(acc.builder))), ERROR_NONE
@@ -463,7 +419,7 @@ sql_exec_stream_select :: proc(
 		}
 		aggregate = true
 		acc := Agg_Acc{call = call, name = strings.to_lower(call.name), fold_distinct = call.is_distinct}
-		acc.uses_float = acc.name == "total"
+		acc.sum.uses_float = acc.name == "total"
 		if acc.fold_distinct do acc.keys = make(map[string]bool)
 		append(&stream.accs, acc)
 	}
@@ -2342,4 +2298,90 @@ distinct_on_position :: proc(on: ^Expr, projections: []^Expr) -> int {
 		return i
 	}
 	return -1
+}
+
+// Sum_State adds the values of sum(), total() and avg(): as integers until a
+// 64-bit sum overflows (then as 128 bits for sum(), as reals for the others),
+// as reals from the first REAL, and as exact decimals from the first decimal,
+// as PostgreSQL adds numerics. Three aggregate paths share it (grouped,
+// window and the ungrouped call).
+Sum_State :: struct {
+	int:         i64,
+	float:       f64,
+	big:         i128,
+	decimal:     Value,
+	uses_float:  bool,
+	uses_128:    bool,
+	uses_decimal: bool,
+}
+
+sum_state_add :: proc(s: ^Sum_State, operand: Value, name: string) -> Error {
+	if operand.kind == .Float && !s.uses_float {
+		// The integers added before the first REAL are part of the sum: SQLite's
+		// sum() of 1 and 2.5 is 3.5. It used to answer 2.5.
+		s.uses_float = true
+		s.float = s.uses_decimal ? decimal_to_f64(s.decimal) : (s.uses_128 ? f64(s.big) : f64(s.int))
+	}
+	if s.uses_float {
+		number, _ := value_to_f64(operand)
+		s.float += number
+		return ERROR_NONE
+	}
+	if operand.kind == .Decimal && !s.uses_decimal {
+		s.uses_decimal = true
+		s.decimal = value_decimal(s.uses_128 ? s.big : i128(s.int), 0)
+	}
+	if s.uses_decimal {
+		d, ok := decimal_of(operand)
+		if !ok do return decimal_overflow_error()
+		total, err := decimal_arith(.Add, s.decimal, d)
+		if err.kind != .None do return err
+		s.decimal = total
+	} else if operand.kind == .Int128 || operand.kind == .Uint128 {
+		if !s.uses_128 {
+			s.uses_128 = true
+			s.big = i128(s.int)
+		}
+		s.big += value_as_i128(operand)
+	} else if s.uses_128 {
+		number, _ := value_to_i64(operand)
+		s.big += i128(number)
+	} else {
+		number, _ := value_to_i64(operand)
+		// A sum that leaves 64 bits is an error, as in SQLite: it used to wrap.
+		total, overflow := intrinsics.overflow_add(s.int, number)
+		if overflow && name == "sum" do return integer_overflow_error()
+		if overflow {
+			// avg() and total() go on in floating point, as SQLite's
+			// do (AUDIT-16 SQL-17).
+			s.uses_float = true
+			s.float = f64(s.int) + f64(number)
+		} else {
+			s.int = total
+		}
+	}
+	return ERROR_NONE
+}
+
+// sum_state_result is what sum(), total() or avg() answers after `seen`
+// values; the average of decimals is a decimal with PostgreSQL's division scale.
+sum_state_result :: proc(s: ^Sum_State, name: string, seen: int) -> (Value, Error) {
+	switch name {
+	case "total":
+		return value_float(s.float), ERROR_NONE
+	case "sum":
+		if seen == 0 do return value_null(), ERROR_NONE
+		if s.uses_float do return value_float(s.float), ERROR_NONE
+		if s.uses_decimal do return s.decimal, ERROR_NONE
+		if s.uses_128 do return value_int128(s.big), ERROR_NONE
+		return value_int(s.int), ERROR_NONE
+	case "avg":
+		if seen == 0 do return value_null(), ERROR_NONE
+		if s.uses_decimal && !s.uses_float do return decimal_arith(.Div, s.decimal, value_decimal(i128(seen), 0))
+		// PostgreSQL's avg() of integers is a numeric too.
+		if !s.uses_float && postgres_on() do return decimal_arith(.Div, value_decimal(s.uses_128 ? s.big : i128(s.int), 0), value_decimal(i128(seen), 0))
+		total := s.uses_float ? s.float : (s.uses_128 ? f64(s.big) : f64(s.int))
+		return value_float(total / f64(seen)), ERROR_NONE
+	}
+	return {}, errf(.Internal, "unknown aggregate %s", name)
 }

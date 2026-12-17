@@ -798,7 +798,7 @@ host_join_columns :: proc(
 @(private)
 host_join_keyed :: proc(t: Column_Type) -> bool {
 	switch t.kind {
-	case .Bool, .Int, .Uint, .String, .Bytes, .Timestamp, .Uuid, .Duration, .Identity, .Connection:
+	case .Bool, .Int, .Uint, .String, .Bytes, .Timestamp, .Uuid, .Duration, .Identity, .Connection, .Decimal:
 		return true
 	case .Float, .Unit, .Option, .Result, .Array, .Product, .Any:
 		return false
@@ -1553,12 +1553,12 @@ host_agg_delta_values :: proc(
 			call    = call,
 			name    = AGG_DELTA_NAMES[kind],
 			seen    = d.seen,
-			sum_int = d.sum,
+			sum     = Sum_State{int = d.sum},
 			best    = d.best,
 		}
 		if kind == .Total {
-			acc.uses_float = true
-			acc.sum_float = f64(d.sum)
+			acc.sum.uses_float = true
+			acc.sum.float = f64(d.sum)
 		}
 		append(&stream.accs, acc)
 	}

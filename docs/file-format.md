@@ -104,7 +104,11 @@ u32     column count
 column*:
     string  name
     u8      type kind (see Type_Kind in schema.odin)
-    u8      width (1/2/4/8/16 for Int and Uint, 4/8 for Float, 0 otherwise)
+    u8      width (1/2/4/8/16 for Int and Uint, 4/8 for Float,
+            the precision for Decimal (0, none),
+            0 otherwise; 0xff for a String with a length limit)
+    u32     the length limit, for a String whose width is 0xff (VARCHAR(n))
+    u8      scale, for Decimal (type kind 17)
     u8 u8   inner kind and width, for Option, Result, Array and Product
     u8 u8   right kind and width, for Result
     u8 + (u8 u8)*  component count and (kind, width) pairs, for Product
@@ -170,6 +174,7 @@ Every value starts with its kind byte and then a fixed or length-prefixed body:
 | 14 Duration | `i64` microseconds |
 | 15 Identity | 32 bytes |
 | 16 Connection | `u64` |
+| 17 Decimal | `u8` scale, then the coefficient as two `u64`, low then high |
 
 ## Order-preserving key encoding
 
@@ -194,6 +199,7 @@ two keys equals comparing the values:
 | Duration | `0x0d`, big-endian `u64(i) xor 2^63` |
 | Identity | `0x0e`, 32 bytes |
 | Connection | `0x0f`, big-endian `u64` |
+| Decimal | `0x10`, then `0x80` for zero, or a sign byte (`0x81` above zero, `0x7f` below), the position of the leading digit plus 32768 as a big-endian `u16`, the digits without trailing zeros in ASCII, and `0x00`; below zero the position and the digits are complemented and the end is `0xff` |
 
 Escaping replaces each `0x00` byte with `0x00 0xff`; the terminator is
 `0x00 0x00`. That keeps variable-length parts unambiguous while preserving
@@ -485,6 +491,12 @@ there, because the sequence check would reject everything after a gap anyway.
 ## Compatibility policy
 
 - Unknown record kinds or column types are rejected, not skipped.
+- Version 16, without a version change, adds exact decimals (D10): value kind
+  17, column type kind 17 with its scale byte, and key tag `0x10`; and a
+  `VARCHAR(n)`'s limit (width `0xff`, then a `u32`). They are written only by a
+  table that has such a column or value, so a database without them stays
+  readable by an earlier build of version 16, and an earlier build refuses one
+  that has them (an unknown kind).
 - Version 16, without a version change, adds the extras section of a schema:
   CHECK constraints, per-row defaults (a DEFAULT that calls a function, such as
   `CURRENT_TIMESTAMP`) and deferred foreign keys. Table flag bit 2 marks it and

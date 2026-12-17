@@ -374,6 +374,7 @@ eval_call_builtin :: proc(ctx: ^Eval_Ctx, call: Call_Expr, lowered: string, disp
 		if args[0].kind == .Float {
 			return value_float(abs_f64(args[0].f)), ERROR_NONE
 		}
+		if args[0].kind == .Decimal do return value_decimal(abs(decimal_coefficient(args[0])), args[0].scale), ERROR_NONE
 		number, ok := value_to_i64(args[0])
 		if !ok do return {}, errf(.Invalid_Type, "abs() expects a number")
 		// abs(min(i64)) has no answer in 64 bits; SQLite answers "integer
@@ -514,19 +515,36 @@ eval_call_builtin :: proc(ctx: ^Eval_Ctx, call: Call_Expr, lowered: string, disp
 			if len(args) == 2 && args[1].kind == .Null do return value_null(), ERROR_NONE
 			return sqlite_round(args), ERROR_NONE
 		}
-		number, ok := value_to_f64(args[0])
-		if !ok do return {}, errf(.Invalid_Type, "round() expects a number")
 		digits := i64(0)
 		if len(args) == 2 {
 			parsed, digits_ok := value_to_i64(args[1])
 			if !digits_ok do return {}, errf(.Invalid_Type, "round() expects an integer digit count")
 			digits = parsed
 		}
+		// A decimal rounds exactly, half away from zero, to that scale: round(2.345, 2)
+		// is 2.35, where the double 2.345 is a little less.
+		if args[0].kind == .Decimal {
+			rounded, round_ok := decimal_round(args[0], int(clamp(digits, -1000, 1000)))
+			if !round_ok do return {}, decimal_overflow_error()
+			return rounded, ERROR_NONE
+		}
+		number, ok := value_to_f64(args[0])
+		if !ok do return {}, errf(.Invalid_Type, "round() expects a number")
 		scale := math.pow(10, f64(digits))
 		return value_float(math.round(number * scale) / scale), ERROR_NONE
 	case "floor", "ceil":
 		if len(args) != 1 do return {}, errf(.Invalid_Argument, "%s() takes one argument", call.name)
 		if args[0].kind == .Null do return value_null(), ERROR_NONE
+		if args[0].kind == .Decimal {
+			// The whole number below (floor) or above (ceil), still numeric.
+			whole, whole_ok := decimal_rescale(decimal_coefficient(args[0]), int(args[0].scale), 0)
+			if !whole_ok do return {}, decimal_overflow_error()
+			back := value_decimal(whole, 0)
+			order := decimal_compare(back, args[0])
+			if strings.equal_fold(call.name, "floor") && order > 0 do whole -= 1
+			if !strings.equal_fold(call.name, "floor") && order < 0 do whole += 1
+			return value_decimal(whole, 0), ERROR_NONE
+		}
 		number, ok := value_to_f64(args[0])
 		if !ok do return {}, errf(.Invalid_Type, "%s() expects a number", call.name)
 		if strings.equal_fold(call.name, "floor") do return value_float(math.floor(number)), ERROR_NONE
@@ -1458,11 +1476,7 @@ eval_aggregate_named :: proc(ctx: ^Eval_Ctx, call: Call_Expr, name: string, buil
 
 	accumulator: Value = value_null()
 	seen := 0
-	sum_float := f64(0)
-	sum_int := i64(0)
-	sum_128 := i128(0)
-	uses_float := name == "total"
-	uses_128 := false
+	sum := Sum_State{uses_float = name == "total"}
 	keys: map[string]bool
 	if call.is_distinct do keys = make(map[string]bool)
 	defer agg_distinct_destroy(&keys)
@@ -1510,54 +1524,14 @@ eval_aggregate_named :: proc(ctx: ^Eval_Ctx, call: Call_Expr, name: string, buil
 			if !value_is_numeric(operand) {
 				return {}, errf(.Invalid_Type, "%s() expects numbers", name)
 			}
-			if operand.kind == .Float && !uses_float {
-				// The integers added before the first REAL are part of the sum: SQLite's
-				// sum() of 1 and 2.5 is 3.5. It used to answer 2.5.
-				uses_float = true
-				sum_float = uses_128 ? f64(sum_128) : f64(sum_int)
-			}
-			if uses_float {
-				number, _ := value_to_f64(operand)
-				sum_float += number
-			} else if operand.kind == .Int128 || operand.kind == .Uint128 {
-				if !uses_128 {
-					uses_128 = true
-					sum_128 = i128(sum_int)
-				}
-				sum_128 += value_as_i128(operand)
-			} else if uses_128 {
-				number, _ := value_to_i64(operand)
-				sum_128 += i128(number)
-			} else {
-				number, _ := value_to_i64(operand)
-				// A sum that leaves 64 bits is an error, as in SQLite: it used to wrap.
-				total, overflow := intrinsics.overflow_add(sum_int, number)
-				if overflow && name == "sum" do return {}, integer_overflow_error()
-				if overflow {
-					// avg() and total() go on in floating point, as SQLite's
-					// do (AUDIT-16 SQL-17).
-					uses_float = true
-					sum_float = f64(sum_int) + f64(number)
-				} else {
-					sum_int = total
-				}
-			}
+			if sum_err := sum_state_add(&sum, operand, name); sum_err.kind != .None do return {}, sum_err
 		}
 	}
 	switch name {
 	case "min", "max":
 		return value_clone(accumulator, context.allocator), ERROR_NONE
-	case "total":
-		return value_float(sum_float), ERROR_NONE
-	case "sum":
-		if seen == 0 do return value_null(), ERROR_NONE
-		if uses_float do return value_float(sum_float), ERROR_NONE
-		if uses_128 do return value_int128(sum_128), ERROR_NONE
-		return value_int(sum_int), ERROR_NONE
-	case "avg":
-		if seen == 0 do return value_null(), ERROR_NONE
-		total := uses_float ? sum_float : (uses_128 ? f64(sum_128) : f64(sum_int))
-		return value_float(total / f64(seen)), ERROR_NONE
+	case "total", "sum", "avg":
+		return sum_state_result(&sum, name, seen)
 	}
 	return {}, errf(.Internal, "unknown aggregate %s", name)
 }

@@ -39,6 +39,7 @@ eval_expr :: proc(ctx: ^Eval_Ctx, expr: ^Expr) -> (Value, Error) {
 			f, _ := value_to_f64(e.value)
 			return value_float(f), ERROR_NONE
 		}
+		if e.decimal.kind == .Decimal && postgres_on() do return e.decimal, ERROR_NONE
 		return e.value, ERROR_NONE
 	case Column_Expr:
 		// A column the grouping set leaves out is NULL in its row, which is what
@@ -698,6 +699,16 @@ eval_arithmetic :: proc(op: Binary_Op, left, right: Value) -> (Value, Error) {
 	if sqlite_rules_on() && (left.kind == .Int || left.kind == .Float || left.kind == .Bool) && (right.kind == .Int || right.kind == .Float || right.kind == .Bool) {
 		return sqlite_arithmetic(op, left, right), ERROR_NONE
 	}
+	if left.kind == .Decimal || right.kind == .Decimal {
+		// numeric with a real is a real, as in PostgreSQL; with an integer it
+		// stays exact.
+		if left.kind != .Float && right.kind != .Float {
+			a, a_ok := decimal_of(left)
+			b, b_ok := decimal_of(right)
+			if !a_ok || !b_ok do return {}, decimal_overflow_error()
+			return decimal_arith(op, a, b)
+		}
+	}
 	if left.kind == .Int128 ||
 	   left.kind == .Uint128 ||
 	   right.kind == .Int128 ||
@@ -865,6 +876,7 @@ eval_unary :: proc(op: Unary_Op, operand: Value) -> (Value, Error) {
 		// SQLite negates the number a text or a blob reads as.
 		if (operand.kind == .String || operand.kind == .Bytes) && sqlite_rules_on() do operand = sqlite_arith_number(operand)
 		if operand.kind == .Float do return value_float(-operand.f), ERROR_NONE
+		if operand.kind == .Decimal do return value_decimal(-decimal_coefficient(operand), operand.scale), ERROR_NONE
 		if operand.kind == .Uint128 {
 			if value_big(operand) > u128(max(i128)) + 1 {
 				return {}, errf(.Invalid_Argument, "cannot negate this uint128")

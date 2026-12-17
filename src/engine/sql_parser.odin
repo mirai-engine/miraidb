@@ -1013,6 +1013,8 @@ parse_alter_table :: proc(p: ^Parser) -> Statement {
 			return stmt
 		}
 		stmt.alter_type = Column_Type{kind = kind, width = width}
+		p_skip_type_words(p, strings.to_upper(type_name, context.temp_allocator))
+		p_type_modifiers(p, &stmt.alter_type, strings.to_upper(type_name, context.temp_allocator))
 		return stmt
 	}
 	if p_expect_keyword(p, "add") == false do return stmt
@@ -2569,6 +2571,45 @@ p_skip_type_words :: proc(p: ^Parser, upper: string) {
 	}
 }
 
+// p_type_modifiers reads what follows a type's name in parentheses: the
+// precision and scale of NUMERIC(p, s), kept in `t` as PostgreSQL keeps them,
+// and the length of VARCHAR(n) or CHAR(n). Other types' numbers, and every
+// number when `t` is nil (a type the catalog resolves later), are read and
+// ignored, as SQLite reads them; a number out of PostgreSQL's range leaves the
+// type unlimited rather than refusing a name SQLite takes.
+@(private)
+p_type_modifiers :: proc(p: ^Parser, t: ^Column_Type, upper: string) {
+	if !p_match_punct(p, "(") do return
+	numbers: [2]int
+	count := 0
+	for !p_is_punct(p, ")") && p.current.kind != .EOF {
+		if p.current.kind == .Number {
+			if count < 2 {
+				n, ok := strconv.parse_int(p.current.text, 10)
+				numbers[count] = ok ? n : -1
+			}
+			count += 1
+		} else if !p_is_punct(p, ",") {
+			count = 3
+		}
+		p_advance(p)
+	}
+	p_expect_punct(p, ")")
+	if t == nil || count == 0 || count > 2 do return
+	#partial switch t.kind {
+	case .Decimal:
+		precision, scale := numbers[0], count == 2 ? numbers[1] : 0
+		if precision < 1 || precision > 1000 || scale < 0 || scale > precision do return
+		t.width = u8(min(precision, 255))
+		t.scale = u8(min(scale, 255))
+	case .String:
+		switch upper {
+		case "VARCHAR", "CHARACTER", "CHAR", "NCHAR", "NVARCHAR":
+			if count == 1 && numbers[0] >= 1 do t.length = u32(min(numbers[0], 10485760))
+		}
+	}
+}
+
 // pg_serial_width is the integer width a PostgreSQL SERIAL type stands for, or 0
 // when the name is not one. SERIAL is an integer column with a sequence behind
 // it; the column definition turns the sequence on.
@@ -2604,11 +2645,8 @@ parse_cast_target :: proc(p: ^Parser) -> (Column_Type, bool) {
 		p.cast_named = true
 	}
 	p_skip_type_words(p, upper)
-	if p_match_punct(p, "(") {
-		for !p_is_punct(p, ")") && p.current.kind != .EOF do p_advance(p)
-		p_expect_punct(p, ")")
-	}
 	target := Column_Type{kind = kind, width = width}
+	p_type_modifiers(p, &target, upper)
 	// `::TEXT[]` is a cast to an array, the same spelling a column uses.
 	for p_match_punct(p, "[") {
 		p_expect_punct(p, "]")
@@ -2872,12 +2910,10 @@ parse_create_table :: proc(p: ^Parser, ephemeral: bool, event: bool) -> Statemen
 			// Not a builtin: defer to the type catalog when the statement runs.
 			column.type_name = type_name
 		}
-		if !untyped && p_match_punct(p, "(") {
-			// Length or precision is accepted and ignored.
-			for !p_is_punct(p, ")") && p.current.kind != .EOF {
-				p_advance(p)
-			}
-			p_expect_punct(p, ")")
+		if !untyped && p_is_punct(p, "(") {
+			// A NUMERIC's precision and scale and a VARCHAR's length are kept;
+			// another type's are read and ignored, as SQLite reads them.
+			p_type_modifiers(p, builtin ? &column.type : nil, strings.to_upper(type_name, context.temp_allocator))
 		}
 		if !untyped do column.declared = p_text_since(p, type_start)
 		column_checks := make([dynamic]Check_Constraint, 0, 0, p.alloc)
@@ -3850,7 +3886,11 @@ parse_primary_node :: proc(p: ^Parser) -> ^Expr {
 			p_fail(p, .Sql_Syntax, "invalid number %q", token.text)
 			return nil
 		}
-		return expr_literal(p, value)
+		literal := expr_literal(p, value)
+		if value.kind == .Float {
+			if exact, exact_ok := decimal_parse_value(token.text); exact_ok do literal^ = Literal_Expr{value = value, decimal = exact}
+		}
+		return literal
 	case .String:
 		p_advance(p)
 		return expr_literal(p, value_string(strings.clone(token.text, p.alloc)))

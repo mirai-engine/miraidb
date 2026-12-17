@@ -484,6 +484,9 @@ json_from_value :: proc(value: Value, alloc: mem.Allocator) -> Json_Value {
 		return Json_Value{kind = .Number, number = f64(value.u), is_integer = true, raw = fmt.aprintf("%d", value.u, allocator = alloc)}
 	case .Float:
 		return Json_Value{kind = .Number, number = value.f}
+	case .Decimal:
+		// Its digits, scale included: to_json(1.50) is 1.50 in PostgreSQL.
+		return Json_Value{kind = .Number, number = decimal_to_f64(value), raw = strings.clone(decimal_text(value), alloc)}
 	case .String:
 		// Text a JSON function produced is JSON, not a string to quote.
 		if value.subtype == JSON_SUBTYPE {

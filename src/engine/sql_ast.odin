@@ -179,6 +179,10 @@ Collate_Expr :: struct {
 
 Literal_Expr :: struct {
 	value: Value,
+	// decimal is the exact number a literal with a point or an exponent spells
+	// (`1.005`): on a PostgreSQL connection the literal is that numeric, as in
+	// PostgreSQL, and elsewhere the real in `value`. Null for other literals.
+	decimal: Value,
 }
 
 // Node_Id numbers the nodes of a parsed query that a resolution links

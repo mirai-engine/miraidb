@@ -183,6 +183,10 @@ value_encode :: proc(w: ^Byte_Writer, v: Value) {
 	case .Int128, .Uint128:
 		bw_write_u64(w, u64(value_big(v)))
 		bw_write_u64(w, u64(value_big(v) >> 64))
+	case .Decimal:
+		bw_write_u8(w, v.scale)
+		bw_write_u64(w, u64(value_big(v)))
+		bw_write_u64(w, u64(value_big(v) >> 64))
 	case .Duration:
 		bw_write_i64(w, v.i)
 	case .Connection:
@@ -231,6 +235,11 @@ value_decode :: proc(r: ^Byte_Reader, alloc: mem.Allocator) -> Value {
 		lo := br_read_u64(r)
 		hi := br_read_u64(r)
 		return value_uint128(u128(hi) << 64 | u128(lo))
+	case .Decimal:
+		scale := br_read_u8(r)
+		lo := br_read_u64(r)
+		hi := br_read_u64(r)
+		return value_decimal(i128(u128(hi) << 64 | u128(lo)), scale)
 	case .Duration:
 		return value_duration(Duration(br_read_i64(r)))
 	case .Connection:
@@ -300,6 +309,9 @@ value_encode_key :: proc(w: ^Byte_Writer, v: Value) {
 	case .Uint128:
 		bw_write_u8(w, 0x0c)
 		write_be_u128(w, value_big(v))
+	case .Decimal:
+		bw_write_u8(w, 0x10)
+		write_key_decimal(w, v)
 	case .Duration:
 		bw_write_u8(w, 0x0d)
 		write_be_u64(w, u64(v.i) ~ (u64(1) << 63))
@@ -371,6 +383,18 @@ value_encode_compare_key :: proc(w: ^Byte_Writer, v: Value) {
 		// the integers that share its real, then the value itself.
 		write_key_number(w, approx, min(i16))
 		write_be_u128(w, u128(signed) ~ (u128(1) << 127))
+		return
+	case .Decimal:
+		// A whole decimal that an integer reaches is that integer, as 1.0 = 1;
+		// another is its nearest real, then its exact digits, so two decimals
+		// the real cannot tell apart stay apart.
+		c, s := decimal_normal(v)
+		if s == 0 && c >= i128(min(i64)) && c <= i128(max(i64)) {
+			value_encode_key(w, value_int(i64(c)))
+			return
+		}
+		write_key_number(w, decimal_to_f64(v), 0)
+		write_key_decimal(w, v)
 		return
 	case .Array, .Product:
 		bw_write_u8(w, v.kind == .Array ? 0x09 : 0x0a)
@@ -519,4 +543,28 @@ bytes_concat_owned :: proc(parts: []string) -> string {
 // slice_copy_bytes copies into a fresh allocation.
 slice_copy_bytes :: proc(src: []u8, alloc: mem.Allocator) -> []u8 {
 	return slice.clone(src, alloc)
+}
+
+// write_key_decimal writes a decimal so that byte order is numeric order and
+// equal numbers (1.5 and 1.50) write the same bytes: a sign byte (0x7f below
+// zero, 0x80 zero, 0x81 above), the position of the leading digit biased to a
+// big-endian u16, then the digits without the trailing zeros and a 0x00 end.
+// Below zero the position and the digits are complemented, and the end is
+// 0xff, so a longer magnitude sorts first.
+write_key_decimal :: proc(w: ^Byte_Writer, v: Value) {
+	c, s := decimal_normal(v)
+	if c == 0 {
+		bw_write_u8(w, 0x80)
+		return
+	}
+	negative := c < 0
+	buf: [40]u8
+	digits := u128_digits(decimal_abs(c), &buf)
+	position := u16(i32(len(digits)) - 1 - i32(s) + 32768)
+	if negative do position = ~position
+	bw_write_u8(w, negative ? 0x7f : 0x81)
+	bw_write_u8(w, u8(position >> 8))
+	bw_write_u8(w, u8(position))
+	for i in 0 ..< len(digits) do bw_write_u8(w, negative ? 0xff - digits[i] : digits[i])
+	bw_write_u8(w, negative ? 0xff : 0x00)
 }

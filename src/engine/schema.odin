@@ -1,9 +1,12 @@
 package engine
 
+import "core:fmt"
 import "core:mem"
+import "core:strconv"
 import "core:strings"
 import "core:sync"
 import "core:slice"
+import "core:unicode/utf8"
 
 // Type_Kind is the static type of a column. The engine keeps a small, fixed set
 // so rows stay cheap and comparisons are unambiguous.
@@ -32,6 +35,10 @@ Type_Kind :: enum u8 {
 	// no declared type (or NUMERIC affinity) stores integers, reals, text, blobs
 	// and nulls in the same column.
 	Any,
+	// Decimal is an exact number (decimal.odin): `width` is the declared
+	// precision (0, NUMERIC with no limit) and `scale` the digits after the
+	// point. It is last so the kinds already on disk keep their numbers.
+	Decimal,
 }
 
 // Column_Type is a static type. `width` narrows integers (1, 2, 4 or 8 bytes)
@@ -39,6 +46,10 @@ Type_Kind :: enum u8 {
 Column_Type :: struct {
 	kind:  Type_Kind,
 	width: u8,
+	// scale is a DECIMAL's digits after the point.
+	scale: u8,
+	// length is the most characters a VARCHAR(n) or CHAR(n) takes; 0, no limit.
+	length: u32,
 	// inner and right carry the components of OPTION(T) and RESULT(T, E).
 	inner_kind:  Type_Kind,
 	inner_width: u8,
@@ -52,7 +63,7 @@ Column_Type :: struct {
 // a slice (PRODUCT's components), so `==` does not compile; the flat fields plus a
 // component-by-component walk is the only honest comparison.
 type_equal :: proc(a, b: Column_Type) -> bool {
-	if a.kind != b.kind || a.width != b.width do return false
+	if a.kind != b.kind || a.width != b.width || a.scale != b.scale || a.length != b.length do return false
 	if a.inner_kind != b.inner_kind || a.inner_width != b.inner_width do return false
 	if a.right_kind != b.right_kind || a.right_width != b.right_width do return false
 	if len(a.components) != len(b.components) do return false
@@ -132,6 +143,8 @@ type_kind_name :: proc(kind: Type_Kind) -> string {
 		return "PRODUCT"
 	case .Any:
 		return "ANY"
+	case .Decimal:
+		return "NUMERIC"
 	}
 	return "UNKNOWN"
 }
@@ -164,10 +177,12 @@ type_kind_from_name :: proc(name: string) -> (kind: Type_Kind, width: u8, ok: bo
 		return .Float, 4, true
 	case "REAL", "DOUBLE", "FLOAT", "FLOAT8", "FLOAT64":
 		return .Float, 8, true
-	// NUMERIC and DECIMAL are binary floating point here, as they are in SQLite's
-	// REAL affinity: the declared precision and scale are read and not enforced.
-	// Exact decimals are backlog D10.
-	case "NUMERIC", "DECIMAL", "MONEY":
+	// NUMERIC and DECIMAL are exact (decimal.odin), as in PostgreSQL; through
+	// the SQLite face a declared NUMERIC is an affinity instead
+	// (sqlite_affinity_type). MONEY stays a double.
+	case "NUMERIC", "DECIMAL":
+		return .Decimal, 0, true
+	case "MONEY":
 		return .Float, 8, true
 	case "TEXT", "STRING", "VARCHAR":
 		return .String, 0, true
@@ -259,6 +274,11 @@ column_type_name :: proc(t: Column_Type) -> string {
 			},
 			context.temp_allocator,
 		)
+	case .Decimal:
+		if t.width == 0 do return "NUMERIC"
+		return fmt.tprintf("NUMERIC(%d,%d)", t.width, t.scale)
+	case .String:
+		if t.length > 0 do return fmt.tprintf("VARCHAR(%d)", t.length)
 	}
 	return type_kind_name(t.kind)
 }
@@ -779,6 +799,27 @@ type_parse_text :: proc(text: string) -> (Column_Type, bool) {
 			right_width = err_type.width,
 		}, true
 	}
+	// column_type_name's NUMERIC(p,s) and VARCHAR(n).
+	if open := strings.index_byte(trimmed, '('); open > 0 && strings.has_suffix(trimmed, ")") {
+		kind, width, found := type_kind_from_name(strings.trim_space(trimmed[:open]))
+		if !found do return {}, false
+		t := Column_Type{kind = kind, width = width}
+		parts := strings.split(trimmed[open + 1:len(trimmed) - 1], ",", context.temp_allocator)
+		numbers: [2]int
+		for part, i in parts {
+			if i >= 2 do return {}, false
+			n, ok := strconv.parse_int(strings.trim_space(part), 10)
+			if !ok || n < 0 do return {}, false
+			numbers[i] = n
+		}
+		#partial switch kind {
+		case .Decimal:
+			t.width, t.scale = u8(min(numbers[0], 255)), u8(min(numbers[1], 255))
+		case .String:
+			t.length = u32(numbers[0])
+		}
+		return t, true
+	}
 	if kind, width, found := type_kind_from_name(trimmed); found {
 		return Column_Type{kind = kind, width = width}, true
 	}
@@ -1136,6 +1177,11 @@ value_coerce_strict :: proc(v: Value, t: Column_Type) -> (Value, Error) {
 				return {}, errf(.Invalid_Type, "value %v does not fit %s", v.f, column_type_name(t))
 			}
 			converted = i64(v.f)
+		case .Decimal:
+			// Rounded half away from zero, as PostgreSQL stores 2.5 in an integer.
+			fit, fits := value_to_i64(v)
+			if !fits do return {}, errf(.Invalid_Type, "value does not fit %s", column_type_name(t))
+			converted = fit
 		case:
 			return {}, type_mismatch(v, t)
 		}
@@ -1212,6 +1258,8 @@ value_coerce_strict :: proc(v: Value, t: Column_Type) -> (Value, Error) {
 			converted = f64(v.i)
 		case .Uint:
 			converted = f64(v.u)
+		case .Decimal:
+			converted = decimal_to_f64(v)
 		case:
 			return {}, type_mismatch(v, t)
 		}
@@ -1220,7 +1268,16 @@ value_coerce_strict :: proc(v: Value, t: Column_Type) -> (Value, Error) {
 		}
 		return value_float(converted), ERROR_NONE
 	case .String:
-		if v.kind == .String do return v, ERROR_NONE
+		if v.kind == .String {
+			// VARCHAR(n) and CHAR(n) refuse a longer text, as PostgreSQL does.
+			if t.length > 0 && u32(utf8.rune_count_in_string(v.s)) > t.length {
+				return {}, errf(.Invalid_Argument, "value too long for type character varying(%d)", t.length)
+			}
+			return v, ERROR_NONE
+		}
+	case .Decimal:
+		if d, ok := decimal_of(v); ok do return decimal_fit(d, int(t.width), int(t.scale))
+		if v.kind == .String do return {}, errf(.Invalid_Type, "invalid input syntax for type numeric: \"%s\"", v.s)
 	case .Bytes:
 		if v.kind == .Bytes do return v, ERROR_NONE
 	case .Timestamp:
@@ -1394,7 +1451,16 @@ schema_encode :: proc(w: ^Byte_Writer, schema: ^Table_Schema) {
 	for col in schema.columns {
 		bw_write_string(w, col.name)
 		bw_write_u8(w, u8(col.type.kind))
-		bw_write_u8(w, col.type.width)
+		// A limited VARCHAR writes 0xff as its width, then the limit; a
+		// DECIMAL its scale after the precision. Both are new to version 16
+		// and written only by a column that has them (docs/file-format.md).
+		if col.type.kind == .String && col.type.length > 0 {
+			bw_write_u8(w, 0xff)
+			bw_write_u32(w, col.type.length)
+		} else {
+			bw_write_u8(w, col.type.width)
+		}
+		if col.type.kind == .Decimal do bw_write_u8(w, col.type.scale)
 		if col.type.kind == .Option || col.type.kind == .Result || col.type.kind == .Array || col.type.kind == .Product {
 			bw_write_u8(w, u8(col.type.inner_kind))
 			bw_write_u8(w, col.type.inner_width)
@@ -1497,6 +1563,15 @@ schema_decode :: proc(r: ^Byte_Reader, alloc: mem.Allocator) -> Table_Schema {
 		col.name = br_read_string(r, alloc)
 		col.type.kind = Type_Kind(br_read_u8(r))
 		col.type.width = br_read_u8(r)
+		if col.type.kind == .String && col.type.width == 0xff {
+			col.type.width = 0
+			col.type.length = br_read_u32(r)
+		}
+		if col.type.kind == .Decimal do col.type.scale = br_read_u8(r)
+		if col.type.kind > max(Type_Kind) {
+			r.bad = true
+			return schema
+		}
 		if col.type.kind == .Option || col.type.kind == .Result || col.type.kind == .Array || col.type.kind == .Product {
 			col.type.inner_kind = Type_Kind(br_read_u8(r))
 			col.type.inner_width = br_read_u8(r)
@@ -1717,7 +1792,7 @@ value_coerce_fast :: #force_inline proc(v: Value, column: ^Column) -> (out: Valu
 	case .Int:
 		if v.kind == .Int && column.type.width != 16 && i64_fits_width(v.i, column.type.width) do return value_int(v.i), true
 	case .String:
-		if v.kind == .String {
+		if v.kind == .String && column.type.length == 0 {
 			out = v
 			out.subtype = 0
 			return out, true
@@ -1737,7 +1812,7 @@ value_coerce_into :: proc(v: Value, schema: ^Table_Schema, index: int) -> (Value
 	case .Int:
 		if v.kind == .Int && column.type.width != 16 && i64_fits_width(v.i, column.type.width) do return value_int(v.i), ERROR_NONE
 	case .String:
-		if v.kind == .String {
+		if v.kind == .String && column.type.length == 0 {
 			out := v
 			out.subtype = 0
 			return out, ERROR_NONE

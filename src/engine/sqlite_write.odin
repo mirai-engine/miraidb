@@ -1026,6 +1026,8 @@ sqlite_type_name :: proc(t: Column_Type) -> string {
 		return "INTEGER"
 	case .Float:
 		return "REAL"
+	case .Decimal:
+		return "NUMERIC"
 	case .String:
 		return "TEXT"
 	case .Bytes:

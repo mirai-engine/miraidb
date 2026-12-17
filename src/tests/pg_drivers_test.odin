@@ -68,10 +68,10 @@ test_a_binary_parameter_of_each_driver_type :: proc(t: ^testing.T) {
 	testing.expectf(t, ok && value.kind == .String && value.s == "2020-01-02", "date: %v", value)
 	// numeric 1.50: two base-10000 digits (1, 5000), weight 0, scale 2.
 	value, ok = decode(t, []u8{0, 2, 0, 0, 0, 0, 0, 2, 0, 1, 0x13, 0x88}, true, 1700)
-	testing.expectf(t, ok && value.kind == .Float && value.f == 1.5, "numeric: %v", value)
+	testing.expectf(t, ok && value.kind == .Decimal && db.value_format(value, context.temp_allocator) == "1.50", "numeric: %v", value)
 	// numeric -12345.678: digits 1, 2345, 6780, weight 1, scale 3.
 	value, ok = decode(t, []u8{0, 3, 0, 1, 0x40, 0, 0, 3, 0, 1, 0x09, 0x29, 0x1a, 0x7c}, true, 1700)
-	testing.expectf(t, ok && value.kind == .Float && value.f == -12345.678, "negative numeric: %v", value)
+	testing.expectf(t, ok && value.kind == .Decimal && db.value_format(value, context.temp_allocator) == "-12345.678", "negative numeric: %v", value)
 	// jsonb: a version byte, then the text.
 	value, ok = decode(t, []u8{1, '{', '}'}, true, 3802)
 	testing.expect(t, ok && value.kind == .String && value.s == "{}", "jsonb")

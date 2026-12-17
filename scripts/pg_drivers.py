@@ -112,6 +112,12 @@ def psycopg_checks(report: Report, dsn: str) -> None:
     report.check("a whole row reads with its declared types",
                  lambda: run("SELECT born, day, at, price, doc FROM drv WHERE name = 'typed' AND day IS NOT NULL")[0],
                  (None, values["day"], None, None, None))
+    # numeric is exact and keeps its scale (D10).
+    report.check("numeric(10,2) rounds half away from zero",
+                 lambda: run("INSERT INTO drv (name, price) VALUES ('round', %s) RETURNING price", (decimal.Decimal("1.005"),))[0][0],
+                 decimal.Decimal("1.01"))
+    report.check("a numeric quotient has PostgreSQL's scale",
+                 lambda: run("SELECT 7.0 / 2, 0.1 + 0.2")[0], (decimal.Decimal("3.5000000000000000"), decimal.Decimal("0.3")))
     report.check("a list for = ANY(%s)",
                  lambda: run("SELECT count(*) FROM drv WHERE id = ANY(%s)", ([1, 2, 3],))[0][0], 3)
     report.check("a list of text for = ANY(%s)",
