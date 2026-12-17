@@ -79,6 +79,8 @@ SIGNATURES = {
     "sqlite3_bind_blob": ([c_void_p, c_int, c_char_p, c_int, c_void_p], c_int),
     "sqlite3_column_count": ([c_void_p], c_int),
     "sqlite3_column_type": ([c_void_p, c_int], c_int),
+    "sqlite3_create_window_function": (
+        [c_void_p, c_char_p, c_int, c_int, c_void_p, c_void_p, c_void_p, c_void_p, c_void_p, c_void_p], c_int),
     "sqlite3_column_name": ([c_void_p, c_int], c_char_p),
     "sqlite3_column_decltype": ([c_void_p, c_int], c_char_p),
     "sqlite3_column_table_name": ([c_void_p, c_int], c_char_p),
@@ -292,6 +294,20 @@ def observe(lib) -> dict[str, object]:
     seen["create_function_v2 beside a statement that stepped"] = lib.sqlite3_create_function_v2(
         db, b"seven", 0, 1, None, keep[-1], None, None, None)
     lib.sqlite3_finalize(held)
+    # An aggregate given step and final without value and inverse is a plain
+    # aggregate (better-sqlite3 registers one so); one of the pairs alone is
+    # misuse.
+    keep.append(sqlite_abi_functions.FUNC(lambda ctx, argc, argv: None))
+    keep.append(sqlite_abi_functions.FINAL(lambda ctx: lib.sqlite3_result_int64(ctx, 9)))
+    seen["window function without value and inverse"] = lib.sqlite3_create_window_function(
+        db, b"nine", 1, 1, None, keep[-2], keep[-1], None, None, None)
+    seen["window function with value alone"] = lib.sqlite3_create_window_function(
+        db, b"bad", 1, 1, None, keep[-2], keep[-1], keep[-1], None, None)
+    aggregated = prepare(b"SELECT nine(v) FROM t")
+    lib.sqlite3_step(aggregated)
+    seen["a plain aggregate from create_window_function"] = lib.sqlite3_column_int64(aggregated, 0)
+    lib.sqlite3_finalize(aggregated)
+
     # A zero blob holds n zero bytes.
     exec_(b"CREATE TABLE b (x BLOB)")
     insert = prepare(b"INSERT INTO b (x) VALUES (?)")

@@ -29,14 +29,15 @@ sqlite3_create_window_function :: proc "c" (
 	destroy: Destroy_Callback,
 ) -> c.int {
 	context = engine.oom_context()
-	// All four or none, as SQLite asks.
-	given := int(step != nil) + int(final != nil) + int(value != nil) + int(inverse != nil)
-	if given != 0 && given != 4 {
+	// Step and final go together, and so do value and inverse, as SQLite asks
+	// (sqlite3CreateFunc): step and final alone are a plain aggregate, which
+	// is how better-sqlite3 registers one without an inverse.
+	if (step == nil) != (final == nil) || (value == nil) != (inverse == nil) || value != nil && step == nil {
 		if destroy != nil do destroy(user)
 		return SQLITE_MISUSE
 	}
 	code := create_function(handle, name, arity, user, nil, step, final, destroy, text_rep)
-	if code != SQLITE_OK || given == 0 do return code
+	if code != SQLITE_OK || value == nil do return code
 	db := db_of(handle)
 	for fn in db.functions {
 		if fn.arity == int(arity) && strings.equal_fold(fn.name, string(name)) {
