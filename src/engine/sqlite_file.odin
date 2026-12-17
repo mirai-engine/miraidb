@@ -1235,11 +1235,7 @@ sqlite_parse_column :: proc(item: string, alloc: mem.Allocator) -> (Sqlite_Colum
 	if quoted do name = item[1:len(name) - 1]
 	rest := strings.trim_space(item[name_end:])
 	rest_upper := strings.to_upper(rest, context.temp_allocator)
-	stop := len(rest)
-	for marker in ([]string{"NOT NULL", "PRIMARY KEY", "UNIQUE", "DEFAULT", "CHECK", "COLLATE", "REFERENCES", "GENERATED", " AS "}) {
-		if at := strings.index(rest_upper, marker); at >= 0 && at < stop do stop = at
-	}
-	declared := strings.trim_space(rest[:stop])
+	declared := strings.trim_space(rest[:sqlite_type_end(rest_upper)])
 	column := Sqlite_Column {
 		name        = strings.clone(name, alloc),
 		declared    = strings.clone(declared, alloc),
@@ -1249,6 +1245,32 @@ sqlite_parse_column :: proc(item: string, alloc: mem.Allocator) -> (Sqlite_Colum
 		inferred    = sqlite_affinity(declared),
 	}
 	return column, true
+}
+
+// sqlite_type_end is where the type of a column definition ends in `rest`
+// (upper-cased, past the name): at the first word that starts a column
+// constraint, as SQLite's grammar reads a type (words, and one size in
+// parentheses that holds numbers). The type was cut at the first "NOT NULL",
+// "DEFAULT"... found anywhere: a column constraint `NULL` or `CONSTRAINT name`
+// stayed in it (`date NULL`, Django's nullable columns).
+@(private)
+sqlite_type_end :: proc(rest: string) -> int {
+	i := 0
+	for i < len(rest) {
+		c := rest[i]
+		if !sqlite_word_byte(c) {
+			i += 1
+			continue
+		}
+		end := i
+		for end < len(rest) && sqlite_word_byte(rest[end]) do end += 1
+		switch rest[i:end] {
+		case "CONSTRAINT", "PRIMARY", "NOT", "NULL", "UNIQUE", "CHECK", "DEFAULT", "COLLATE", "REFERENCES", "GENERATED", "AS":
+			return i
+		}
+		i = end
+	}
+	return len(rest)
 }
 
 @(private)

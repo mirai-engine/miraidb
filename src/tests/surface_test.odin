@@ -548,6 +548,12 @@ test_pragma_table_info_answers_the_declaration :: proc(t: ^testing.T) {
 	run_done(t, store, "CREATE TABLE rb (id INTEGER PRIMARY KEY)")
 	testing.expect_value(t, scalar(t, store, "SELECT \"notnull\" FROM pragma_table_info('ra')").i, i64(1))
 	testing.expect_value(t, scalar(t, store, "SELECT \"notnull\" FROM pragma_table_info('rb')").i, i64(0))
+
+	// The type ends at the first word that starts a constraint, a NULL or a
+	// named CONSTRAINT too (Django declares `date NULL`); a word in quotes
+	// later, or in the size, does not matter.
+	run_done(t, store, "CREATE TABLE ty (a date NULL, b char(32) NULL, c integer NULL, d NULL, e varchar(3) CONSTRAINT k UNIQUE, f text CHECK (f <> 'NULL'), g decimal(10, 2) NOT NULL, h unsigned big int AS (1))")
+	testing.expect_value(t, scalar(t, store, "SELECT group_concat(name || ':' || type, ',') FROM pragma_table_xinfo('ty')").s, "a:date,b:char(32),c:INTEGER,d:,e:varchar(3),f:TEXT,g:decimal(10, 2),h:unsigned big int")
 }
 
 // ADD COLUMN reads a signed number as a literal, as SQLite 3.54.1 does, and
