@@ -1,0 +1,35 @@
+// Prisma Client through its better-sqlite3 adapter: the queries run on the
+// better-sqlite3 that scripts/sqlite_drivers.py links against sqlite3.dll.
+generator client {
+  provider     = "prisma-client"
+  output       = "../generated"
+  moduleFormat = "esm"
+}
+
+datasource db {
+  provider = "sqlite"
+}
+
+model Author {
+  id      Int      @id @default(autoincrement())
+  name    String   @unique
+  born    DateTime?
+  active  Boolean  @default(true)
+  rating  Float    @default(0)
+  books   Book[]
+}
+
+model Book {
+  id        Int      @id @default(autoincrement())
+  title     String
+  pages     Int
+  price     Decimal
+  data      Json?
+  cover     Bytes?
+  authorId  Int
+  author    Author   @relation(fields: [authorId], references: [id], onDelete: Cascade)
+  createdAt DateTime @default(now())
+
+  @@unique([authorId, title])
+  @@index([pages])
+}

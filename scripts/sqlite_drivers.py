@@ -175,7 +175,45 @@ def build_dotnet(_libdir: str, _include: str):
     return [dotnet, os.path.join(target, "Drivers.dll")], target, env
 
 
-BUILDERS = {"rust": build_rust, "go": build_go, "dotnet": build_dotnet}
+def build_node(libdir: str, include: str):
+    node, npm = toolchain("node"), shutil.which("npm.cmd") or shutil.which("npm")
+    if node is None or npm is None or msvc_tool("lib.exe") is None:
+        return None
+    target = os.path.join(BUILD, "node")
+    source = os.path.join(DRIVERS, "node")
+    os.makedirs(target, exist_ok=True)
+    for name in ("package.json", "main.mjs"):
+        shutil.copy(os.path.join(source, name), target)
+    for folder in ("drizzle", "prisma"):
+        shutil.copytree(os.path.join(source, folder), os.path.join(target, folder), dirs_exist_ok=True)
+    env = dict(os.environ, npm_config_fund="false", npm_config_audit="false", npm_config_update_notifier="false",
+               PRISMA_HIDE_UPDATE_MESSAGE="1", CHECKPOINT_DISABLE="1")
+    done = run([npm, "install", "--ignore-scripts", "--no-package-lock"], target, env)
+    if done.returncode != 0:
+        raise RuntimeError(f"npm install failed: {done.stderr[-800:]}")
+    # better-sqlite3 builds the amalgamation its --sqlite3 option names: here
+    # SQLite's header and an empty source, and MSVC's linker, which reads the
+    # LINK variable, links the import library instead, so the addon calls
+    # whichever sqlite3.dll sits next to it.
+    amalgamation = os.path.join(BUILD, "node-sqlite3")
+    os.makedirs(amalgamation, exist_ok=True)
+    shutil.copy(os.path.join(include, "sqlite3.h"), amalgamation)
+    with open(os.path.join(amalgamation, "sqlite3.c"), "w", encoding="ascii") as sink:
+        sink.write("/* SQLite itself is sqlite3.dll, linked through sqlite3.lib */\n")
+    addon = os.path.join(target, "node_modules", "better-sqlite3")
+    gyp = os.path.join(target, "node_modules", "node-gyp", "bin", "node-gyp.js")
+    link_env = dict(env, LINK=f'"{os.path.join(libdir, "sqlite3.lib")}"')
+    done = run([node, gyp, "rebuild", "--release", f"--sqlite3={amalgamation}", "--force_build=1"], addon, link_env)
+    if done.returncode != 0:
+        raise RuntimeError(f"node-gyp failed: {(done.stdout + done.stderr)[-1500:]}")
+    prisma = os.path.join(target, "node_modules", "prisma", "build", "index.js")
+    done = run([node, prisma, "generate", "--schema", os.path.join("prisma", "schema.prisma")], target, env)
+    if done.returncode != 0:
+        raise RuntimeError(f"prisma generate failed: {(done.stdout + done.stderr)[-1500:]}")
+    return [node, os.path.join(target, "main.mjs")], os.path.join(addon, "build", "Release"), env
+
+
+BUILDERS = {"rust": build_rust, "go": build_go, "dotnet": build_dotnet, "node": build_node}
 
 
 def run_program(command, directory, env, library, database) -> tuple[list[tuple[str, str]], str]:
@@ -197,6 +235,9 @@ def main() -> int:
     parser.add_argument("facade", nargs="?", default=os.path.join(ROOT, "bin", "sqlite3_miraidb.dll"))
     parser.add_argument("--only", default="", help="comma-separated languages")
     args = parser.parse_args()
+    # A driver's message may hold any character; the console's code page
+    # cannot print some of them.
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     from python_sqlite3 import reference_library
 
     if os.name != "nt":

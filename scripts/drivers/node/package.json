@@ -1,0 +1,19 @@
+{
+  "name": "miraidb-driver-node",
+  "private": true,
+  "type": "module",
+  "description": "better-sqlite3 built against sqlite3.dll, Drizzle ORM and Prisma Client on it; scripts/sqlite_drivers.py builds and runs it",
+  "dependencies": {
+    "@prisma/adapter-better-sqlite3": "7.10.1",
+    "@prisma/client": "7.10.1",
+    "better-sqlite3": "13.2.0",
+    "drizzle-orm": "0.45.4"
+  },
+  "overrides": {
+    "better-sqlite3": "13.2.0"
+  },
+  "devDependencies": {
+    "node-gyp": "13.2.0",
+    "prisma": "7.10.1"
+  }
+}
