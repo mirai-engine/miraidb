@@ -89,6 +89,39 @@ test_set_local_lasts_to_the_end_of_the_transaction :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_set_rolls_back_with_its_transaction :: proc(t: ^testing.T) {
+	// A plain SET in a transaction lasts past its COMMIT and not past its
+	// ROLLBACK, as PostgreSQL's (DE-113): it outlived the rollback.
+	store, err := db.store_open("", {persistent = false})
+	if !testing.expectf(t, db.error_ok(err), "open: %s", err.message) do return
+	defer db.store_close(store)
+	conn := db.embed_wrap(store)
+	defer db.embed_close(conn)
+	conn_exec(t, conn, "SET app_x = 'outer'")
+	conn_exec(t, conn, "BEGIN")
+	conn_exec(t, conn, "SET app_x = 'inner'")
+	conn_exec(t, conn, "SET app_y = 'new'")
+	inner, _ := conn_variable(conn, "app_x")
+	testing.expect_value(t, inner, "inner")
+	conn_exec(t, conn, "ROLLBACK")
+	rolled, _ := conn_variable(conn, "app_x")
+	testing.expect_value(t, rolled, "outer")
+	_, has_y := conn_variable(conn, "app_y")
+	testing.expect(t, !has_y)
+	// A commit keeps it, and a SET LOCAL after it ends with the transaction.
+	conn_exec(t, conn, "BEGIN")
+	conn_exec(t, conn, "SET app_x = 'kept'")
+	conn_exec(t, conn, "SET LOCAL app_x = 'local'")
+	conn_exec(t, conn, "COMMIT")
+	kept, _ := conn_variable(conn, "app_x")
+	testing.expect_value(t, kept, "kept")
+	// Outside a transaction a SET stays.
+	conn_exec(t, conn, "SET app_x = 'alone'")
+	alone, _ := conn_variable(conn, "app_x")
+	testing.expect_value(t, alone, "alone")
+}
+
+@(test)
 test_advisory_locks_go_with_their_session_and_transaction :: proc(t: ^testing.T) {
 	store, err := db.store_open("", {persistent = false})
 	if !testing.expectf(t, db.error_ok(err), "open: %s", err.message) do return

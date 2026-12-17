@@ -122,7 +122,8 @@ Session :: struct {
 	// ascending and first descending, instead of as the smallest value.
 	postgres:           bool,
 	// local_saves are the values SET LOCAL replaced in the transaction
-	// local_tx, given back when it ends (session_locals_restore).
+	// local_tx, given back when it ends, and the ones a plain SET replaced in
+	// it, given back when it rolls back (session_locals_restore).
 	local_saves:        [dynamic]Local_Save,
 	local_tx:           ^Tx,
 	// SQLite's per-connection switches the migrators set (DE-88), each as
@@ -174,33 +175,37 @@ session_init :: proc(session: ^Session, store: ^Store) {
 	}
 }
 
-// Local_Save is a variable's value before a SET LOCAL, and whether it had one.
+// Local_Save is a variable's value before a SET LOCAL (`local`) or a plain
+// SET in a transaction, and whether it had one.
 Local_Save :: struct {
 	name:  string,
 	value: Value,
 	had:   bool,
+	local: bool,
 }
 
 // session_local_save keeps a variable's value before the transaction's first
-// SET LOCAL of it.
-session_local_save :: proc(session: ^Session, tx: ^Tx, name: string) {
+// SET LOCAL of it, or its first plain SET: PostgreSQL gives a SET back when
+// its transaction rolls back (DE-113).
+session_local_save :: proc(session: ^Session, tx: ^Tx, name: string, local := true) {
 	context.allocator = session.store.alloc
 	if session.local_tx != tx {
 		session_locals_drop(session)
 		session.local_tx = tx
 	}
 	lower := strings.to_lower(name, context.temp_allocator)
-	for kept in session.local_saves do if kept.name == lower do return
+	for kept in session.local_saves do if kept.name == lower && kept.local == local do return
 	value, had := session_get_variable(session, name)
-	append(&session.local_saves, Local_Save{name = strings.clone(lower), value = value, had = had})
+	append(&session.local_saves, Local_Save{name = strings.clone(lower), value = value, had = had, local = local})
 }
 
-// session_locals_restore gives back what SET LOCAL replaced: the transaction
-// local_tx ended.
-session_locals_restore :: proc(session: ^Session) {
+// session_locals_restore gives back what SET LOCAL replaced, and on a
+// rollback what a plain SET replaced too: the transaction local_tx ended.
+session_locals_restore :: proc(session: ^Session, rolled_back := false) {
 	context.allocator = session.store.alloc
 	for i := len(session.local_saves) - 1; i >= 0; i -= 1 {
 		kept := session.local_saves[i]
+		if !kept.local && !rolled_back do continue
 		if kept.had {
 			error_drop(session_set_variable(session, kept.name, kept.value))
 		} else {

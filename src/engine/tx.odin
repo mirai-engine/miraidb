@@ -23,6 +23,9 @@ Tx :: struct {
 	session:   ^Session,
 	active:    bool,
 	read_only: bool,
+	// rolled_back is a transaction ended by tx_rollback: the plain SETs it ran
+	// are given back with its SET LOCALs (session_locals_restore).
+	rolled_back: bool,
 	// temp_only is a write transaction on a read-only store: it writes TEMP tables
 	// and nothing else, as SQLite's temp database is writable when main is not.
 	temp_only: bool,
@@ -838,6 +841,7 @@ tx_end :: proc(tx: ^Tx) {
 
 tx_rollback :: proc(tx: ^Tx) {
 	if tx == nil || !tx.active do return
+	tx.rolled_back = true
 	tx_discard(tx)
 }
 
@@ -845,7 +849,7 @@ tx_rollback :: proc(tx: ^Tx) {
 tx_discard :: proc(tx: ^Tx) {
 	// Its pg_advisory_xact_lock keys go with it, and its SET LOCALs.
 	if sync.atomic_load(&tx.store.advisory_xact_holds) > 0 do pg_advisory_end_transaction(tx)
-	if tx.session != nil && tx.session.local_tx == tx do session_locals_restore(tx.session)
+	if tx.session != nil && tx.session.local_tx == tx do session_locals_restore(tx.session, tx.rolled_back)
 	// What a commit did not take is undone with the transaction.
 	if tx.attached_txs != nil do tx_attached_rollback(tx)
 	// A virtual table written in a transaction that did not commit rolls back.

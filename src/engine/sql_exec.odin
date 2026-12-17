@@ -1316,6 +1316,10 @@ sql_exec_set :: proc(session: ^Session, stmt: Set_Stmt, params: []Value, locked 
 	if stmt.local {
 		if tx == nil do return Sql_Result{kind = .Ack, commit_seq = store.commit_seq}, ERROR_NONE
 		session_local_save(session, tx, stmt.name)
+	} else if tx != nil && !stmt.all && !strings.equal_fold(stmt.name, "identity") {
+		// A plain SET in a transaction lasts past its COMMIT and not past its
+		// ROLLBACK, as PostgreSQL's (DE-113).
+		session_local_save(session, tx, stmt.name, local = false)
 	}
 	if stmt.value == nil {
 		// RESET, or SET ... TO DEFAULT: the setting goes back to its default.
