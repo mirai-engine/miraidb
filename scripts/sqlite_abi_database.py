@@ -41,6 +41,8 @@ SIGNATURES = {
     "sqlite3_close_v2": ([c_void_p], c_int),
     "sqlite3_extended_errcode": ([c_void_p], c_int),
     "sqlite3_extended_result_codes": ([c_void_p, c_int], c_int),
+    "sqlite3_open_v2": ([c_char_p, ctypes.POINTER(c_void_p), c_int, c_char_p], c_int),
+    "sqlite3_errcode": ([c_void_p], c_int),
 }
 
 NOCOPY = 1
@@ -227,6 +229,25 @@ def observe(lib, seen: dict) -> None:
     seen["close_v2"] = lib.sqlite3_close_v2(empty)
     lib.sqlite3_close(source)
     observe_foreign_keys(lib, seen)
+    observe_open_extended(lib, seen)
+
+
+def observe_open_extended(lib, seen: dict) -> None:
+    """SQLITE_OPEN_EXRESCODE (3.37) turns extended result codes on at open, as
+    sqlite3_extended_result_codes does: rusqlite opens that way, and read 19
+    where SQLite answers 2067 for a duplicate key."""
+    for flags, label in ((0x06 | 0x02000000, "with"), (0x06, "without")):
+        db = c_void_p()
+        opened = lib.sqlite3_open_v2(b":memory:", ctypes.byref(db), flags, None)
+        lib.sqlite3_exec(db, b"CREATE TABLE u (k UNIQUE NOT NULL)", None, None, None)
+        lib.sqlite3_exec(db, b"INSERT INTO u VALUES (1)", None, None, None)
+        duplicate = lib.sqlite3_exec(db, b"INSERT INTO u VALUES (1)", None, None, None)
+        stmt = c_void_p()
+        lib.sqlite3_prepare_v2(db, b"INSERT INTO u VALUES (NULL)", -1, ctypes.byref(stmt), None)
+        stepped = lib.sqlite3_step(stmt)
+        lib.sqlite3_finalize(stmt)
+        seen[f"open_v2 {label} EXRESCODE"] = (opened, duplicate, stepped, lib.sqlite3_errcode(db), lib.sqlite3_extended_errcode(db))
+        lib.sqlite3_close(db)
 
 
 def observe_foreign_keys(lib, seen: dict) -> None:

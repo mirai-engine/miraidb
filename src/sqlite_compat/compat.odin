@@ -575,6 +575,9 @@ SQLITE_OPEN_READWRITE :: c.int(0x02)
 SQLITE_OPEN_CREATE :: c.int(0x04)
 SQLITE_OPEN_URI :: c.int(0x40)
 SQLITE_OPEN_MEMORY :: c.int(0x80)
+// SQLITE_OPEN_EXRESCODE (SQLite 3.37) opens in extended result code mode, as
+// sqlite3_extended_result_codes(db, 1) after the open.
+SQLITE_OPEN_EXRESCODE :: c.int(0x02000000)
 SQLITE_CANTOPEN :: c.int(14)
 SQLITE_CANTOPEN_ISDIR :: c.int(14 | (2 << 8))
 
@@ -726,6 +729,7 @@ open_database :: proc(filename: cstring, ppDb: ^rawptr, open_flags: c.int) -> c.
 	if conn.store.retention.kind == .Everything do engine.store_set_retention(conn.store, {kind = .Readers})
 	db.conn = conn
 	db.error_offset = -1
+	db.extended = flags & SQLITE_OPEN_EXRESCODE != 0
 	// An expression column is named by its text, as SQLite names it.
 	conn.store.sqlite_names = true
 	// Foreign keys are off until PRAGMA foreign_keys = ON, and a statement
