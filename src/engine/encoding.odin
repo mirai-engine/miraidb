@@ -334,6 +334,72 @@ value_encode_key :: proc(w: ^Byte_Writer, v: Value) {
 	}
 }
 
+// value_encode_compare_key writes the key a query orders, groups, unites and
+// counts DISTINCT by: value_encode_key's, except that the engine's own numbers
+// are numbers there, as `<` and `=` compare them (DE-111). `true` is 1, an
+// unsigned 5 is 5, and a 128-bit integer is its value: they had key spaces of
+// their own, so `ORDER BY coalesce(u, a)` put an unsigned 10 before a signed 5
+// and UNION kept both fives. Index keys are written to disk and keep
+// value_encode_key's spaces; a key here lives as long as the statement.
+value_encode_compare_key :: proc(w: ^Byte_Writer, v: Value) {
+	#partial switch v.kind {
+	case .Bool:
+		value_encode_key(w, value_int(v.b ? 1 : 0))
+		return
+	case .Uint:
+		encode_compare_unsigned(w, u128(v.u))
+		return
+	case .Uint128:
+		encode_compare_unsigned(w, value_big(v))
+		return
+	case .Int128:
+		signed := i128(value_big(v))
+		if signed >= 0 {
+			encode_compare_unsigned(w, u128(signed))
+			return
+		}
+		if signed >= i128(min(i64)) {
+			value_encode_key(w, value_int(i64(signed)))
+			return
+		}
+		approx := f64(signed)
+		if signed >= -(i128(1) << 64) {
+			write_key_number(w, approx, i16(signed - i128(approx)))
+			return
+		}
+		// Past what an i16 tells apart: the lowest offset, so it sorts before
+		// the integers that share its real, then the value itself.
+		write_key_number(w, approx, min(i16))
+		write_be_u128(w, u128(signed) ~ (u128(1) << 127))
+		return
+	case .Array, .Product:
+		bw_write_u8(w, v.kind == .Array ? 0x09 : 0x0a)
+		bw_write_u32(w, u32(len(v.list)))
+		for item in v.list do value_encode_compare_key(w, item)
+		return
+	}
+	value_encode_key(w, v)
+}
+
+// encode_compare_unsigned is a non-negative integer of any width in the
+// number key space: an i64 as one, a u64 past it as its nearest real and what
+// it is past it, and a 128-bit one past that as its real and then its value
+// (a u64 that shares its real, 2^64, is below it, so its offset is negative).
+@(private)
+encode_compare_unsigned :: proc(w: ^Byte_Writer, n: u128) {
+	if n <= u128(max(i64)) {
+		value_encode_key(w, value_int(i64(n)))
+		return
+	}
+	approx := f64(n)
+	if n <= u128(max(u64)) {
+		write_key_number(w, approx, i16(i128(n) - i128(approx)))
+		return
+	}
+	write_key_number(w, approx, 0)
+	write_be_u128(w, n)
+}
+
 // write_key_number writes an integer or a real in one key space, ordered by
 // value, as SQLite compares them: the nearest real, then what an integer is
 // past it (nonzero only past 2^53, where a real cannot hold every integer). An

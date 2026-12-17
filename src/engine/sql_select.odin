@@ -1431,7 +1431,7 @@ sql_exec_select :: proc(tx: ^Tx, stmt: Select_Stmt, params: []Value) -> (Sql_Res
 							break
 						}
 						// Texts a collation calls equal are one group.
-						value_encode_key(&w, collation_key_value(&ctx, group_exprs[expr_index], value))
+						value_encode_compare_key(&w, collation_key_value(&ctx, group_exprs[expr_index], value))
 					}
 					if !group_ok {
 						for key in keys do delete(key)
@@ -2040,7 +2040,7 @@ order_key_append :: proc(w: ^Byte_Writer, value: Value, item: Order_Item) {
 		append(&w.data, marker)
 	}
 	start := len(w.data)
-	value_encode_key(w, value)
+	value_encode_compare_key(w, value)
 	if item.descending {
 		for i in start ..< len(w.data) do w.data[i] = ~w.data[i]
 	}
@@ -2133,21 +2133,12 @@ encode_output_key :: proc(values: []Value) -> string {
 
 // agg_distinct_key encodes one aggregate argument so a value a DISTINCT
 // aggregate already folded can be skipped. Numbers that compare equal key the
-// same even across kinds: an integral float keys as its integer, the way SQLite
-// compares them, so count(DISTINCT x) over 1 and 1.0 answers one.
+// same even across kinds (value_encode_compare_key): 1 and 1.0 are one, as
+// SQLite compares them, and so are an unsigned 1 and true.
 @(private)
 agg_distinct_key :: proc(value: Value) -> string {
-	INTEGRAL_LIMIT :: f64(9.0e18)
-	switch value.kind {
-	case .Float:
-		if value.f >= -INTEGRAL_LIMIT && value.f <= INTEGRAL_LIMIT {
-			whole := i64(value.f)
-			if f64(whole) == value.f do return encode_output_key([]Value{value_int(whole)})
-		}
-	case .Uint:
-		if value.u <= u64(0x7fff_ffff_ffff_ffff) do return encode_output_key([]Value{value_int(i64(value.u))})
-	case .Null, .Default, .Int, .Int128, .Uint128, .Bool, .String, .Bytes, .Timestamp, .Duration, .Uuid, .Identity, .Connection, .Array, .Product:
-	}
+	// The key compares numbers by value whatever their kind (DE-111): 5, 5.0
+	// and an unsigned 5 are one.
 	return encode_output_key([]Value{value})
 }
 
@@ -2169,7 +2160,7 @@ encode_output_key_alloc :: proc(values: []Value, alloc: mem.Allocator) -> string
 	bw_init(&w)
 	defer bw_destroy(&w)
 	for value in values {
-		value_encode_key(&w, value)
+		value_encode_compare_key(&w, value)
 	}
 	raw := bw_bytes(&w)
 	out := make([]u8, len(raw), alloc)
