@@ -2,6 +2,7 @@ package engine
 
 import "core:slice"
 import "core:mem"
+import "core:c/libc"
 import "core:math"
 import "core:strconv"
 import "core:strings"
@@ -215,6 +216,11 @@ builtin_dispatch_name :: proc(lowered: string) -> string {
 // json.odin.
 @(private)
 eval_call_json :: proc(call: Call_Expr, args: []Value) -> (Value, Error) {
+	if sqlite_rules_on() {
+		if answer, answered, convert_err := sqlite_args_convert(strings.to_lower(call.name, context.temp_allocator), args); answered {
+			return answer, convert_err
+		}
+	}
 	value, handled, json_err := json_call(call.name, args[:])
 	if !handled do return {}, errf(.Internal, "unhandled JSON function %s", call.name)
 	// What a function that builds or edits JSON answers is JSON, as SQLite
@@ -251,6 +257,10 @@ eval_call_time :: proc(ctx: ^Eval_Ctx, call: Call_Expr, args: []Value) -> (Value
 // program's functions; `lowered` is the name as written, lowered.
 @(private)
 eval_call_builtin :: proc(ctx: ^Eval_Ctx, call: Call_Expr, lowered: string, dispatch: string, args: []Value, outer: mem.Allocator) -> (Value, Error) {
+	// A function reads its arguments as SQLite's reads them (DE-81).
+	if sqlite_rules_on() {
+		if answer, answered, convert_err := sqlite_args_convert(lowered, args); answered do return answer, convert_err
+	}
 	switch dispatch {
 	case "ln":
 		if len(args) != 1 do return {}, errf(.Invalid_Argument, "ln() takes one argument")
@@ -259,7 +269,7 @@ eval_call_builtin :: proc(ctx: ^Eval_Ctx, call: Call_Expr, lowered: string, disp
 		if !ok do return {}, errf(.Invalid_Type, "ln() expects a number")
 		// SQLite answers NULL outside the domain.
 		if number <= 0 do return value_null(), ERROR_NONE
-		return value_float(math.ln(number)), ERROR_NONE
+		return value_float(libc.log(number)), ERROR_NONE
 	case "likely", "unlikely", "likelihood":
 		// Planner hints in SQLite: the value passes through unchanged.
 		if len(args) < 1 do return {}, errf(.Invalid_Argument, "%s() needs an argument", call.name)
@@ -377,11 +387,13 @@ eval_call_builtin :: proc(ctx: ^Eval_Ctx, call: Call_Expr, lowered: string, disp
 		// NULL is not text and is not an error: SQLite answers NULL.
 		if args[0].kind == .Null || args[1].kind == .Null do return value_null(), ERROR_NONE
 		if len(args) == 3 && args[2].kind == .Null do return value_null(), ERROR_NONE
-		if args[0].kind != .String do return {}, errf(.Invalid_Type, "substr() expects text")
-		text := args[0].s
+		// A blob is cut by bytes, as SQLite cuts it.
+		is_blob := args[0].kind == .Bytes
+		if args[0].kind != .String && !is_blob do return {}, errf(.Invalid_Type, "substr() expects text")
+		text := is_blob ? string(args[0].bytes) : args[0].s
 		start_value, ok := value_to_i64(args[1])
 		if !ok do return {}, errf(.Invalid_Type, "substr() expects an integer start")
-		chars := text_char_count(text)
+		chars := is_blob ? len(text) : text_char_count(text)
 		begin := int(start_value)
 		if len(args) == 2 {
 			// No length asks for the rest of the text. A start at or before the
@@ -393,6 +405,7 @@ eval_call_builtin :: proc(ctx: ^Eval_Ctx, call: Call_Expr, lowered: string, disp
 			}
 			if begin < 0 do begin = 0
 			if begin > chars do begin = chars
+			if is_blob do return value_bytes(transmute([]u8)strings.clone(text[begin:])), ERROR_NONE
 			return value_string(text[text_byte_at(text, begin):]), ERROR_NONE
 		}
 		count_value, count_ok := value_to_i64(args[2])
@@ -429,6 +442,7 @@ eval_call_builtin :: proc(ctx: ^Eval_Ctx, call: Call_Expr, lowered: string, disp
 		if count > chars do count = chars
 		if begin + count > chars do count = chars - begin
 		if count < 0 do count = 0
+		if is_blob do return value_bytes(transmute([]u8)strings.clone(text[begin:begin + count])), ERROR_NONE
 		return value_string(text[text_byte_at(text, begin):text_byte_at(text, begin + count)]), ERROR_NONE
 	case "trim", "ltrim", "rtrim":
 		if len(args) < 1 || len(args) > 2 {
@@ -458,7 +472,11 @@ eval_call_builtin :: proc(ctx: ^Eval_Ctx, call: Call_Expr, lowered: string, disp
 		return value_string(strings.clone(text[begin:end])), ERROR_NONE
 	case "replace":
 		if len(args) != 3 do return {}, errf(.Invalid_Argument, "replace() takes three arguments")
-		for arg in args do if arg.kind == .Null do return value_null(), ERROR_NONE
+		// An empty pattern gives the text back before the replacement is
+		// looked at, as SQLite's replace() does: replace(x, '', NULL) is x.
+		if args[0].kind == .Null || args[1].kind == .Null do return value_null(), ERROR_NONE
+		if args[1].kind == .String && len(args[1].s) == 0 do return args[0], ERROR_NONE
+		if args[2].kind == .Null do return value_null(), ERROR_NONE
 		for arg in args {
 			if arg.kind != .String do return {}, errf(.Invalid_Type, "replace() expects text")
 		}
@@ -492,7 +510,10 @@ eval_call_builtin :: proc(ctx: ^Eval_Ctx, call: Call_Expr, lowered: string, disp
 	case "round":
 		if len(args) < 1 || len(args) > 2 do return {}, errf(.Invalid_Argument, "round() takes one or two arguments")
 		if args[0].kind == .Null do return value_null(), ERROR_NONE
-		if sqlite_rules_on() do return sqlite_round(args), ERROR_NONE
+		if sqlite_rules_on() {
+			if len(args) == 2 && args[1].kind == .Null do return value_null(), ERROR_NONE
+			return sqlite_round(args), ERROR_NONE
+		}
 		number, ok := value_to_f64(args[0])
 		if !ok do return {}, errf(.Invalid_Type, "round() expects a number")
 		digits := i64(0)
@@ -531,19 +552,19 @@ eval_call_builtin :: proc(ctx: ^Eval_Ctx, call: Call_Expr, lowered: string, disp
 		if !ok do return {}, errf(.Invalid_Type, "%s() expects a number", call.name)
 		switch dispatch {
 		case "sinh":
-			return value_float(math.sinh(number)), ERROR_NONE
+			return value_float(libc.sinh(number)), ERROR_NONE
 		case "cosh":
-			return value_float(math.cosh(number)), ERROR_NONE
+			return value_float(libc.cosh(number)), ERROR_NONE
 		case "tanh":
-			return value_float(math.tanh(number)), ERROR_NONE
+			return value_float(libc.tanh(number)), ERROR_NONE
 		case "asinh":
-			return value_float(math.asinh(number)), ERROR_NONE
+			return value_float(libc.asinh(number)), ERROR_NONE
 		case "acosh":
 			if number < 1 do return value_null(), ERROR_NONE
-			return value_float(math.acosh(number)), ERROR_NONE
+			return value_float(libc.acosh(number)), ERROR_NONE
 		case "atanh":
 			if number <= -1 || number >= 1 do return value_null(), ERROR_NONE
-			return value_float(math.atanh(number)), ERROR_NONE
+			return value_float(libc.atanh(number)), ERROR_NONE
 		}
 		return value_null(), ERROR_NONE
 	case "affinity":
@@ -609,7 +630,7 @@ eval_call_builtin :: proc(ctx: ^Eval_Ctx, call: Call_Expr, lowered: string, disp
 		base, base_ok := value_to_f64(args[0])
 		exponent, exponent_ok := value_to_f64(args[1])
 		if !base_ok || !exponent_ok do return {}, errf(.Invalid_Type, "pow() expects numbers")
-		return math_answer("pow", math.pow(base, exponent))
+		return math_answer("pow", libc.pow(base, exponent))
 	case "mod":
 		if len(args) != 2 do return {}, errf(.Invalid_Argument, "mod() takes two arguments")
 		// SQLite's mod is the real remainder, NULL by zero; PostgreSQL's, the
@@ -711,6 +732,11 @@ eval_call_builtin :: proc(ctx: ^Eval_Ctx, call: Call_Expr, lowered: string, disp
 		if len(args) != 2 do return {}, errf(.Invalid_Argument, "instr() takes two arguments")
 		// NULL first: the check after the type test could never be reached.
 		if args[0].kind == .Null || args[1].kind == .Null do return value_null(), ERROR_NONE
+		// Two blobs are searched byte by byte, the position a byte one.
+		if args[0].kind == .Bytes && args[1].kind == .Bytes {
+			at := strings.index(string(args[0].bytes), string(args[1].bytes))
+			return value_int(i64(at + 1)), ERROR_NONE
+		}
 		if args[0].kind != .String || args[1].kind != .String {
 			return {}, errf(.Invalid_Type, "instr() expects text")
 		}
@@ -741,6 +767,16 @@ eval_call_builtin :: proc(ctx: ^Eval_Ctx, call: Call_Expr, lowered: string, disp
 		if len(args) != 0 do return {}, errf(.Invalid_Argument, "total_changes() takes no arguments")
 		return value_int(tx_session(ctx.tx).total_changes), ERROR_NONE
 	case "log", "log10", "log2", "exp", "sin", "cos", "tan", "asin", "acos", "atan", "degrees", "radians", "trunc":
+		// log(B, X) is the logarithm of X in base B, NULL where there is none,
+		// as SQLite's logFunc answers it.
+		if len(args) == 2 && dispatch == "log" {
+			if args[0].kind == .Null || args[1].kind == .Null do return value_null(), ERROR_NONE
+			base, base_ok := value_to_f64(args[0])
+			x, x_ok := value_to_f64(args[1])
+			if !base_ok || !x_ok do return {}, errf(.Invalid_Type, "log() expects numbers")
+			if base <= 0 || x <= 0 do return value_null(), ERROR_NONE
+			return value_float(libc.log(x) / libc.log(base)), ERROR_NONE
+		}
 		if len(args) != 1 do return {}, errf(.Invalid_Argument, "%s() takes one argument", call.name)
 		if args[0].kind == .Null do return value_null(), ERROR_NONE
 		number, ok := value_to_f64(args[0])
@@ -750,28 +786,28 @@ eval_call_builtin :: proc(ctx: ^Eval_Ctx, call: Call_Expr, lowered: string, disp
 		switch inner_lower {
 		case "log", "log10":
 			if number <= 0 do return value_null(), ERROR_NONE
-			return value_float(math.log10(number)), ERROR_NONE
+			return value_float(libc.log10(number)), ERROR_NONE
 		case "log2":
 			if number <= 0 do return value_null(), ERROR_NONE
-			return value_float(math.log2(number)), ERROR_NONE
+			return value_float(libc.log2(number)), ERROR_NONE
 		case "exp":
-			return value_float(math.exp(number)), ERROR_NONE
+			return value_float(libc.exp(number)), ERROR_NONE
 		case "sin":
-			return value_float(math.sin(number)), ERROR_NONE
+			return value_float(libc.sin(number)), ERROR_NONE
 		case "cos":
-			return value_float(math.cos(number)), ERROR_NONE
+			return value_float(libc.cos(number)), ERROR_NONE
 		case "tan":
-			return value_float(math.tan(number)), ERROR_NONE
+			return value_float(libc.tan(number)), ERROR_NONE
 		case "asin":
-			return math_answer("asin", math.asin(number))
+			return math_answer("asin", libc.asin(number))
 		case "acos":
-			return math_answer("acos", math.acos(number))
+			return math_answer("acos", libc.acos(number))
 		case "atan":
-			return value_float(math.atan(number)), ERROR_NONE
+			return value_float(libc.atan(number)), ERROR_NONE
 		case "degrees":
-			return value_float(number * 180 / math.PI), ERROR_NONE
+			return value_float(number * (180.0 / math.PI)), ERROR_NONE
 		case "radians":
-			return value_float(number * math.PI / 180), ERROR_NONE
+			return value_float(number * (math.PI / 180.0)), ERROR_NONE
 		case "trunc":
 			return value_float(math.trunc(number)), ERROR_NONE
 		case:
@@ -783,7 +819,7 @@ eval_call_builtin :: proc(ctx: ^Eval_Ctx, call: Call_Expr, lowered: string, disp
 		y, y_ok := value_to_f64(args[0])
 		x, x_ok := value_to_f64(args[1])
 		if !y_ok || !x_ok do return {}, errf(.Invalid_Type, "atan2() expects numbers")
-		return value_float(math.atan2(y, x)), ERROR_NONE
+		return value_float(libc.atan2(y, x)), ERROR_NONE
 	case "pi":
 		if len(args) != 0 do return {}, errf(.Invalid_Argument, "pi() takes no arguments")
 		return value_float(math.PI), ERROR_NONE
@@ -804,20 +840,45 @@ eval_call_builtin :: proc(ctx: ^Eval_Ctx, call: Call_Expr, lowered: string, disp
 		char, _ := utf8.decode_rune_in_string(text)
 		return value_int(i64(char)), ERROR_NONE
 	case "unhex":
-		if len(args) != 1 do return {}, errf(.Invalid_Argument, "unhex() takes one argument")
+		if len(args) != 1 && len(args) != 2 do return {}, errf(.Invalid_Argument, "unhex() takes one or two arguments")
 		if args[0].kind == .Null do return value_null(), ERROR_NONE
 		text := args[0].kind == .String ? args[0].s : value_format(args[0], context.allocator)
 		cloned := args[0].kind != .String
 		defer if cloned do delete(text)
-		if len(text) % 2 != 0 do return value_null(), ERROR_NONE
-		out := make([]u8, len(text) / 2, context.allocator)
-		for i in 0 ..< len(out) {
-			high, high_ok := sql_hex_digit(text[i * 2])
-			low, low_ok := sql_hex_digit(text[i * 2 + 1])
-			if !high_ok || !low_ok do return value_null(), ERROR_NONE
-			out[i] = u8(high << 4 | low)
+		// unhex(X, Y) skips the characters of Y between the pairs of digits,
+		// as SQLite's does; NULL for Y answers NULL.
+		pass := ""
+		if len(args) == 2 {
+			if args[1].kind == .Null do return value_null(), ERROR_NONE
+			pass = args[1].kind == .String ? args[1].s : value_format(args[1], context.temp_allocator)
 		}
-		return value_bytes(out), ERROR_NONE
+		out := make([dynamic]u8, 0, len(text) / 2, context.allocator)
+		for i := 0; i < len(text); {
+			// Only a character that is no hex digit may be skipped, and only
+			// where a pair starts.
+			if _, is_digit := sql_hex_digit(text[i]); !is_digit && len(pass) > 0 && strings.index_byte(pass, text[i]) >= 0 {
+				i += 1
+				continue
+			}
+			if i + 1 >= len(text) {
+				delete(out)
+				return value_null(), ERROR_NONE
+			}
+			high, high_ok := sql_hex_digit(text[i])
+			low, low_ok := sql_hex_digit(text[i + 1])
+			if !high_ok || !low_ok {
+				delete(out)
+				return value_null(), ERROR_NONE
+			}
+			append(&out, u8(high << 4 | low))
+			i += 2
+		}
+		return value_bytes(out[:]), ERROR_NONE
+	case "subtype":
+		// SQLite's subtype(): the value's subtype, 0 for one without (JSON
+		// text a function made is 74).
+		if len(args) != 1 do return {}, errf(.Invalid_Argument, "subtype() takes one argument")
+		return value_int(i64(args[0].subtype)), ERROR_NONE
 	case "zeroblob", "randomblob":
 		if len(args) != 1 do return {}, errf(.Invalid_Argument, "%s() takes one argument", call.name)
 		if args[0].kind == .Null do return value_null(), ERROR_NONE
@@ -856,10 +917,8 @@ eval_call_builtin :: proc(ctx: ^Eval_Ctx, call: Call_Expr, lowered: string, disp
 	case "like":
 		// like(pattern, text[, escape]) is `text LIKE pattern ESCAPE escape`.
 		if len(args) != 2 && len(args) != 3 do return {}, errf(.Invalid_Argument, "like() takes two or three arguments")
-		if args[0].kind == .Null || args[1].kind == .Null do return value_null(), ERROR_NONE
-		if args[0].kind != .String || args[1].kind != .String {
-			return {}, errf(.Invalid_Type, "like() expects text")
-		}
+		// The escape is read before the texts, as SQLite's likeFunc reads it:
+		// a bad one is refused even beside a NULL.
 		escape: u8 = 0
 		if len(args) == 3 {
 			if args[2].kind == .Null do return value_null(), ERROR_NONE
@@ -867,6 +926,10 @@ eval_call_builtin :: proc(ctx: ^Eval_Ctx, call: Call_Expr, lowered: string, disp
 				return {}, errf(.Invalid_Argument, "ESCAPE expression must be a single character")
 			}
 			escape = args[2].s[0]
+		}
+		if args[0].kind == .Null || args[1].kind == .Null do return value_null(), ERROR_NONE
+		if args[0].kind != .String || args[1].kind != .String {
+			return {}, errf(.Invalid_Type, "like() expects text")
 		}
 		return value_bool(like_match(args[1].s, args[0].s, true, escape)), ERROR_NONE
 	case "glob":
