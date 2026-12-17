@@ -188,6 +188,7 @@ res_statement :: proc(walk: ^Res_Walk, statement: ^Statement) {
 		res_canonical(walk, &s.table)
 		target, found := res_write_target(walk, s.table)
 		if !found do return
+		target.alias = s.alias
 		scope := Res_Scope{sources = make([dynamic]Res_Source, 0, 2, context.temp_allocator)}
 		append(&scope.sources, target)
 		if len(s.from.name) > 0 || s.from.subquery != nil do res_ref(walk, &scope, &s.from)
@@ -209,6 +210,7 @@ res_statement :: proc(walk: ^Res_Walk, statement: ^Statement) {
 		res_canonical(walk, &s.table)
 		target, found := res_write_target(walk, s.table)
 		if !found do return
+		target.alias = s.alias
 		scope := Res_Scope{sources = make([dynamic]Res_Source, 0, 2, context.temp_allocator)}
 		append(&scope.sources, target)
 		if len(s.using_ref.name) > 0 || s.using_ref.subquery != nil do res_ref(walk, &scope, &s.using_ref)

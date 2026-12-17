@@ -511,6 +511,9 @@ Conflict_Resolution :: enum u8 {
 
 Update_Stmt :: struct {
 	table:        string,
+	// alias is `UPDATE t AS a`: the name a column of the target is qualified
+	// with (Entity Framework's ExecuteUpdate writes it).
+	alias:        string,
 	assignments:  []Assignment,
 	where_clause: ^Expr,
 	// from is the UPDATE ... FROM source, joined to the target for the WHERE and
@@ -558,6 +561,8 @@ Merge_Stmt :: struct {
 
 Delete_Stmt :: struct {
 	table:        string,
+	// alias is `DELETE FROM t AS a`, as for UPDATE.
+	alias:        string,
 	where_clause: ^Expr,
 	// using is the DELETE ... USING source, joined to the target for the WHERE.
 	using_ref:    Table_Ref,

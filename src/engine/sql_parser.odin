@@ -2060,6 +2060,8 @@ parse_update :: proc(p: ^Parser) -> Statement {
 	}
 	update.table = p_write_target(p)
 	if p.err.kind != .None do return update
+	// SQLite's qualified-table-name takes an alias only after AS.
+	if p_match_keyword(p, "as") do update.alias = p_ident(p)
 	p_expect_keyword(p, "set")
 	assignments := make([dynamic]Assignment, 0, 4, p.alloc)
 	for {
@@ -2198,6 +2200,7 @@ parse_delete :: proc(p: ^Parser) -> Statement {
 	p_expect_keyword(p, "from")
 	delete_stmt.table = p_write_target(p)
 	if p.err.kind != .None do return delete_stmt
+	if p_match_keyword(p, "as") do delete_stmt.alias = p_ident(p)
 	if p_match_keyword(p, "using") {
 		delete_stmt.using_ref = parse_table_ref(p)
 	}

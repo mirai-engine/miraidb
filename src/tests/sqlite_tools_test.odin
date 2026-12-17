@@ -834,6 +834,30 @@ test_add_column_reads_its_constraints_in_any_order :: proc(t: ^testing.T) {
 	tools_fails(t, conn, "INSERT INTO ac (id, d) VALUES (2, NULL)", "NOT NULL constraint failed: ac.d")
 }
 
+// UPDATE and DELETE take an alias after AS, as SQLite's qualified table name
+// does: Entity Framework's ExecuteUpdate and ExecuteDelete write
+// `UPDATE "posts" AS "p" SET ... WHERE "p"."words" < 5` (a syntax error here).
+// With an alias the table's own name no longer qualifies its columns.
+@(test)
+test_update_and_delete_take_an_alias :: proc(t: ^testing.T) {
+	store := tools_store(t)
+	defer db.store_close(store)
+	conn := db.embed_wrap(store)
+	defer db.embed_close(conn)
+	tools_ok(t, conn, "CREATE TABLE b (id INTEGER PRIMARY KEY, t TEXT)")
+	tools_ok(t, conn, "CREATE TABLE p (id INTEGER PRIMARY KEY, bid INT, w INT)")
+	tools_ok(t, conn, "CREATE INDEX p_w ON p (w)")
+	tools_ok(t, conn, "INSERT INTO b VALUES (1, 'x'), (2, 'y')")
+	tools_ok(t, conn, "INSERT INTO p VALUES (1, 1, 3), (2, 1, 7), (3, 2, 1)")
+	tools_ok(t, conn, "UPDATE \"p\" AS \"q\" SET \"w\" = \"q\".\"w\" + 10 WHERE \"q\".\"w\" < 5")
+	tools_expect(t, conn, "SELECT id, w FROM p ORDER BY id", "1|13 2|7 3|11")
+	tools_fails(t, conn, "UPDATE p AS q SET w = 0 WHERE p.id = 1", "no such column: p.id")
+	tools_ok(t, conn, "DELETE FROM b AS x WHERE EXISTS (SELECT 1 FROM p WHERE p.bid = x.id AND p.w > 12)")
+	tools_expect(t, conn, "SELECT group_concat(id) FROM b", "2")
+	tools_ok(t, conn, "UPDATE b AS q SET t = q.t || '!' FROM p AS r WHERE r.bid = q.id")
+	tools_expect(t, conn, "SELECT t FROM b", "y!")
+}
+
 // A DROP COLUMN in a transaction moved the columns of the table under its
 // unique indexes: the next INSERT built its key from the committed table's
 // old positions and read past the end of the row (a crash), and the keys of

@@ -889,7 +889,7 @@ sql_exec_update :: proc(tx: ^Tx, stmt: Update_Stmt, params: []Value) -> (Sql_Res
 	saved_set := tx.update_set
 	tx.update_set = assignment_columns(tx, stmt.assignments)
 	defer tx.update_set = saved_set
-	targets, target_err := dml_targets(&ctx, &policies, table, rows[:], join_table, join_rows[:], stmt.from.alias, stmt.where_clause)
+	targets, target_err := dml_targets(&ctx, &policies, table, stmt.alias, rows[:], join_table, join_rows[:], stmt.from.alias, stmt.where_clause)
 	defer delete(targets)
 	if target_err.kind != .None do return {}, target_err
 	for target in targets {
@@ -1072,7 +1072,7 @@ sql_exec_delete :: proc(tx: ^Tx, stmt: Delete_Stmt, params: []Value) -> (Sql_Res
 	returned := make([dynamic][]Value, 0, len(rows))
 	if stmt.returning == nil do defer delete(returned)
 	result := Sql_Result{kind = .Affected}
-	targets, target_err := dml_targets(&ctx, &policies, table, rows[:], using_table, using_rows[:], stmt.using_ref.alias, stmt.where_clause)
+	targets, target_err := dml_targets(&ctx, &policies, table, stmt.alias, rows[:], using_table, using_rows[:], stmt.using_ref.alias, stmt.where_clause)
 	defer delete(targets)
 	if target_err.kind != .None do return {}, target_err
 	for target in targets {
@@ -1126,6 +1126,7 @@ dml_targets :: proc(
 	ctx: ^Eval_Ctx,
 	policies: ^Policy_Set,
 	table: ^Table,
+	alias: string,
 	rows: []Row,
 	join_table: ^Table,
 	join_rows: []Row,
@@ -1138,7 +1139,7 @@ dml_targets :: proc(
 			return targets, errf(.Cancelled, "statement cancelled")
 		}
 		source: [2]Source
-		source[0] = Source{table = table, row = row}
+		source[0] = Source{table = table, row = row, alias = alias}
 		target := Dml_Target{row = row}
 		if join_table != nil {
 			matched := false
