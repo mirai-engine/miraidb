@@ -453,14 +453,19 @@ sql_exec_pragma :: proc(store: ^Store, body: string, locked: bool, tx: ^Tx = nil
 			} else if len(column.default_sql) > 0 {
 				row[4] = value_string(strings.clone(column.default_sql))
 			} else if column.has_default {
-				row[4] = value_string(value_format(column.default_value, context.allocator))
+				// Without the CREATE text (a type change forgets it), the
+				// default as the export declares it and SQLite then answers
+				// it: a string in its quotes (DE-113).
+				row[4] = value_string(strings.clone(value_sql_literal(column.default_value)))
 			} else {
 				row[4] = value_null()
 			}
 			row[5] = value_int(is_pragma_pk(table.schema.primary_key, i) ? 1 : 0)
 			if extended {
 				hidden: i64 = 0
-				if column.generated do hidden = pragma_generated_stored(table_text, column.name) ? 3 : 2
+				// Without the CREATE text the export declares a generated
+				// column STORED (DE-112), and a reopen reads it so.
+				if column.generated do hidden = len(table_text) == 0 || pragma_generated_stored(table_text, column.name) ? 3 : 2
 				row[6] = value_int(hidden)
 			}
 			append(&rows, row)

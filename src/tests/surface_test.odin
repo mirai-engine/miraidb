@@ -887,6 +887,21 @@ test_sqlite_file_generated_columns :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_table_info_without_create_text :: proc(t: ^testing.T) {
+	// A table whose CREATE text a type change forgot answers table_info as
+	// the export declares it and SQLite then reads it: a string default in
+	// its quotes (DE-113), a generated column STORED (DE-112).
+	store := fresh_db(t, "info_no_text")
+	if store == nil do return
+	defer cleanup_db(store, "info_no_text")
+	run_done(t, store, "CREATE TABLE d (id INTEGER PRIMARY KEY, s TEXT DEFAULT 'it''s', n INTEGER DEFAULT 5, a INTEGER, g INTEGER GENERATED ALWAYS AS (a + 1))")
+	run_done(t, store, "ALTER TABLE d ALTER COLUMN a TYPE TEXT")
+	testing.expect_value(t, scalar(t, store, "SELECT dflt_value FROM pragma_table_info('d') WHERE name = 's'").s, "'it''s'")
+	testing.expect_value(t, scalar(t, store, "SELECT dflt_value FROM pragma_table_info('d') WHERE name = 'n'").s, "5")
+	testing.expect_value(t, scalar(t, store, "SELECT hidden FROM pragma_table_xinfo('d') WHERE name = 'g'").i, 3)
+}
+
+@(test)
 test_sqlite_file_foreign_keys :: proc(t: ^testing.T) {
 	// A SQLite file's REFERENCES come with it, in the order their parents
 	// need, and the file opens with SQLite's default: declared, enforced after
