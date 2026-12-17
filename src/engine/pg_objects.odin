@@ -109,6 +109,8 @@ pg_sequences :: proc(tx: ^Tx, alloc := context.temp_allocator) -> []Pg_Sequence 
 	out := make([dynamic]Pg_Sequence, 0, len(rows), alloc)
 	for row in rows {
 		if len(row.values) < 9 do continue
+		// A table counter's floor (pg_counters_keep) is no sequence.
+		if row.values[0].kind == .String && strings.has_prefix(row.values[0].s, PG_COUNTER_PREFIX) do continue
 		int_at :: proc(row: Row, i: int) -> i64 {
 			n, _ := value_to_i64(row.values[i])
 			return n
@@ -201,6 +203,7 @@ pg_sequence_next :: proc(tx: ^Tx, name: string) -> (i64, Error) {
 	if err := pg_quiet_run(tx, "UPDATE _pg_sequence SET last = ?, called = 1 WHERE name = ?", []Value{value_int(next), value_string(s.name)}); err.kind != .None {
 		return 0, err
 	}
+	tx.sequences_advanced = true
 	pg_sequence_remember(tx_session(tx), s.name, next)
 	return next, ERROR_NONE
 }
@@ -611,4 +614,109 @@ PG_ENUM_OID_BASE :: u32(0x6000_0000)
 pg_enum_oid :: proc(name: string) -> u32 {
 	lowered := strings.to_lower(name, context.temp_allocator)
 	return PG_ENUM_OID_BASE | (hash.fnv32a(transmute([]u8)lowered) & 0x0FFF_FFFF)
+}
+
+// pg_counters_keep keeps, past a rollback, the values a PostgreSQL
+// connection's transaction took from its tables' counters: a SERIAL key that
+// gave 1 to a rolled-back insert gives 2 next, as a sequence does (DE-113).
+// The writer is still held, which is what guards the counters.
+pg_counters_keep :: proc(tx: ^Tx) {
+	for name, writes in tx.state.writes {
+		table := tx.store.tables[name] or_else nil
+		if table == nil || table.schema.auto_increment_column == NO_COLUMN do continue
+		if writes.next_sequence <= table.next_sequence do continue
+		table.next_sequence = writes.next_sequence
+		pg_counter_floor_set(tx.store, name, table.next_sequence)
+		tx.sequences_advanced = true
+	}
+}
+
+// pg_counter_floor_set remembers a table counter's lowest next value, for
+// pg_sequences_settle to write down.
+@(private)
+pg_counter_floor_set :: proc(store: ^Store, table: string, next: i64) {
+	pg_sequence_given_set(store, strings.concatenate({PG_COUNTER_PREFIX, table}, context.temp_allocator), Sequence_Given{last = next, called = false})
+}
+
+// PG_COUNTER_PREFIX names, in sequences_given and `_pg_sequence`, the floor of
+// a table's own counter: no sequence has a name that starts with a space.
+PG_COUNTER_PREFIX :: " counter "
+
+// pg_sequences_settle writes down, after a rollback, what the sequences and
+// counters gave: a sequence's row as nextval left it, and a table counter's
+// floor as a row of its own, so a process started again does not give a value
+// twice. It is its own small transaction, as PostgreSQL logs a sequence apart
+// from the transaction that moved it.
+pg_sequences_settle :: proc(store: ^Store) {
+	given := make([dynamic]struct {
+		name: string,
+		value: Sequence_Given,
+	}, 0, 4, context.temp_allocator)
+	sync.mutex_lock(&store.sequences_mutex)
+	for name, value in store.sequences_given do append(&given, struct {
+		name: string,
+		value: Sequence_Given,
+	}{strings.clone(name, context.temp_allocator), value})
+	sync.mutex_unlock(&store.sequences_mutex)
+	if len(given) == 0 do return
+	tx := tx_begin_write(store)
+	if tx == nil do return
+	catalog_scope()
+	ok := true
+	for g in given {
+		if strings.has_prefix(g.name, PG_COUNTER_PREFIX) {
+			if tx_table_probe(tx, PG_SEQUENCE_TABLE) == nil do continue
+			pg_quiet_run(tx, "DELETE FROM _pg_sequence WHERE name = ?", []Value{value_string(g.name)})
+			if err := pg_quiet_run(tx, "INSERT INTO _pg_sequence (name, last, step, start, min_value, max_value, called, cycle, owner) VALUES (?, ?, 1, 1, 1, 9223372036854775807, 0, 0, '')", []Value{value_string(g.name), value_int(g.value.last)}); err.kind != .None {
+				error_free(&err)
+				ok = false
+			}
+			continue
+		}
+		if err := pg_quiet_run(tx, "UPDATE _pg_sequence SET last = ?, called = ? WHERE name = ? AND (last < ? OR called = 0)", []Value{value_int(g.value.last), value_int(g.value.called ? 1 : 0), value_string(g.name), value_int(g.value.last)}); err.kind != .None {
+			error_free(&err)
+			ok = false
+		}
+	}
+	if !ok {
+		tx_rollback(tx)
+		return
+	}
+	if err := tx_commit(tx); err.kind != .None do error_free(&err)
+}
+
+// pg_counter_floor is the lowest value a table's counter may give next, as a
+// rollback left it; read from `_pg_sequence` once per process.
+pg_counter_floor :: proc(tx: ^Tx, table: string) -> (i64, bool) {
+	store := tx.store
+	key := strings.to_lower(strings.concatenate({PG_COUNTER_PREFIX, table}, context.temp_allocator), context.temp_allocator)
+	sync.mutex_lock(&store.sequences_mutex)
+	loaded := store.counter_floors_read
+	store.counter_floors_read = true
+	sync.mutex_unlock(&store.sequences_mutex)
+	if !loaded {
+		for s in pg_counter_rows(tx) do pg_sequence_given_set(store, s.name, Sequence_Given{last = s.last})
+	}
+	sync.mutex_lock(&store.sequences_mutex)
+	defer sync.mutex_unlock(&store.sequences_mutex)
+	given, has := store.sequences_given[key]
+	return given.last, has
+}
+
+// pg_counter_rows reads the counters' floors `_pg_sequence` keeps.
+@(private)
+pg_counter_rows :: proc(tx: ^Tx) -> []Pg_Sequence {
+	if tx_table_probe(tx, PG_SEQUENCE_TABLE) == nil do return nil
+	rows := make([dynamic]Row, context.temp_allocator)
+	if collect_err := tx_collect(tx, PG_SEQUENCE_TABLE, &rows); collect_err.kind != .None {
+		error_drop(collect_err)
+		return nil
+	}
+	out := make([dynamic]Pg_Sequence, 0, 2, context.temp_allocator)
+	for row in rows {
+		if len(row.values) < 2 || row.values[0].kind != .String || !strings.has_prefix(row.values[0].s, PG_COUNTER_PREFIX) do continue
+		last, _ := value_to_i64(row.values[1])
+		append(&out, Pg_Sequence{name = strings.clone(row.values[0].s, context.temp_allocator), last = last})
+	}
+	return out[:]
 }

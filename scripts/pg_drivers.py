@@ -122,6 +122,21 @@ def psycopg_checks(report: Report, dsn: str) -> None:
     report.check("a timestamptz is the instant in UTC",
                  lambda: run("SELECT '2020-01-02 03:04:05+02'::timestamptz, '2020-01-02 03:04:05+02'::timestamptz = '2020-01-02 01:04:05Z'")[0],
                  (datetime.datetime(2020, 1, 2, 1, 4, 5, tzinfo=datetime.timezone.utc), True))
+    # A rollback does not give a SERIAL key or a sequence's value back
+    # (DE-113).
+    connection.execute("CREATE TABLE drv_serial (id SERIAL PRIMARY KEY, v TEXT)")
+    connection.execute("CREATE SEQUENCE drv_seq")
+
+    def after_rollback():
+        with connection.transaction(force_rollback=True):
+            connection.execute("INSERT INTO drv_serial (v) VALUES ('a')")
+            connection.execute("SELECT nextval('drv_seq')")
+        answer = run("INSERT INTO drv_serial (v) VALUES ('b') RETURNING id")[0][0], run("SELECT nextval('drv_seq')")[0][0]
+        connection.execute("DROP TABLE drv_serial")
+        connection.execute("DROP SEQUENCE drv_seq")
+        return answer
+
+    report.check("a rollback gives no SERIAL key or nextval back", after_rollback, (2, 2))
     report.check("a list for = ANY(%s)",
                  lambda: run("SELECT count(*) FROM drv WHERE id = ANY(%s)", ([1, 2, 3],))[0][0], 3)
     report.check("a list of text for = ANY(%s)",

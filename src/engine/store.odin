@@ -209,6 +209,9 @@ Store :: struct {
 	// back, as PostgreSQL's does not (pg_objects.odin).
 	sequences_mutex: sync.Mutex,
 	sequences_given: map[string]Sequence_Given,
+	// counter_floors_read says the table counters' floors `_pg_sequence` keeps
+	// were read into sequences_given (pg_counter_floor), once per process.
+	counter_floors_read: bool,
 	// advisory_xact_holds counts the holds transactions took, so a
 	// transaction's end looks for its own only while there are any. Atomic.
 	advisory_xact_holds: int,

@@ -198,6 +198,9 @@ Tx :: struct {
 	// grants_changed says a GRANT or REVOKE ran in this transaction: it reads
 	// the permission catalog itself instead of the store's cache.
 	grants_changed:      bool,
+	// sequences_advanced says a nextval or setval of this transaction wrote a
+	// sequence's row, which a rollback would take back (pg_sequences_settle).
+	sequences_advanced:  bool,
 	trigger_probe:       Probe_State,
 	// trigger_memo is what trigger_list answered in this transaction, by
 	// table, event, timing and catalog generation (trigger.odin).
@@ -842,7 +845,14 @@ tx_end :: proc(tx: ^Tx) {
 tx_rollback :: proc(tx: ^Tx) {
 	if tx == nil || !tx.active do return
 	tx.rolled_back = true
+	// PostgreSQL's counters do not go back with a rollback (DE-113): over its
+	// wire a table's SERIAL key keeps the values it gave, and a sequence a
+	// nextval moved is written again, after the rollback, as it stands.
+	if tx.session != nil && tx.session.postgres do pg_counters_keep(tx)
+	settle := tx.sequences_advanced
+	store := tx.store
 	tx_discard(tx)
+	if settle do pg_sequences_settle(store)
 }
 
 @(private)
@@ -1517,6 +1527,11 @@ tx_writes :: proc(tx: ^Tx, name: string, table: ^Table) -> ^Table_Writes {
 	staged_ints_init(&writes.unique_ints)
 	writes.next_row_id = table.next_row_id
 	writes.next_sequence = table.next_sequence
+	// Over PostgreSQL's wire a counter never gives again what a rolled-back
+	// transaction took, in this process or an earlier one (DE-113).
+	if table.schema.auto_increment_column != NO_COLUMN && tx.session != nil && tx.session.postgres {
+		if floor, has := pg_counter_floor(tx, name); has do writes.next_sequence = max(writes.next_sequence, floor)
+	}
 	// The map key must outlive the caller's statement buffer, so it lives in the
 	// transaction arena.
 	tx.state.writes[strings.clone(name, tx.alloc)] = writes
