@@ -5,6 +5,7 @@
     python3 scripts/ci.py --skip-dll          # leave out the DLL smokes on purpose
     python3 scripts/ci.py --odin /path/to/odin --windows-python /path/to/python.exe
     python3 scripts/ci.py --linux-odin /opt/odin/odin   # under WSL: the Linux gates too
+    python3 scripts/ci.py --glibc-distro archlinux      # under WSL: the suite sanitized on glibc
     python3 scripts/ci.py --list              # print the gate names and exit
 
 Each gate is reported on its own line with its duration; the run keeps going
@@ -22,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import platform
 import subprocess
 import shutil
 import sys
@@ -41,6 +43,20 @@ DEFAULT_WINDOWS_PYTHON = os.environ.get("MIRAIDB_WINDOWS_PYTHON", "")
 # --linux-odin) to a Linux Odin compiler and the suite and the cross-process
 # gate run on Linux too (scripts/linux_gates.py). Without it they are skipped.
 DEFAULT_LINUX_ODIN = os.environ.get("MIRAIDB_LINUX_ODIN", "")
+# The suite under AddressSanitizer on Linux needs glibc (D34, DE-19): musl
+# ships no sanitizer runtime, and the WSL distribution the CI runs in is
+# Alpine. MIRAIDB_GLIBC_DISTRO (or --glibc-distro) names another distribution
+# of the same WSL, with a glibc, Python 3 and Odin (MIRAIDB_GLIBC_ODIN, or
+# `odin` on its PATH); the gate runs there through wsl.exe. On a glibc Linux
+# with --linux-odin the gate runs in place and needs no distribution.
+DEFAULT_GLIBC_DISTRO = os.environ.get("MIRAIDB_GLIBC_DISTRO", "")
+DEFAULT_GLIBC_ODIN = os.environ.get("MIRAIDB_GLIBC_ODIN", "odin")
+# macOS is paused (decision of 2026-12-16): it comes back when the project is
+# mature. Its gates, written but off, would be the suite and the suite
+# sanitized on a macOS host:
+#     Gate("unit tests (macOS)", [sys.executable, "scripts/linux_gates.py", "tests", "--odin", args.macos_odin])
+#     Gate("unit tests (macOS, sanitized)", [sys.executable, "scripts/linux_gates.py", "asan", "--odin", args.macos_odin])
+# linux_gates.py would need its `sys.platform` check widened to "darwin".
 # A gate that runs longer than this is stopped and fails: a hang (a test that
 # spins under a lock) used to keep the whole run waiting with no report.
 GATE_TIMEOUT_SECONDS = 1800
@@ -278,7 +294,7 @@ def build_gates(args: argparse.Namespace) -> list[Gate]:
                 Gate("PostgreSQL wire fuzz", [args.windows_python, "scripts/pg_fuzz.py", "--cases", "250", "--seconds", "90"])
             )
             # The whole suite under AddressSanitizer, threads included (D34,
-            # DE-19): the Linux machine's musl has no sanitizer runtime.
+            # DE-19); on Linux, see the glibc gate below.
             gates.append(
                 Gate("unit tests (sanitized)", [args.windows_python, "scripts/asan_suite.py", "--odin", args.odin], timeout=3000)
             )
@@ -350,6 +366,18 @@ def build_gates(args: argparse.Namespace) -> list[Gate]:
         )
     elif args.linux_odin:
         print("ci: --linux-odin needs a Linux Python (run under WSL); skipping the Linux gates")
+    glibc_host = sys.platform.startswith("linux") and platform.libc_ver()[0] == "glibc"
+    if args.list or args.glibc_distro or (args.linux_odin and glibc_host):
+        # The whole suite under AddressSanitizer on a glibc Linux, threads
+        # included (D34, DE-19): the POSIX locks, the Linux allocator and the
+        # Linux file calls, sanitized.
+        if args.glibc_distro:
+            wsl = shutil.which("wsl.exe") or "/mnt/c/Windows/System32/wsl.exe"
+            command = [wsl, "-d", args.glibc_distro, "--cd", ROOT, "-e",
+                       "python3", "scripts/linux_gates.py", "asan", "--odin", args.glibc_odin]
+        else:
+            command = [sys.executable, "scripts/linux_gates.py", "asan", "--odin", args.linux_odin]
+        gates.append(Gate("unit tests (Linux glibc, sanitized)", command, timeout=3000))
     for package in PACKAGES:
         gates.append(
             Gate(f"vet {package}", [args.odin, "check", package, "-no-entry-point", "-vet"])
@@ -392,6 +420,8 @@ def main() -> int:
     parser.add_argument("--odin", default=os.environ.get("ODIN", DEFAULT_ODIN))
     parser.add_argument("--windows-python", default=DEFAULT_WINDOWS_PYTHON)
     parser.add_argument("--linux-odin", default=DEFAULT_LINUX_ODIN, help="a Linux Odin for the Linux gates")
+    parser.add_argument("--glibc-distro", default=DEFAULT_GLIBC_DISTRO, help="a WSL distribution with glibc for the sanitized Linux suite")
+    parser.add_argument("--glibc-odin", default=DEFAULT_GLIBC_ODIN, help="the Odin compiler inside --glibc-distro")
     parser.add_argument("--skip-dll", action="store_true", help="skip the DLL smokes")
     parser.add_argument("--skip-build", action="store_true", help="reuse the existing binaries")
     parser.add_argument("--list", action="store_true", help="print the gate names and exit")

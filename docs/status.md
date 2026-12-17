@@ -147,8 +147,8 @@ the gaps are named rather than left to be discovered.
 ### Tooling
 
 - `python3 scripts/ci.py` runs every gate in one command and reports each one;
-  it is what "green" means. 61 gates (`--list` prints them): the suite (also under
-  AddressSanitizer), the corpus, the fuzzers (SQL, damaged native files,
+  it is what "green" means. 62 gates (`--list` prints them): the suite (also under
+  AddressSanitizer, on Windows and on a glibc Linux), the corpus, the fuzzers (SQL, damaged native files,
   damaged PostgreSQL streams), the smokes, CPython's own sqlite3 tests on the
   facade, psycopg and SQLAlchemy against the server, SQLAlchemy, Alembic and
   Django on the facade against SQLite, rusqlite, Go's go-sqlite3,
@@ -180,7 +180,8 @@ the gaps are named rather than left to be discovered.
   `.0` on a real, so the type survives even before the comparison sees it.
 - `scripts/build.py` builds both binaries and the shared libraries with `-o:speed` (what CI times and `scripts/package.py` ships) and runs the suite.
 - Every package passes `odin check -vet` on Windows, and the suite runs on Linux
-  under WSL (`scripts/ci.py`). Other targets (`linux_arm64`, `darwin_arm64`) are
+  under WSL (`scripts/ci.py`): on Alpine's musl, and under AddressSanitizer on
+  glibc in the `archlinux` distribution. macOS is paused. Other targets (`linux_arm64`, `darwin_arm64`) are
   not checked by any gate. The POSIX lock carried a missing `core:sys/posix`
   import and two wrong integer types until the Linux build ran it.
 - 758 integration tests covering CRUD, recovery, constraints, transactions,

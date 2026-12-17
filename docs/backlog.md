@@ -49,7 +49,7 @@ Rules for this file:
 | D18 | a read-only open replays | a reader that trusts the pages of a quiescent writer | M |
 | D23 | closed: a refused allocation fails its statement with `.Out_Of_Memory` (`SQLITE_NOMEM`); `test_allocation_failure_walk` | — | — |
 | D24 | closed: `scripts/mirror_fuzz.py` passes 20 seeds of 400 statements against SQLite, a CI gate | — | — |
-| D34 | the threaded suite is green on Linux and Windows, and runs under AddressSanitizer on Windows in CI (`scripts/asan_suite.py`); the Linux CI machine's musl has no sanitizer runtime | the sanitized suite on a glibc Linux | S |
+| D34 | closed: the threaded suite runs under AddressSanitizer in CI on Windows (`scripts/asan_suite.py`) and on a glibc Linux, the WSL distribution `archlinux` (`scripts/linux_gates.py asan`); macOS is paused | — | — |
 | D36 | closed: the planner reads a partial index the query implies and an expression index for an equality, a range, an ORDER BY or a join on its expression; `test_partial_and_expression_indexes_answer_as_sqlite`, `scripts/plan_check.py` | — | — |
 | D37 | `multiwrite01` is ~1.3× SQLite (speed only): the schema changes still re-encode the file, and a connection catches up by reading it whole | schema changes the mirror patches, a catch-up by pages, time it in CI | M |
 | S8 | the `sqlite3_*` facade exports all 306 functions SQLite's `sqlite.h.in` declares | done (3.6): the WAL and snapshot calls answer as a rollback-journal database does; WAL itself is DE-85 | — |
@@ -657,13 +657,23 @@ On Windows the heap half of the sanitizer works: Odin's allocator calls
 `test_expression_depth_is_bounded`, whose 100 levels overflow the larger frames
 a sanitized build uses.
 
-**Left.** The suite under `-sanitize:address` on Linux and macOS: a musl
-toolchain ships no sanitizer runtime, so it needs a glibc or macOS host, and the
-project has no CI job yet to run it there. The Windows suite under the
-sanitizer as a gate (it is the CLI only today).
+**Closed** (7.1). The Windows suite runs sanitized as a gate since T7
+(`scripts/asan_suite.py`). The Linux CI machine is Alpine, whose musl ships no
+sanitizer runtime, so `scripts/ci.py --glibc-distro archlinux` runs
+`scripts/linux_gates.py asan` in a second WSL distribution with glibc: the suite
+built with `-sanitize:address -debug`, 16 MiB thread stacks, and any sanitizer
+report, failed test, bad free or leak fails the gate. Its first run found two
+defects that the Windows build cannot show. Linux's sanitizer moves a local
+whose address is taken to a fake stack on the heap, so the stack guard measured
+nothing and refused every trigger (it is now uninstrumented). LLVM's `va_arg`
+on x86-64 System V is miscompiled in an unoptimized build when the `va_list`
+arrives through a pointer, so `sqlite3_mprintf` crashed in any `-debug` Linux
+build (the facade now reads the `va_list` by hand there,
+`src/sqlite_compat/c_varargs.odin`).
 
-**Done when.** A CI job runs the threaded suite on Linux and macOS with
-`-sanitize:address`, and the Windows suite runs under the sanitizer as a gate.
+macOS is paused until the project is mature: its gates are written and
+commented in `scripts/ci.py`, and `scripts/package.py` refuses a `darwin-`
+target.
 
 ## D36 — The planner and partial or expression indexes
 

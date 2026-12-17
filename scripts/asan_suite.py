@@ -14,8 +14,9 @@ the engine's own stack guard leaves a larger reserve in a sanitized build
 
     python scripts/asan_suite.py [--odin C:/path/to/odin.exe]
 
-It runs on Windows (the CI calls it with the Windows Python). The Linux CI
-machine is Alpine, whose musl has no sanitizer runtime.
+It runs on Windows (the CI calls it with the Windows Python). On Linux the
+same gate is `scripts/linux_gates.py asan`, on a glibc distribution: the Linux
+CI machine is Alpine, whose musl has no sanitizer runtime.
 """
 
 from __future__ import annotations

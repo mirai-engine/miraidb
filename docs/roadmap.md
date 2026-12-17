@@ -44,7 +44,7 @@ that way.
 
 | # | Item | What is left | Effort | Depends on |
 |---|---|---|---|---|
-| 19 | **D34 — Linux suite and heap sanitizer** | The threaded suite is green on Linux and every script finds its binary; left is CI on Linux and macOS with `-sanitize:address` and the suite sanitized as a gate (the CLI already is, on Windows). | S | — |
+| 19 | **D34 — Linux suite and heap sanitizer** | Closed: the suite runs sanitized in CI on Windows and on a glibc Linux (WSL `archlinux`); macOS is paused. | — | — |
 | 22 | **D5 — the rest of the page store** | Leaf merge, versions on paged tables, a read without the shared lock for its whole life; with D18, a reader that trusts the pages. | L | — |
 | 24 | **D2 — spatial tree** | Node pages and a descent instead of a scan over box columns. | M | — |
 | 25 | **D10 — precision and time** | Decimal scale, `TIMESTAMPTZ`, streaming blobs. | M | — |
@@ -66,8 +66,7 @@ with peer-to-peer sync; its networked phases build on items 27 and 28.
 2. **S8**, then **D37**.
 3. **D39**, then **D40**.
 4. The disk workloads and the depth items of track C.
-5. **D15, D14** and the release gates, in that order; **D34** when its image is
-   ready.
+5. **D15, D14** and the release gates, in that order.
 
 ## Efficiency contract and current baseline
 
@@ -96,4 +95,4 @@ Every row of this table is met today. `scripts/bench.py` gates bytes per row and
 the commit with a read open; its timings fail past three times the baseline,
 and past 10% with `--strict-time`. The read and commit numbers come from `bench-read`, and the subscription row by
 `test_join_subscription_probes_the_join_key`. The engineering gates are listed in
-`docs/status.md` and run by `scripts/ci.py` (61 gates).
+`docs/status.md` and run by `scripts/ci.py` (62 gates).
