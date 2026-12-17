@@ -15,6 +15,10 @@ Each statement must give the same rows, with the same types, or be refused by
 both. The blocks are the wrong answers AUDIT-14 §5 found, kept so they stay
 fixed.
 
+A statement that starts with `@sqlite ` runs on SQLite on both sides: on the
+facade side it is SQLite writing the file the facade reads next, or reading
+what the facade wrote (DE-112, the generated columns of a file).
+
 Usage:
     python scripts/sqlite_face.py [path/to/sqlite3_miraidb.dll]
 """
@@ -449,6 +453,76 @@ BLOCKS: list[list[str]] = [
         "SELECT v FROM log ORDER BY rowid",
         "DELETE FROM n WHERE a IN (SELECT a FROM n LIMIT 1) RETURNING a",
     ],
+    # Generated columns in the file (DE-112): SQLite's record holds no VIRTUAL
+    # column, and the facade read every column after one shifted, then wrote
+    # the shifted values back. SQLite writes, the facade reads and writes
+    # (an insert and an update patch the file, an index rewrites it), and
+    # SQLite reads.
+    [
+        "@sqlite CREATE TABLE g (a INTEGER, b INTEGER GENERATED ALWAYS AS (a * 2) VIRTUAL, c TEXT AS (upper(d)) STORED, d TEXT)",
+        "@sqlite INSERT INTO g (a, d) VALUES (1, 'x'), (2, 'y')",
+        "SELECT a, b, c, d FROM g ORDER BY a",
+        "PRAGMA table_xinfo(g)",
+        "INSERT INTO g (a, d) VALUES (3, 'z')",
+        "UPDATE g SET a = 10, d = 'q' WHERE a = 1",
+        "@sqlite SELECT a, b, c, d FROM g ORDER BY a",
+        "@sqlite PRAGMA integrity_check",
+        "SELECT sql FROM sqlite_master WHERE name = 'g'",
+        "CREATE INDEX gb ON g(b)",
+        "@sqlite SELECT a, b FROM g WHERE b > 5 ORDER BY a",
+        "@sqlite PRAGMA integrity_check",
+        "@sqlite INSERT INTO g (a, d) VALUES (4, 'w')",
+        "SELECT a, b, c, d FROM g WHERE b = 8",
+        "DELETE FROM g WHERE a = 2",
+        "@sqlite SELECT a, b, c, d FROM g ORDER BY a",
+        "INSERT INTO g (a, b, d) VALUES (5, 1, 'v')",
+        "@sqlite ALTER TABLE g ADD COLUMN e INTEGER AS (a + 100)",
+        "SELECT a, b, c, d, e FROM g ORDER BY a",
+        "INSERT INTO g (a, d) VALUES (6, 'u')",
+        "@sqlite SELECT a, b, c, d, e FROM g ORDER BY a",
+        "@sqlite PRAGMA integrity_check",
+    ],
+    # A table the facade makes keeps its generated columns after a reopen: the
+    # text was not kept, so a reopen read plain columns that no insert computed.
+    [
+        "CREATE TABLE h (id INTEGER PRIMARY KEY, a INT, v INT AS (a + 1), s INT GENERATED ALWAYS AS (a * 10) STORED, z TEXT)",
+        "INSERT INTO h (a, z) VALUES (1, 'p'), (2, 'q')",
+        "PRAGMA table_xinfo(h)",
+        "INSERT INTO h (a) VALUES (3)",
+        "SELECT * FROM h ORDER BY id",
+        "@sqlite SELECT * FROM h ORDER BY id",
+        "@sqlite PRAGMA integrity_check",
+        "@sqlite INSERT INTO h (a, z) VALUES (4, 'r')",
+        "SELECT id, v, s, z FROM h ORDER BY id",
+        "INSERT INTO h (v) VALUES (1)",
+        "UPDATE h SET a = a + 1 WHERE id = 4",
+        "@sqlite SELECT * FROM h ORDER BY id",
+    ],
+    # WITHOUT ROWID, and a rowid table whose key is a group: the record order
+    # leaves the VIRTUAL columns out there too.
+    [
+        "@sqlite CREATE TABLE w (k TEXT PRIMARY KEY, a INT, v INT AS (a * 3), s TEXT AS (k || '!') STORED, e INT) WITHOUT ROWID",
+        "@sqlite INSERT INTO w (k, a, e) VALUES ('b', 2, 20), ('a', 1, 10)",
+        "SELECT * FROM w ORDER BY k",
+        "INSERT INTO w (k, a, e) VALUES ('c', 3, 30)",
+        "@sqlite SELECT * FROM w ORDER BY k",
+        "@sqlite PRAGMA integrity_check",
+        "@sqlite CREATE TABLE p (a INT, v INT AS (a * 2), b INT, c TEXT, PRIMARY KEY (c, a))",
+        "@sqlite INSERT INTO p (a, b, c) VALUES (1, 2, 'x'), (3, 4, 'y')",
+        "SELECT a, v, b, c FROM p ORDER BY a",
+        "INSERT INTO p (a, b, c) VALUES (5, 6, 'z')",
+        "@sqlite SELECT a, v, b, c FROM p ORDER BY a",
+        "@sqlite PRAGMA integrity_check",
+        # An AS inside a DEFAULT or a CHECK does not make a column generated.
+        "@sqlite CREATE TABLE k (a INT, b TEXT DEFAULT (CAST(7 AS TEXT)), c INT CHECK (CAST(a AS INT) >= 0), d TEXT)",
+        "@sqlite INSERT INTO k (a, c, d) VALUES (1, 2, 'x')",
+        "SELECT a, b, c, d FROM k",
+        "CREATE TABLE q (k INT PRIMARY KEY, v INT AS (k * 7), t TEXT) WITHOUT ROWID",
+        "INSERT INTO q (k, t) VALUES (2, 'b'), (1, 'a')",
+        "SELECT * FROM q ORDER BY k",
+        "@sqlite SELECT * FROM q ORDER BY k",
+        "@sqlite PRAGMA integrity_check",
+    ],
 ]
 
 RUNNER = r'''
@@ -465,12 +539,47 @@ def cell(v):
         return ["null"]
     return ["text", v]
 
+ON_SQLITE = r"""
+import json, sqlite3, sys
+def cell(v):
+    if isinstance(v, bytes):
+        return ["blob", v.hex()]
+    if isinstance(v, float):
+        return ["real", repr(v)]
+    if isinstance(v, int):
+        return ["integer", v]
+    if v is None:
+        return ["null"]
+    return ["text", v]
+try:
+    connection = sqlite3.connect(sys.argv[1], isolation_level=None)
+    answer = [[cell(v) for v in row] for row in connection.execute(sys.argv[2]).fetchall()]
+    connection.close()
+except sqlite3.Error as error:
+    answer = "error: " + str(error)
+print(json.dumps(answer))
+"""
+
+def on_sqlite(path, statement):
+    import subprocess
+    env = dict(os.environ, PYTHONPATH=sys.argv[3], PYTHONIOENCODING="utf-8")
+    if os.name != "nt":
+        env["LD_LIBRARY_PATH"] = sys.argv[3]
+    done = subprocess.run([sys.executable, "-c", ON_SQLITE, path, statement], env=env,
+                          capture_output=True, text=True, encoding="utf-8", timeout=120)
+    if done.returncode != 0:
+        return "error: SQLite exited with %d: %s" % (done.returncode, done.stderr[-300:])
+    return json.loads(done.stdout)
+
 blocks = json.load(open(sys.argv[1], encoding="utf-8"))
 out = []
 for index, block in enumerate(blocks):
     path = os.path.join(sys.argv[2], f"b{index}.sqlite")
     answers = []
     for statement in block:
+        if statement.startswith("@sqlite "):
+            answers.append(on_sqlite(path, statement[len("@sqlite "):]))
+            continue
         connection = None
         try:
             connection = sqlite3.connect(path, isolation_level=None)
@@ -485,7 +594,7 @@ print(json.dumps(out))
 '''
 
 
-def run_blocks(directory: str, library_directory: str | None, side: str) -> list:
+def run_blocks(directory: str, library_directory: str | None, side: str, reference: str) -> list:
     blocks = os.path.join(directory, "blocks.json")
     runner = os.path.join(directory, "runner.py")
     # Each side its own files: the two used one directory once both staged a
@@ -498,7 +607,7 @@ def run_blocks(directory: str, library_directory: str | None, side: str) -> list
         if os.name != "nt":
             env["LD_LIBRARY_PATH"] = library_directory + os.pathsep + env.get("LD_LIBRARY_PATH", "")
     done = subprocess.run(
-        [sys.executable, runner, blocks, work], cwd=work, env=env,
+        [sys.executable, runner, blocks, work, reference], cwd=work, env=env,
         capture_output=True, text=True, encoding="utf-8", timeout=600,
     )
     if done.returncode != 0:
@@ -545,8 +654,8 @@ def main() -> int:
             json.dump(BLOCKS + [["SELECT sqlite_source_id()"]], handle)
         with open(os.path.join(directory, "runner.py"), "w", encoding="utf-8") as handle:
             handle.write(RUNNER)
-        theirs = run_blocks(directory, reference, "sqlite")
-        mine = run_blocks(directory, library, "facade")
+        theirs = run_blocks(directory, reference, "sqlite", reference)
+        mine = run_blocks(directory, library, "facade", reference)
     failures: list[str] = []
     if len(theirs) != len(BLOCKS) + 1 or len(mine) != len(BLOCKS) + 1 or theirs[-1] == mine[-1]:
         print(f"sqlite face: the facade side did not load the facade ({json.dumps(mine[-1:])})")

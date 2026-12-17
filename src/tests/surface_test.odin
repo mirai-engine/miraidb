@@ -859,6 +859,34 @@ test_mirror_patches_sqlite_sequence :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_sqlite_file_generated_columns :: proc(t: ^testing.T) {
+	// A generated column of a table with no CREATE text to keep (a type change
+	// forgets it) is written as one, STORED: the file it exports computes it
+	// again on a write, and the facade that opens the file computes it too
+	// (DE-112). It was written as a plain column that an insert left NULL.
+	store := fresh_db(t, "file_generated")
+	if store == nil do return
+	defer cleanup_db(store, "file_generated")
+	run_done(t, store, "CREATE TABLE g (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER GENERATED ALWAYS AS (a * 2))")
+	run_done(t, store, "INSERT INTO g (id, a) VALUES (1, 3)")
+	run_done(t, store, "ALTER TABLE g ALTER COLUMN a TYPE TEXT")
+	path := "_test_file_generated.sqlite"
+	os.remove(path)
+	defer remove_db_files(path)
+	_, _, export_err := db.sqlite_file_write(store, path)
+	if !testing.expectf(t, db.error_ok(export_err), "export: %s", export_err.message) do return
+
+	conn, open_err := db.embed_open(path)
+	if !testing.expectf(t, db.error_ok(open_err), "open: %s", open_err.message) do return
+	defer db.embed_close(conn)
+	testing.expect_value(t, file_scalar(t, conn, "SELECT b FROM g WHERE id = 1"), "6")
+	testing.expect_value(t, file_scalar(t, conn, "SELECT hidden FROM pragma_table_xinfo('g') WHERE name = 'b'"), "3")
+	testing.expect(t, db.error_drop(db.embed_exec(conn, "INSERT INTO g (id, a) VALUES (2, 5)")))
+	testing.expect_value(t, file_scalar(t, conn, "SELECT b FROM g WHERE id = 2"), "10")
+	testing.expect(t, !db.error_drop(db.embed_exec(conn, "INSERT INTO g (id, a, b) VALUES (3, 1, 1)")))
+}
+
+@(test)
 test_sqlite_file_foreign_keys :: proc(t: ^testing.T) {
 	// A SQLite file's REFERENCES come with it, in the order their parents
 	// need, and the file opens with SQLite's default: declared, enforced after

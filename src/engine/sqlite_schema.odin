@@ -93,9 +93,9 @@ sqlite_table_sql :: proc(store: ^Store, table: ^Table, texts: map[string]string)
 
 // sql_text_table_kept reads a table's CREATE text the way an import reads a
 // file's, and answers whether an export can keep it: the record it declares
-// is the one the writer stores (the same columns, the same rowid alias, no
-// WITHOUT ROWID or generated column) and each automatic index it implies is
-// an engine index. The key names live in the temporary allocator.
+// is the one the writer stores (the same columns, generated where the engine's
+// are, the same rowid alias) and each automatic index it implies is an engine
+// index. The key names live in the temporary allocator.
 @(private)
 sql_text_table_kept :: proc(table: ^Table, text: string) -> (Mirror_Kept, bool) {
 	parsed := Sqlite_Table{name = table.schema.name, sql = text, pk_position = -1}
@@ -104,8 +104,7 @@ sql_text_table_kept :: proc(table: ^Table, text: string) -> (Mirror_Kept, bool) 
 	parsed.columns = sqlite_columns_from_sql(text, context.temp_allocator)
 	parsed.without_rowid = sqlite_contains_word(text, "WITHOUT ROWID")
 	sqlite_constraints_from_sql(text, &parsed, context.temp_allocator)
-	if len(parsed.columns) != len(table.schema.columns) do return {}, false
-	if !mirror_text_keepable(&parsed) do return {}, false
+	if !mirror_text_keepable(&parsed, &table.schema) do return {}, false
 	alias := -1
 	for column, i in parsed.columns {
 		if parsed.without_rowid do break

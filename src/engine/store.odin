@@ -783,9 +783,8 @@ Mirror_Kept :: struct {
 	// not.
 	has_rules: bool,
 	// can_keep is false when the file's declaration and the engine's storage do
-	// not describe the same record: a generated column is computed by SQLite and
-	// is not stored, and a WITHOUT ROWID table has no rowid to patch. Keeping such
-	// a statement would declare a shape the pages do not have, which SQLite
+	// not describe the same record (mirror_text_keepable). Keeping such a
+	// statement would declare a shape the pages do not have, which SQLite
 	// rejects as a malformed schema.
 	can_keep:  bool,
 	// key_indexes names, in the order SQLite numbers them, the engine index that
@@ -830,7 +829,7 @@ store_mirror_keep :: proc(store: ^Store, file: ^Sqlite_File) {
 		schema, found := store.tables[table.name]
 		if !found do continue
 		keys, keys_ok := mirror_key_indexes(&table, &schema.schema)
-		can_keep := mirror_text_keepable(&table) && keys_ok
+		can_keep := mirror_text_keepable(&table, &schema.schema) && keys_ok
 		if !can_keep {
 			for name in keys do delete(name)
 			delete(keys)
@@ -997,19 +996,17 @@ mirror_text_has_rules :: proc(sql: string) -> bool {
 // mirror_text_keepable reports whether the file's declaration and the engine's
 // storage describe the same record, so the statement can be re-emitted verbatim.
 //
-// Two declarations cannot be kept, and rebuilding the table from the engine's
-// model is what happens instead (and is reported):
+// A text that declares as many columns as the engine's table is kept. A
+// generated column in it is the engine's generated column (the import declares
+// it so, and the facade's own text is the one it was made with): the writer
+// leaves a VIRTUAL one out of the record (sqlite_virtual_mask), as SQLite
+// stores it, and writes a STORED one in its place (DE-112).
 //
-//   - a generated column: SQLite computes it and does not store it, so the kept
-//     text would declare more columns than the pages hold;
-//   - a WITHOUT ROWID table: its rows have no rowid to patch.
-//
-// A key is a third question, answered by mirror_key_indexes: the text may declare
+// A key is a second question, answered by mirror_key_indexes: the text may declare
 // it as long as every automatic index it implies can be written with the number
 // the declaration gives it.
-mirror_text_keepable :: proc(table: ^Sqlite_Table) -> bool {
-	if sqlite_contains_word(table.sql, "GENERATED") do return false
-	return true
+mirror_text_keepable :: proc(table: ^Sqlite_Table, schema: ^Table_Schema) -> bool {
+	return len(table.columns) == len(schema.columns)
 }
 
 // mirror_key_indexes maps each automatic index the file's text implies, in the

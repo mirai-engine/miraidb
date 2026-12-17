@@ -29,6 +29,11 @@ Sqlite_Column :: struct {
 	// handed out twice, which sqlite_sequence remembers.
 	autoincrement: bool,
 	inferred:    Type_Kind,
+	// generated is a column declared `[GENERATED ALWAYS] AS (expr)`, and
+	// virtual one of those SQLite computes when it reads the row (VIRTUAL, the
+	// default): its record does not hold it (sqlite3TableColumnToStorage).
+	generated:   bool,
+	virtual:     bool,
 }
 
 // Sqlite_Table is one sqlite_master row of type table.
@@ -1244,7 +1249,61 @@ sqlite_parse_column :: proc(item: string, alloc: mem.Allocator) -> (Sqlite_Colum
 		autoincrement = sqlite_has_word(rest_upper, "AUTOINCREMENT"),
 		inferred    = sqlite_affinity(declared),
 	}
+	column.generated = sqlite_top_level_word(rest_upper, "AS")
+	column.virtual = column.generated && !sqlite_top_level_word(rest_upper, "STORED")
 	return column, true
+}
+
+// sqlite_top_level_word says `word` stands on its own in `upper` outside every
+// parenthesis and quote: a column's `AS (expr)` or `STORED`, not an AS inside
+// a DEFAULT's CAST or a CHECK.
+@(private)
+sqlite_top_level_word :: proc(upper, word: string) -> bool {
+	depth := 0
+	quote: u8 = 0
+	i := 0
+	for i < len(upper) {
+		c := upper[i]
+		if quote != 0 {
+			if c == quote do quote = 0
+			i += 1
+			continue
+		}
+		switch c {
+		case '\'', '"', '`':
+			quote = c
+		case '[':
+			quote = ']'
+		case '(':
+			depth += 1
+		case ')':
+			depth -= 1
+		}
+		if !sqlite_word_byte(c) {
+			i += 1
+			continue
+		}
+		end := i
+		for end < len(upper) && sqlite_word_byte(upper[end]) do end += 1
+		if depth == 0 && upper[i:end] == word do return true
+		i = end
+	}
+	return false
+}
+
+// sqlite_virtual_mask reads a CREATE TABLE text and marks the columns whose
+// values its records do not hold: the VIRTUAL generated ones. It is nil when
+// there is none, so the writer encodes every column as it always did. The
+// record a writer stores follows the text it writes beside it.
+sqlite_virtual_mask :: proc(text: string, alloc: mem.Allocator) -> []bool {
+	if !sqlite_contains_word(text, "AS") do return nil
+	columns := sqlite_columns_from_sql(text, context.temp_allocator)
+	any_virtual := false
+	for column in columns do any_virtual ||= column.virtual
+	if !any_virtual do return nil
+	mask := make([]bool, len(columns), alloc)
+	for column, i in columns do mask[i] = column.virtual
+	return mask
 }
 
 // sqlite_type_end is where the type of a column definition ends in `rest`
@@ -1713,19 +1772,28 @@ sqlite_table_rows :: proc(file: ^Sqlite_File, table: ^Sqlite_Table, alloc: mem.A
 		rowids: ^[dynamic]i64,
 		table:  ^Sqlite_Table,
 		alloc:  mem.Allocator,
+		// order is the declared column each record field holds, when that is
+		// not field i for column i: a WITHOUT ROWID table holds its key first,
+		// and no table holds its VIRTUAL generated columns (DE-112: the fields
+		// were read into the columns in turn, so every column after one was
+		// shifted).
+		order:  []int,
 	}
 	ctx := Ctx{file = file, rows = &rows, rowids = rowids, table = table, alloc = alloc}
+	has_virtual := false
+	for column in table.columns do has_virtual ||= column.virtual
+	if table.without_rowid || has_virtual do ctx.order = sqlite_storage_order(table, context.temp_allocator)
 	visit := proc(user: rawptr, rowid: i64, payload: []u8) -> bool {
 		ctx := cast(^Ctx)user
 		values, ok := sqlite_record(payload, ctx.alloc)
 		// A row that does not decode is damage: skipping it answered a count
 		// without it, where SQLite reports the file malformed.
 		if !ok do return false
-		if ctx.table.without_rowid {
-			// A WITHOUT ROWID record holds the key first: the columns go back
-			// to the order the table declares them.
+		if ctx.order != nil {
+			// The fields go back to the columns the table declares; a VIRTUAL
+			// column stays NULL for the import to compute.
 			declared := make([]Value, len(ctx.table.columns), ctx.alloc)
-			for column, i in sqlite_storage_order(ctx.table, context.temp_allocator) {
+			for column, i in ctx.order {
 				if i < len(values) {
 					declared[column] = values[i]
 					values[i] = {}
@@ -1753,19 +1821,20 @@ sqlite_table_rows :: proc(file: ^Sqlite_File, table: ^Sqlite_Table, alloc: mem.A
 	return rows[:], ERROR_NONE
 }
 
-// sqlite_storage_order answers, for each field of a WITHOUT ROWID table's
-// record, the declared column it holds: the primary key's columns in key
-// order, then every other column in declaration order.
+// sqlite_storage_order answers, for each field of a table's record, the
+// declared column it holds: for a WITHOUT ROWID table the primary key's
+// columns in key order, then every other column in declaration order. A
+// VIRTUAL generated column has no field.
 sqlite_storage_order :: proc(table: ^Sqlite_Table, alloc: mem.Allocator) -> []int {
 	order := make([dynamic]int, 0, len(table.columns), alloc)
 	in_key := make([]bool, len(table.columns), context.temp_allocator)
-	if len(table.primary_group) > 0 {
+	if table.without_rowid && len(table.primary_group) > 0 {
 		for column in table.primary_group {
 			if column < 0 || column >= len(table.columns) || in_key[column] do continue
 			in_key[column] = true
 			append(&order, column)
 		}
-	} else {
+	} else if table.without_rowid {
 		for column, i in table.columns {
 			if column.primary_key {
 				in_key[i] = true
@@ -1774,8 +1843,8 @@ sqlite_storage_order :: proc(table: ^Sqlite_Table, alloc: mem.Allocator) -> []in
 			}
 		}
 	}
-	for _, i in table.columns {
-		if !in_key[i] do append(&order, i)
+	for column, i in table.columns {
+		if !in_key[i] && !column.virtual do append(&order, i)
 	}
 	return order[:]
 }
@@ -1901,6 +1970,10 @@ sqlite_import_tx :: proc(
 		strings.write_string(&create, "CREATE TABLE ")
 		sqlite_write_ident(&create, table.name)
 		strings.write_string(&create, " (")
+		// A generated column is declared generated and the engine computes it:
+		// the insert leaves it out, a VIRTUAL one having no value in the file
+		// and a STORED one computed again from the same row (DE-112).
+		computed := make([]bool, len(table.columns), context.temp_allocator)
 		for column, i in table.columns {
 			if i > 0 do strings.write_string(&create, ", ")
 			sqlite_write_ident(&create, column.name)
@@ -1926,6 +1999,12 @@ sqlite_import_tx :: proc(
 			if declared_column != nil && len(declared_column.collation) > 0 {
 				strings.write_string(&create, " COLLATE ")
 				sqlite_write_ident(&create, declared_column.collation)
+			}
+			if declared_column != nil && declared_column.generated {
+				computed[i] = true
+				strings.write_string(&create, " GENERATED ALWAYS AS (")
+				strings.write_string(&create, declared_column.generated_sql)
+				strings.write_byte(&create, ')')
 			}
 			if column.not_null do strings.write_string(&create, " NOT NULL")
 			if declared_ok {
@@ -2032,22 +2111,30 @@ sqlite_import_tx :: proc(
 		sqlite_write_ident(&insert, table.name)
 		strings.write_string(&insert, " (")
 		if keeps_rowid do strings.write_string(&insert, "rowid, ")
+		written := 0
 		for column, i in table.columns {
-			if i > 0 do strings.write_string(&insert, ", ")
+			if computed[i] do continue
+			if written > 0 do strings.write_string(&insert, ", ")
 			sqlite_write_ident(&insert, column.name)
+			written += 1
 		}
 		strings.write_string(&insert, ") VALUES (")
 		if keeps_rowid do strings.write_string(&insert, "?, ")
-		for i in 0 ..< len(table.columns) {
+		for i in 0 ..< written {
 			if i > 0 do strings.write_string(&insert, ", ")
 			strings.write_string(&insert, "?")
 		}
 		strings.write_string(&insert, ")")
 		first := keeps_rowid ? 1 : 0
 		for row, row_at in rows_of_table {
-			values := make([]Value, len(table.columns) + first, context.temp_allocator)
+			values := make([]Value, written + first, context.temp_allocator)
 			if keeps_rowid do values[0] = value_int(rowids[row_at])
-			copy(values[first:], row)
+			field := first
+			for value, i in row {
+				if i >= len(computed) || computed[i] do continue
+				values[field] = value
+				field += 1
+			}
 			if _, insert_err := sql_execute_in_tx_params(tx, strings.to_string(insert), values); insert_err.kind != .None {
 				return tables, rows, insert_err
 			}

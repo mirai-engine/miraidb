@@ -220,12 +220,14 @@ sqlite_write_body :: proc(buffer: ^[dynamic]u8, value: Value, width: int) {
 
 // sqlite_encode_record builds the record payload for one row. The rowid column
 // is written as NULL so the cell key stays authoritative, like SQLite does.
-sqlite_encode_record :: proc(values: []Value, rowid_column: int, alloc: mem.Allocator) -> []u8 {
+sqlite_encode_record :: proc(values: []Value, rowid_column: int, alloc: mem.Allocator, virtual: []bool = nil) -> []u8 {
 	header := make([dynamic]u8, 0, len(values) + 4)
 	defer delete(header)
 	body := make([dynamic]u8, 0, 32)
 	defer delete(body)
 	for value, i in values {
+		// A VIRTUAL generated column has no field: SQLite computes it (DE-112).
+		if i < len(virtual) && virtual[i] do continue
 		v := value
 		if i == rowid_column do v = value_null()
 		serial, width := sqlite_serial_type(v)
@@ -679,11 +681,12 @@ sqlite_entry_less :: proc(a, b: []Value) -> bool {
 // it: an index b-tree whose entries are the primary key's columns, then the
 // other columns in declaration order, sorted by the key.
 @(private)
-sqlite_write_without_rowid :: proc(w: ^Sqlite_Writer, table: ^Table, rows: []Sqlite_Export_Row, alloc: mem.Allocator) -> int {
+sqlite_write_without_rowid :: proc(w: ^Sqlite_Writer, table: ^Table, rows: []Sqlite_Export_Row, alloc: mem.Allocator, virtual: []bool = nil) -> int {
 	order := make([dynamic]int, 0, len(table.schema.columns), alloc)
 	defer delete(order)
 	for column in table.schema.primary_key do append(&order, column)
 	for _, column in table.schema.columns {
+		if column < len(virtual) && virtual[column] do continue
 		if !slice.contains(table.schema.primary_key[:], column) do append(&order, column)
 	}
 	entries := make([][]Value, len(rows), alloc)
@@ -915,6 +918,15 @@ sqlite_master_sql :: proc(table: ^Table, store: ^Store = nil) -> string {
 		sqlite_write_ident(&builder, column.name)
 		strings.write_byte(&builder, ' ')
 		strings.write_string(&builder, sqlite_type_name(column.type))
+		// A generated column stays one, STORED: the record holds the value the
+		// engine computed, and SQLite computes it again on a write (DE-112).
+		if column.generated {
+			strings.write_string(&builder, " GENERATED ALWAYS AS (")
+			strings.write_string(&builder, column.generated_sql)
+			strings.write_string(&builder, ") STORED")
+			if column.not_null do strings.write_string(&builder, " NOT NULL")
+			continue
+		}
 		if i == counted {
 			strings.write_string(&builder, " PRIMARY KEY AUTOINCREMENT")
 			continue
@@ -1150,15 +1162,21 @@ sqlite_file_image :: proc(store: ^Store, alloc := context.allocator) -> (image: 
 			next_rowid = max(next_rowid + 1, rowid + 1)
 		}
 		sort_export_rows(exported[:])
+		// An object the engine did not change keeps the text the file had, so a
+		// rewrite no longer drops the rules the model cannot hold (D27). The
+		// records follow the text: a VIRTUAL column it declares is not stored.
+		table_sql, original, keep_text := sqlite_table_sql(store, table, texts)
+		append(&owned, table_sql)
+		virtual := sqlite_virtual_mask(table_sql, context.temp_allocator)
 		root: int
 		if table.schema.without_rowid {
-			root = sqlite_write_without_rowid(&w, table, exported[:], alloc)
+			root = sqlite_write_without_rowid(&w, table, exported[:], alloc, virtual)
 			rows += len(exported)
 		} else {
 			cells := make([][]u8, len(exported), alloc)
 			keys := make([]i64, len(exported), alloc)
 			for row, i in exported {
-				payload := sqlite_encode_record(row.values, rowid_column, alloc)
+				payload := sqlite_encode_record(row.values, rowid_column, alloc, virtual)
 				cells[i] = sqlite_leaf_cell(&w, payload, row.rowid)
 				delete(payload, alloc)
 				keys[i] = row.rowid
@@ -1175,15 +1193,11 @@ sqlite_file_image :: proc(store: ^Store, alloc := context.allocator) -> (image: 
 		master[1] = value_string(table.schema.name)
 		master[2] = value_string(table.schema.name)
 		master[3] = value_int(i64(root))
-		// An object the engine did not change keeps the text the file had, so a
-		// rewrite no longer drops the rules the model cannot hold (D27).
-		table_sql, original, keep_text := sqlite_table_sql(store, table, texts)
-		append(&owned, table_sql)
 		master[4] = value_string(table_sql)
 		if !keep_text {
 			if imported, was_imported := store_mirror_kept_lookup(store, table.schema.name); was_imported && imported.has_rules {
 				loss := fmt.aprintf(
-					"%s was rebuilt from the engine's model, which does not hold REFERENCES, UNIQUE, COLLATE or a generated column",
+					"%s was rebuilt from the engine's model, which does not hold REFERENCES, UNIQUE or COLLATE",
 					table.schema.name,
 				)
 				append(&store.mirror_losses, loss)

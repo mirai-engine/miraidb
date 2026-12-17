@@ -95,6 +95,9 @@ Mirror_Table :: struct {
 	// `sqlite_autoindex_T_N`.
 	indexes:     [dynamic]string,
 	index_names: [dynamic]string,
+	// virtual marks the columns the table's text declares VIRTUAL generated,
+	// which a record does not hold (sqlite_virtual_mask); nil when none.
+	virtual:     []bool,
 }
 
 // Sqlite_Mirror is the layout of one mirrored file plus the pages a commit has
@@ -614,8 +617,9 @@ mirror_image_resize :: proc(m: ^Sqlite_Mirror, size: int) {
 mirror_table_entry :: proc(m: ^Sqlite_Mirror, store: ^Store, file: ^Sqlite_File, row: Mirror_Master_Row) -> (Mirror_Table, bool) {
 	alloc := m.alloc
 	entry := Mirror_Table {
-		name = strings.clone(row.name, alloc),
-		root = row.root,
+		name    = strings.clone(row.name, alloc),
+		root    = row.root,
+		virtual = sqlite_virtual_mask(row.sql, alloc),
 	}
 	entry.rowid_of = make(map[Row_Id]i64, alloc)
 	entry.indexes = make([dynamic]string, 0, 0, alloc)
@@ -671,6 +675,7 @@ mirror_table_entry :: proc(m: ^Sqlite_Mirror, store: ^Store, file: ^Sqlite_File,
 		delete(entry.rowid_of)
 		delete(entry.indexes)
 		delete(entry.index_names)
+		delete(entry.virtual, alloc)
 		delete(entry.name, alloc)
 		return {}, false
 	}
@@ -723,6 +728,7 @@ mirror_table_free :: proc(m: ^Sqlite_Mirror, table: Mirror_Table) {
 	delete(table.indexes)
 	for name in table.index_names do delete(name, m.alloc)
 	delete(table.index_names)
+	delete(table.virtual, m.alloc)
 	delete(table.name, m.alloc)
 }
 
@@ -1316,7 +1322,7 @@ mirror_apply_commit :: proc(store: ^Store, m: ^Sqlite_Mirror, changes: ^Commit_C
 				m.fallback_reason = "insert without an integer key"
 				return true, ERROR_NONE
 			}
-			payload := sqlite_encode_record(op.values, column, m.alloc)
+			payload := sqlite_encode_record(op.values, column, m.alloc, table.virtual)
 			if payload == nil {
 				m.fallback_reason = "record"
 				return true, ERROR_NONE
@@ -1351,7 +1357,7 @@ mirror_apply_commit :: proc(store: ^Store, m: ^Sqlite_Mirror, changes: ^Commit_C
 			if new_rowid != old {
 				append(&tables[at].edits, Mirror_Edit{remove = true, rowid = old})
 			}
-			payload := sqlite_encode_record(op.values, column, m.alloc)
+			payload := sqlite_encode_record(op.values, column, m.alloc, table.virtual)
 			if payload == nil {
 				m.fallback_reason = "record"
 				return true, ERROR_NONE
