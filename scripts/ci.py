@@ -207,6 +207,13 @@ def build_gates(args: argparse.Namespace) -> list[Gate]:
                 gates.append(Gate("SQLAlchemy on the facade", [args.windows_python, "scripts/sqlite_orm.py"]))
             else:
                 print("ci: SQLAlchemy is not installed for the Windows Python; skipping the facade ORM gate")
+            # Two migration tools on the facade (DE-96): Alembic's autogenerate,
+            # batch mode and downgrade, and Django's migrations, ORM and
+            # introspection, through the facade and through SQLite.
+            if args.list or windows_python_has(args.windows_python, "alembic", "django"):
+                gates.append(Gate("Alembic and Django on the facade", [args.windows_python, "scripts/sqlite_migrations.py"]))
+            else:
+                print("ci: Alembic or Django is not installed for the Windows Python; skipping the migrations gate")
             # Two processes on one SQLite file, through the facade and through
             # SQLite itself: SQLite's locks and change counter, across processes.
             gates.append(

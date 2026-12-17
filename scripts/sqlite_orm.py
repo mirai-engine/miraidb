@@ -278,17 +278,17 @@ def checks(path: str) -> list[tuple[str, str]]:
     return out
 
 
-def run_staged(directory: str, database: str) -> tuple[list[tuple[str, str]], str, str]:
-    """Runs the checks in a Python that loads the sqlite3 staged in
+def run_staged(directory: str, database: str, module: str = "sqlite_orm") -> tuple[list[tuple[str, str]], str, str]:
+    """Runs `module`'s checks in a Python that loads the sqlite3 staged in
     `directory`; answers them, the library's source id and what went wrong."""
     env = dict(os.environ)
     env["PYTHONPATH"] = directory + os.pathsep + os.path.join(ROOT, "scripts") + os.pathsep + env.get("PYTHONPATH", "")
     if os.name != "nt":
         env["LD_LIBRARY_PATH"] = directory + os.pathsep + env.get("LD_LIBRARY_PATH", "")
     code = (
-        "import json, sqlite3, sqlite_orm;"
+        f"import json, sqlite3, {module};"
         "source = sqlite3.connect(':memory:').execute('SELECT sqlite_source_id()').fetchone()[0];"
-        f"print(json.dumps({{'source': source, 'checks': sqlite_orm.checks({database!r})}}))"
+        f"print(json.dumps({{'source': source, 'checks': {module}.checks({database!r})}}))"
     )
     try:
         done = subprocess.run([sys.executable, "-c", code], cwd=directory, env=env, capture_output=True, text=True,
@@ -301,12 +301,14 @@ def run_staged(directory: str, database: str) -> tuple[list[tuple[str, str]], st
     return [tuple(c) for c in answer["checks"]], answer["source"], ""
 
 
-def main() -> int:
+def compare(module: str, gate: str, facade: str, expected_errors: tuple[str, ...] = ("IntegrityError",)) -> int:
+    """Runs `module`'s checks through SQLite and through the facade and
+    prints each; a check that differs, or that SQLite itself fails (other than
+    with one of `expected_errors`), fails the gate named `gate`."""
     from python_sqlite3 import reference_library, stage
 
-    facade = sys.argv[1] if len(sys.argv) > 1 else os.path.join(ROOT, "bin", "sqlite3_miraidb.dll")
     if not os.path.exists(facade):
-        print(f"sqlite orm: no facade at {facade}")
+        print(f"{gate}: no facade at {facade}")
         return 1
     reference = reference_library()
     results = {}
@@ -315,21 +317,21 @@ def main() -> int:
             directory = os.path.join(work, label)
             os.makedirs(directory)
             stage(library, directory)
-            checks_run, source, problem = run_staged(directory, os.path.join(directory, "orm.db"))
+            checks_run, source, problem = run_staged(directory, os.path.join(directory, "orm.db"), module)
             if problem:
-                print(f"sqlite orm: the {label} run failed: {problem}")
+                print(f"{gate}: the {label} run failed: {problem}")
                 return 1
             results[label] = (checks_run, source)
     sqlite_checks, sqlite_source = results["sqlite"]
     facade_checks, facade_source = results["facade"]
     if sqlite_source == facade_source:
-        print(f"sqlite orm: both runs loaded the same library ({sqlite_source})")
+        print(f"{gate}: both runs loaded the same library ({sqlite_source})")
         return 1
     failures = 0
     answers = dict(facade_checks)
     for name, expected in sqlite_checks:
         got = answers.get(name, "<not run>")
-        if "Error" in expected and not expected.startswith("'IntegrityError'"):
+        if "Error" in expected and expected.strip("'") not in expected_errors:
             print(f"FAIL {name}: SQLite itself answered {expected}")
             failures += 1
         elif got != expected:
@@ -337,8 +339,13 @@ def main() -> int:
             failures += 1
         else:
             print(f"ok   {name}")
-    print(f"sqlite orm: {len(sqlite_checks) - failures}/{len(sqlite_checks)} checks answer as SQLite does")
+    print(f"{gate}: {len(sqlite_checks) - failures}/{len(sqlite_checks)} checks answer as SQLite does")
     return 1 if failures else 0
+
+
+def main() -> int:
+    facade = sys.argv[1] if len(sys.argv) > 1 else os.path.join(ROOT, "bin", "sqlite3_miraidb.dll")
+    return compare("sqlite_orm", "sqlite orm", facade)
 
 
 if __name__ == "__main__":
