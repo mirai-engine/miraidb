@@ -3,6 +3,7 @@ package engine
 import "core:fmt"
 import "core:mem"
 import "core:slice"
+import "core:strconv"
 import "core:strings"
 import "core:unicode/utf8"
 
@@ -915,6 +916,16 @@ value_cast :: proc(v: Value, target: Column_Type) -> (Value, Error) {
 	if target.kind == .String {
 		if v.kind == .String do return v, ERROR_NONE
 		return value_string(value_format(v, context.allocator)), ERROR_NONE
+	}
+	// Text that spells a 128-bit integer is read as one: through a double it
+	// lost what a double cannot hold, past 2^53.
+	if v.kind == .String && target.width == 16 && (target.kind == .Int || target.kind == .Uint) {
+		digits := strings.trim_space(v.s)
+		if target.kind == .Int {
+			if n, ok := strconv.parse_i128_of_base(digits, 10); ok do return value_int128(n), ERROR_NONE
+		} else if n, ok := strconv.parse_u128_of_base(digits, 10); ok {
+			return value_uint128(n), ERROR_NONE
+		}
 	}
 	if coerced, coerce_err := value_coerce(v, target); coerce_err.kind == .None {
 		return coerced, ERROR_NONE
