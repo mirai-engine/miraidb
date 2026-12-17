@@ -184,7 +184,7 @@ the gaps are named rather than left to be discovered.
   glibc in the `archlinux` distribution. macOS is paused. Other targets (`linux_arm64`, `darwin_arm64`) are
   not checked by any gate. The POSIX lock carried a missing `core:sys/posix`
   import and two wrong integer types until the Linux build ran it.
-- 758 integration tests covering CRUD, recovery, constraints, transactions,
+- 759 integration tests covering CRUD, recovery, constraints, transactions,
   aggregates, indexes, joins, window functions, triggers, bind parameters,
   snapshots, compaction, migrations, reducers, subscriptions, the scheduler,
   the SQLite reader and writer, the C ABI facade and idempotency.

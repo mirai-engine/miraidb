@@ -423,6 +423,13 @@ trigger_fire :: proc(
 	}
 	defs, list_err := trigger_list(tx, table_name, event_name, timing)
 	if list_err.kind != .None do return list_err
+	// A trigger is a client's statement: it runs with the client's authority
+	// even when the engine's own statement fired it inside catalog_scope (a
+	// full-text table's write to its `_content` shadow), where every caller
+	// looks trusted (roles.odin, DE-124).
+	saved_catalog := catalog_depth
+	catalog_depth = 0
+	defer catalog_depth = saved_catalog
 	for def in defs {
 		name := def.name
 		// A trigger already running does not fire again (SQLite with

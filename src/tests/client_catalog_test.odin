@@ -84,3 +84,28 @@ test_clients_may_not_write_the_engine_catalogs :: proc(t: ^testing.T) {
 	testing.expect_value(t, scalar(t, store, "PRAGMA user_version").i, i64(5))
 	testing.expect_value(t, scalar(t, store, "SELECT count(*) FROM _triggers WHERE table_name = 't2'").i, i64(1))
 }
+
+// A full-text table writes its `_content` shadow with the engine's own
+// statement, inside catalog_scope; a client's trigger on that shadow fires
+// there, and must run with the client's authority, not the engine's (DE-124).
+@(test)
+test_a_client_s_trigger_on_a_shadow_table_runs_as_the_client :: proc(t: ^testing.T) {
+	store, open_err := db.store_open("", {persistent = false})
+	if !testing.expectf(t, db.error_ok(open_err), "open: %s", open_err.message) do return
+	defer db.store_close(store)
+	if err := run_err(t, store, "CREATE TABLE keep (id INTEGER PRIMARY KEY)"); !testing.expectf(t, db.error_ok(err), "%s", err.message) do return
+	if err := run_err(t, store, "CREATE TRIGGER kept AFTER INSERT ON keep BEGIN SELECT 1; END"); !testing.expectf(t, db.error_ok(err), "%s", err.message) do return
+	db.store_set_host_access(store, false)
+	for sql in ([]string{
+		"CREATE VIRTUAL TABLE docs USING fts5(body)",
+		"CREATE TRIGGER sneak AFTER INSERT ON docs_content BEGIN DELETE FROM _triggers WHERE name = 'kept'; END",
+	}) {
+		if err := run_err(t, store, sql); !testing.expectf(t, db.error_ok(err), "%s: %s", sql, err.message) do return
+	}
+	result, err := db.sql_execute(store, "INSERT INTO docs (body) VALUES ('hello')")
+	testing.expectf(t, err.kind == .Permission_Denied, "the trigger wrote an engine catalog: got %v %s", err.kind, err.message)
+	db.sql_result_destroy(&result)
+	db.error_free(&err)
+	db.store_set_host_access(store, true)
+	testing.expect_value(t, scalar(t, store, "SELECT count(*) FROM _triggers WHERE name = 'kept'").i, i64(1))
+}
