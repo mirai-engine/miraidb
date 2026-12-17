@@ -1097,7 +1097,11 @@ tx_alter_table :: proc(tx: ^Tx, name: string, next_schema: Table_Schema) -> Erro
 		if len(tx.savepoints) > 0 {
 			return errf(.Sql_Unsupported, "alter a table created in this transaction under a savepoint")
 		}
-		return tx_alter_created(tx, name, created, next_schema)
+		if alter_err := tx_alter_created(tx, name, created, next_schema); alter_err.kind != .None do return alter_err
+		// A converted type encodes its keys anew (the integer 8 and the text
+		// '8' are two keys): the staged rows' keys are filed again.
+		tx_restage_unique(tx, name, tx.state.created[name])
+		return ERROR_NONE
 	}
 	current, current_err := tx_table(tx, name)
 	if current_err.kind != .None do return current_err
@@ -1124,6 +1128,7 @@ tx_alter_table :: proc(tx: ^Tx, name: string, next_schema: Table_Schema) -> Erro
 	replacement.next_row_id = current.next_row_id
 	replacement.next_sequence = current.next_sequence
 	tx.state.altered[strings.clone(tx_altered_key(tx, name), tx.alloc)] = replacement
+	tx_restage_unique(tx, name, replacement)
 	return ERROR_NONE
 }
 
@@ -1140,9 +1145,6 @@ tx_alter_column_type :: proc(tx: ^Tx, name, column_name: string, next_type: Colu
 		if kept_err := tx_kept_index_refusal(tx, name); kept_err.kind != .None do return kept_err
 	}
 	if guard_err := tx_paged_alter_guard(tx, name); guard_err.kind != .None do return guard_err
-	if _, created := tx.state.created[name]; created {
-		return errf(.Sql_Unsupported, "alter a table outside the transaction that created it")
-	}
 	current, current_err := tx_table(tx, name)
 	if current_err.kind != .None do return current_err
 	index, found := schema_column_index(&current.schema, column_name)
@@ -1181,9 +1183,6 @@ tx_drop_column :: proc(tx: ^Tx, name, column_name: string) -> Error {
 		if kept_err := tx_kept_index_refusal(tx, name); kept_err.kind != .None do return kept_err
 	}
 	if guard_err := tx_paged_alter_guard(tx, name); guard_err.kind != .None do return guard_err
-	if _, created := tx.state.created[name]; created {
-		return errf(.Sql_Unsupported, "alter a table outside the transaction that created it")
-	}
 	current, current_err := tx_table(tx, name)
 	if current_err.kind != .None do return current_err
 	index, found := schema_column_index(&current.schema, column_name)
@@ -1200,8 +1199,12 @@ tx_drop_column :: proc(tx: ^Tx, name, column_name: string) -> Error {
 		return errf(.Sql_Unsupported, "error in table %s after drop column: no such column: %s", name, column_name)
 	}
 	// The other indexes keep working: their positions after the column shift.
-	shifted_indexes := make([]Index_Schema, len(current.schema.indexes), tx.alloc)
-	for index_def, n in current.schema.indexes {
+	// One this transaction dropped goes with the new shape, and so do its
+	// staged changes, which the commit would apply to an index no longer there
+	// (Django drops an index, then its column).
+	shifted_indexes := make([dynamic]Index_Schema, 0, len(current.schema.indexes), tx.alloc)
+	for index_def in current.schema.indexes {
+		if len(tx.state.index_ops) > 0 && !index_def.implicit && tx_index_dropped(tx, name, index_def.name) do continue
 		positions := make([]int, len(index_def.columns), tx.alloc)
 		for position, k in index_def.columns {
 			if position == index {
@@ -1212,9 +1215,11 @@ tx_drop_column :: proc(tx: ^Tx, name, column_name: string) -> Error {
 			}
 			positions[k] = position > index ? position - 1 : position
 		}
-		shifted_indexes[n] = index_def
-		shifted_indexes[n].columns = positions
+		shifted := index_def
+		shifted.columns = positions
+		append(&shifted_indexes, shifted)
 	}
+	if staged_err := tx_shift_staged_indexes(tx, name, column_name, index, false); staged_err.kind != .None do return staged_err
 	// A table whose columns another table's key names by position keeps them.
 	for other_name in tx_table_names(tx, context.temp_allocator) {
 		other := tx_table_probe(tx, other_name)
@@ -1243,7 +1248,7 @@ tx_drop_column :: proc(tx: ^Tx, name, column_name: string) -> Error {
 	}
 	next_schema := current.schema
 	next_schema.columns = columns[:]
-	next_schema.indexes = shifted_indexes
+	next_schema.indexes = shifted_indexes[:]
 	// The table's own keys name positions too.
 	shifted_keys := make([]Foreign_Key, len(current.schema.foreign_keys), tx.alloc)
 	for key_def, n in current.schema.foreign_keys {
@@ -1270,6 +1275,16 @@ tx_drop_column :: proc(tx: ^Tx, name, column_name: string) -> Error {
 		append(&kept_checks, check)
 	}
 	next_schema.checks = kept_checks[:]
+	// A table this transaction created (Django's remake of a table, then a
+	// DROP COLUMN) is replaced in its place, as tx_alter_table replaces one.
+	if created, is_created := tx.state.created[name]; is_created {
+		if len(tx.savepoints) > 0 {
+			return errf(.Sql_Unsupported, "alter a table created in this transaction under a savepoint")
+		}
+		if alter_err := tx_alter_created(tx, name, created, next_schema); alter_err.kind != .None do return alter_err
+		_ = tx_shift_staged_indexes(tx, name, column_name, index, true)
+		return ERROR_NONE
+	}
 	schema := next_schema
 	replacement, create_err := table_create(&schema)
 	if create_err.kind != .None do return create_err
@@ -1307,11 +1322,57 @@ tx_drop_column :: proc(tx: ^Tx, name, column_name: string) -> Error {
 			copy(next[index:], values[index + 1:])
 			writes.updates[id] = next
 		}
-		// The unique keys were built over the old shape; rebuild them.
-		clear(&writes.unique_keys)
-		staged_ints_clear(&writes.unique_ints)
 	}
 	tx.state.altered[strings.clone(tx_altered_key(tx, name), tx.alloc)] = replacement
+	_ = tx_shift_staged_indexes(tx, name, column_name, index, true)
+	// The unique keys were built over the old shape; file them again.
+	tx_restage_unique(tx, name, replacement)
+	return ERROR_NONE
+}
+
+// tx_shift_staged_indexes moves the columns of the indexes this transaction
+// created on `name` past the dropped column `dropped`, as DROP COLUMN moves
+// the table's own: they name positions, and Django creates its indexes after
+// remaking a table and then drops a column, which left an index on the column
+// after the one it named. With `apply` false it only checks that none of them
+// reads the dropped column, in SQLite's words. A staged index shares its
+// columns with a savepoint's copy: the shifted ones are new.
+//
+// An index the transaction dropped in the end (one it created, or one of the
+// table's, which DROP COLUMN leaves out of the new shape) does not count, and
+// applied, its staged changes go: the commit would create it with the old
+// positions, or drop one the new shape no longer has.
+@(private)
+tx_shift_staged_indexes :: proc(tx: ^Tx, name, column_name: string, dropped: int, apply: bool) -> Error {
+	if apply {
+		// Named first: removing one of an index's changes changes what the rest say.
+		gone := make([dynamic]string, 0, 0, context.temp_allocator)
+		for op in tx.state.index_ops {
+			if strings.equal_fold(op.table, name) && tx_index_dropped(tx, name, op.index.name) do append(&gone, op.index.name)
+		}
+		for i := len(tx.state.index_ops) - 1; i >= 0; i -= 1 {
+			op := tx.state.index_ops[i]
+			if !strings.equal_fold(op.table, name) do continue
+			for index_name in gone {
+				if strings.equal_fold(op.index.name, index_name) {
+					mirror_list_remove(&tx.state.index_ops, i)
+					break
+				}
+			}
+		}
+	}
+	for &op in tx.state.index_ops {
+		if op.drop || !strings.equal_fold(op.table, name) do continue
+		if !apply && tx_index_dropped(tx, name, op.index.name) do continue
+		positions := apply ? make([]int, len(op.index.columns), tx.alloc) : nil
+		for position, k in op.index.columns {
+			if position == dropped {
+				return errf(.Sql_Unsupported, "error in index %s after drop column: no such column: %s", op.index.name, column_name)
+			}
+			if apply do positions[k] = position > dropped ? position - 1 : position
+		}
+		if apply do op.index.columns = positions
+	}
 	return ERROR_NONE
 }
 
@@ -1390,9 +1451,6 @@ tx_rename_column :: proc(tx: ^Tx, table_name, from, to: string) -> Error {
 		if kept_err := tx_kept_index_refusal(tx, table_name); kept_err.kind != .None do return kept_err
 	}
 	if guard_err := tx_paged_alter_guard(tx, table_name); guard_err.kind != .None do return guard_err
-	if _, created := tx.state.created[table_name]; created {
-		return errf(.Sql_Unsupported, "alter a table outside the transaction that created it")
-	}
 	if _, is_virtual := fts_virtual_lookup(tx, table_name); is_virtual {
 		return errf(.Sql_Unsupported, "a virtual table keeps its column names")
 	}
@@ -2773,7 +2831,28 @@ tx_unique_committed :: proc(tx: ^Tx, name: string) -> ^Table {
 	store_name := tx_altered_key(tx, name)
 	committed, ok := tx.store.tables[store_name]
 	if !ok || tx.state.dropped[store_name] do return nil
+	// A table this transaction altered holds its committed rows in the new
+	// shape in its replacement: the store's has the old positions, and a key
+	// built from a row after DROP COLUMN read past the end of it.
+	if replacement, altered := tx.state.altered[store_name]; altered do return replacement
 	return committed
+}
+
+// tx_restage_unique files the staged rows' unique keys again under `table`,
+// the table's new shape: a DROP COLUMN moves the positions the keys were built
+// over, and forgetting them let two staged rows share a key.
+@(private)
+tx_restage_unique :: proc(tx: ^Tx, name: string, table: ^Table) {
+	writes, ok := tx.state.writes[name]
+	if !ok do return
+	writes_int_key_forget(writes)
+	clear(&writes.unique_keys)
+	staged_ints_clear(&writes.unique_ints)
+	for row in srows_ptrs(&writes.inserts) {
+		if row.id == INVALID_ROW_ID do continue
+		tx_register_unique(tx, name, table, row.values, row.id)
+	}
+	for id, values in writes.updates do tx_register_unique(tx, name, table, values, id)
 }
 
 @(private)

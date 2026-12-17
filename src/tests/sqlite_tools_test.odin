@@ -815,6 +815,115 @@ test_alter_runs_in_the_transaction_that_created_the_table :: proc(t: ^testing.T)
 	tools_expect(t, conn, "SELECT count(*) FROM sqlite_master WHERE name = 'u'", "0")
 }
 
+// A DROP COLUMN in a transaction moved the columns of the table under its
+// unique indexes: the next INSERT built its key from the committed table's
+// old positions and read past the end of the row (a crash), and the keys of
+// the rows staged before it were forgotten, so a duplicate went in.
+@(test)
+test_unique_keys_after_a_drop_column_in_a_transaction :: proc(t: ^testing.T) {
+	store := tools_store(t)
+	defer db.store_close(store)
+	conn := db.embed_wrap(store)
+	defer db.embed_close(conn)
+	tools_ok(t, conn, "CREATE TABLE d (id INTEGER PRIMARY KEY, a TEXT, name TEXT, z INTEGER UNIQUE, w TEXT UNIQUE)")
+	tools_ok(t, conn, "INSERT INTO d VALUES (1, 'x', 'n', 70, 'p')")
+	tools_ok(t, conn, "BEGIN")
+	tools_ok(t, conn, "INSERT INTO d VALUES (2, 'y', 'm', 7, 'q'), (9, 'g', 'h', 90, 's')")
+	// A committed row the transaction rewrote holds its new key, and the one
+	// it gave up is free.
+	tools_ok(t, conn, "UPDATE d SET z = 55, w = 'pp' WHERE id = 1")
+	tools_ok(t, conn, "DELETE FROM d WHERE id = 9")
+	tools_ok(t, conn, "ALTER TABLE d DROP COLUMN name")
+	tools_fails(t, conn, "INSERT INTO d (id, z) VALUES (3, 55)", "UNIQUE constraint failed: d.z")
+	tools_ok(t, conn, "INSERT INTO d (id, z, w) VALUES (8, 90, 's')")
+	tools_ok(t, conn, "DELETE FROM d WHERE id = 8")
+	tools_ok(t, conn, "UPDATE d SET z = 70, w = 'p' WHERE id = 1")
+	tools_fails(t, conn, "INSERT INTO d (id, z) VALUES (3, 70)", "UNIQUE constraint failed: d.z")
+	tools_fails(t, conn, "INSERT INTO d (id, z) VALUES (3, 7)", "UNIQUE constraint failed: d.z")
+	tools_fails(t, conn, "INSERT INTO d (id, w) VALUES (3, 'q')", "UNIQUE constraint failed: d.w")
+	tools_ok(t, conn, "INSERT INTO d (id, z, w) VALUES (3, 8, 'r')")
+	tools_ok(t, conn, "COMMIT")
+	tools_expect(t, conn, "SELECT id, a, z, w FROM d ORDER BY id", "1|x|70|p 2|y|7|q 3||8|r")
+	// A new type encodes the keys anew: a staged 9 is the text '9' after it.
+	tools_ok(t, conn, "BEGIN")
+	tools_ok(t, conn, "INSERT INTO d (id, z) VALUES (4, 9)")
+	tools_ok(t, conn, "ALTER TABLE d ALTER COLUMN z TYPE TEXT")
+	tools_fails(t, conn, "INSERT INTO d (id, z) VALUES (5, '9')", "UNIQUE constraint failed: d.z")
+	tools_fails(t, conn, "INSERT INTO d (id, z) VALUES (5, '70')", "UNIQUE constraint failed: d.z")
+	tools_ok(t, conn, "ROLLBACK")
+	// An index the transaction dropped no longer holds the column (Django
+	// drops the index, then the column, in one migration).
+	tools_ok(t, conn, "CREATE INDEX d_w ON d (w)")
+	tools_ok(t, conn, "BEGIN")
+	tools_ok(t, conn, "DROP INDEX d_w")
+	tools_fails(t, conn, "ALTER TABLE d DROP COLUMN w", "cannot drop UNIQUE column: \"w\"")
+	tools_ok(t, conn, "ALTER TABLE d DROP COLUMN a")
+	tools_ok(t, conn, "COMMIT")
+	tools_ok(t, conn, "CREATE INDEX d_a ON d (z)")
+	tools_ok(t, conn, "ALTER TABLE d ADD COLUMN v TEXT")
+	tools_ok(t, conn, "CREATE INDEX d_v ON d (v)")
+	tools_ok(t, conn, "BEGIN")
+	tools_ok(t, conn, "DROP INDEX d_v")
+	tools_ok(t, conn, "ALTER TABLE d DROP COLUMN v")
+	tools_ok(t, conn, "COMMIT")
+	tools_expect(t, conn, "SELECT group_concat(name) FROM (SELECT name FROM pragma_index_list('d') WHERE origin = 'c' ORDER BY name)", "d_a")
+	tools_expect(t, conn, "SELECT group_concat(name) FROM pragma_table_info('d')", "id,z,w")
+	// An index created in the transaction follows its column past the dropped
+	// one; one created and dropped again does not hold the column.
+	tools_ok(t, conn, "CREATE TABLE e (id INTEGER PRIMARY KEY, x TEXT, y TEXT)")
+	tools_ok(t, conn, "INSERT INTO e VALUES (1, 'a', 'p'), (2, 'b', 'q')")
+	tools_ok(t, conn, "BEGIN")
+	tools_ok(t, conn, "CREATE INDEX e_y ON e (y)")
+	tools_ok(t, conn, "CREATE INDEX e_x ON e (x)")
+	tools_ok(t, conn, "DROP INDEX e_x")
+	tools_ok(t, conn, "ALTER TABLE e DROP COLUMN x")
+	tools_ok(t, conn, "COMMIT")
+	tools_expect(t, conn, "SELECT group_concat(name) FROM (SELECT name FROM pragma_index_list('e') ORDER BY name)", "e_y")
+	tools_expect(t, conn, "SELECT name FROM pragma_index_info('e_y')", "y")
+	tools_expect(t, conn, "SELECT id FROM e INDEXED BY e_y WHERE y = 'q'", "2")
+}
+
+// Django remakes a table (create a new one, copy, drop, rename) and then drops,
+// renames or retypes a column of it, all in one transaction: the three were
+// refused on a table the transaction created, where SQLite runs them.
+@(test)
+test_drop_rename_and_retype_a_column_of_a_table_the_transaction_created :: proc(t: ^testing.T) {
+	store := tools_store(t)
+	defer db.store_close(store)
+	conn := db.embed_wrap(store)
+	defer db.embed_close(conn)
+	tools_ok(t, conn, "CREATE TABLE old (id INTEGER PRIMARY KEY, a TEXT, name TEXT, z INTEGER UNIQUE)")
+	tools_ok(t, conn, "INSERT INTO old VALUES (1, 'x', 'n1', 7)")
+	tools_ok(t, conn, "BEGIN")
+	tools_ok(t, conn, "CREATE TABLE new__old (id INTEGER PRIMARY KEY, a TEXT, name TEXT, z INTEGER UNIQUE)")
+	tools_ok(t, conn, "INSERT INTO new__old SELECT * FROM old")
+	tools_ok(t, conn, "DROP TABLE old")
+	tools_ok(t, conn, "ALTER TABLE new__old RENAME TO old")
+	tools_ok(t, conn, "INSERT INTO old VALUES (2, 'y', 'n2', 8)")
+	tools_ok(t, conn, "ALTER TABLE old DROP COLUMN name")
+	tools_fails(t, conn, "INSERT INTO old VALUES (5, 'q', 8)", "UNIQUE constraint failed: old.z")
+	tools_ok(t, conn, "ALTER TABLE old RENAME COLUMN a TO b")
+	tools_ok(t, conn, "ALTER TABLE old ALTER COLUMN z TYPE TEXT")
+	tools_fails(t, conn, "INSERT INTO old VALUES (5, 'q', '8')", "UNIQUE constraint failed: old.z")
+	// An index created after the remake names positions too: it follows z
+	// past the dropped column, and one on a column being dropped refuses it.
+	tools_ok(t, conn, "CREATE INDEX old_z ON old (z)")
+	tools_ok(t, conn, "ALTER TABLE old ADD COLUMN gone INTEGER")
+	tools_ok(t, conn, "CREATE INDEX old_gone ON old (gone)")
+	tools_fails(t, conn, "ALTER TABLE old DROP COLUMN gone", "error in index old_gone after drop column: no such column: gone")
+	tools_ok(t, conn, "DROP INDEX old_gone")
+	tools_ok(t, conn, "ALTER TABLE old DROP COLUMN b")
+	tools_ok(t, conn, "ALTER TABLE old ADD COLUMN b TEXT")
+	tools_ok(t, conn, "UPDATE old SET b = CASE id WHEN 1 THEN 'x' ELSE 'y' END")
+	tools_ok(t, conn, "INSERT INTO old (id, b, z) VALUES (3, 'w', 9)")
+	tools_fails(t, conn, "INSERT INTO old (id, b, z) VALUES (4, 'v', '8')", "UNIQUE constraint failed: old.z")
+	tools_ok(t, conn, "COMMIT")
+	tools_expect(t, conn, "SELECT id, b, z, typeof(z) FROM old ORDER BY id", "1|x|7|text 2|y|8|text 3|w|9|text")
+	tools_expect(t, conn, "SELECT name FROM pragma_index_info('old_z')", "z")
+	tools_expect(t, conn, "SELECT id FROM old INDEXED BY old_z WHERE z = '8'", "2")
+	tools_expect(t, conn, "SELECT group_concat(name) FROM pragma_table_info('old')", "id,z,gone,b")
+}
+
 // A UNIQUE index created in a transaction held nothing to the rows written
 // after it in the same transaction: two equal keys committed, and SQLite
 // found the file's index not unique.
