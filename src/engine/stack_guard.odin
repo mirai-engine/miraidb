@@ -21,6 +21,13 @@ STACK_RESERVE :: 512 * 1024 when .Address in ODIN_SANITIZER_FLAGS else 128 * 102
 // stack_room_low reports whether the calling thread has less than STACK_RESERVE
 // of its stack left. A platform that does not say where the stack ends answers
 // false, and its nesting is bounded by the counts alone.
+//
+// It is not instrumented: AddressSanitizer on Linux moves a local whose address
+// is taken to a "fake stack" on the heap (detect_stack_use_after_return, on by
+// default there), and the marker's address would then say nothing about the
+// thread's stack: every trigger was refused as too deep (DE-19, the sanitized
+// suite on glibc).
+@(no_sanitize_address)
 stack_room_low :: proc() -> bool {
 	low := stack_low_limit()
 	if low == 0 do return false
