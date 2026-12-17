@@ -3564,7 +3564,7 @@ parse_comparison :: proc(p: ^Parser) -> ^Expr {
 			// NOT BETWEEN / NOT IN / NOT LIKE
 			p_advance(p)
 			negated = true
-			if !p_is_keyword(p, "between") && !p_is_keyword(p, "in") && !p_is_keyword(p, "like") && !p_is_keyword(p, "ilike") && !p_is_keyword(p, "glob") && !p_is_keyword(p, "similar") {
+			if !p_is_keyword(p, "between") && !p_is_keyword(p, "in") && !p_is_keyword(p, "like") && !p_is_keyword(p, "ilike") && !p_is_keyword(p, "glob") && !p_is_keyword(p, "similar") && !p_is_keyword(p, "regexp") {
 				p_fail(p, .Sql_Syntax, "expected BETWEEN, IN or LIKE after NOT")
 				return left
 			}
@@ -3622,6 +3622,18 @@ parse_comparison :: proc(p: ^Parser) -> ^Expr {
 			e^ = In_Expr{operand = left, items = items[:], negated = negated, id = p_node_id(p)}
 			if !expr_deepen(p, e, left) do return nil
 			left = e
+			continue
+		}
+		// `x [NOT] REGEXP y` is SQLite's call of the function regexp(y, x), which
+		// SQLite itself does not define: a program registers it (Django does),
+		// and without one the call has no function, in SQLite's words.
+		if p_match_keyword(p, "regexp") {
+			pattern := parse_operand(p)
+			args := make([]^Expr, 2, p.alloc)
+			args[0], args[1] = pattern, left
+			call := node_call(p, "REGEXP", args)
+			if !expr_deepen(p, call, left, pattern) do return nil
+			left = negated ? expr_unary(p, .Not, call) : call
 			continue
 		}
 		if p_is_keyword(p, "match") {

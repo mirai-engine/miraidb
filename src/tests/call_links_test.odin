@@ -89,3 +89,29 @@ test_a_kept_statement_follows_the_functions_registered :: proc(t: ^testing.T) {
 	testing.expect(t, db.error_ok(db.store_register_function(store, "upper", 1, cl_shout, nil, true)))
 	testing.expect_value(t, prepared_text(t, store, prepared), "SHOUT,SHOUT,SHOUT")
 }
+
+// regexp(pattern, text) here: the text holds the pattern as a substring, enough
+// to tell the two arguments apart.
+@(private = "file")
+cl_regexp :: proc(args: []db.Value, user: rawptr) -> (db.Value, db.Error) {
+	if len(args) != 2 || args[0].kind != .String || args[1].kind != .String do return db.value_null(), {}
+	return db.value_int(strings.contains(args[1].s, args[0].s) ? 1 : 0), {}
+}
+
+// `x REGEXP y` was a syntax error. SQLite reads it as the call regexp(y, x) of
+// a function a program registers (Django does, for its regex lookups), binding
+// as LIKE does; without one the call has no function.
+@(test)
+test_regexp_calls_the_function_the_program_registered :: proc(t: ^testing.T) {
+	store := cl_store(t)
+	defer db.store_close(store)
+	failed := run_error(t, store, "SELECT 'abc' REGEXP 'b'")
+	// The engine's words; the facade answers SQLite's "no such function: REGEXP".
+	testing.expect_value(t, failed.message, "unknown function REGEXP")
+	testing.expect(t, db.error_ok(db.store_register_function(store, "regexp", 2, cl_regexp)))
+	testing.expect_value(t, scalar(t, store, "SELECT group_concat(id) FROM t WHERE name REGEXP 'D'").s, "2")
+	testing.expect_value(t, scalar(t, store, "SELECT group_concat(id) FROM t WHERE name NOT REGEXP 'D'").s, "1")
+	// It binds as LIKE: `||` first, then the test, then AND.
+	testing.expect_value(t, scalar(t, store, "SELECT 'a' || 'bc' REGEXP 'ab' AND 1").i, 1)
+	testing.expect_value(t, scalar(t, store, "SELECT 'abc' REGEXP 'x' = 0").i, 1)
+}
