@@ -104,8 +104,8 @@ u32     column count
 column*:
     string  name
     u8      type kind (see Type_Kind in schema.odin)
-    u8      width (1/2/4/8/16 for Int and Uint, 4/8 for Float,
-            the precision for Decimal (0, none),
+    u8      width (1/2/4/8/16 for Int and Uint, 4/8 for Float, 1 for a
+            Timestamp WITH TIME ZONE, the precision for Decimal (0, none),
             0 otherwise; 0xff for a String with a length limit)
     u32     the length limit, for a String whose width is 0xff (VARCHAR(n))
     u8      scale, for Decimal (type kind 17)
@@ -496,7 +496,8 @@ there, because the sequence check would reject everything after a gap anyway.
   `VARCHAR(n)`'s limit (width `0xff`, then a `u32`). They are written only by a
   table that has such a column or value, so a database without them stays
   readable by an earlier build of version 16, and an earlier build refuses one
-  that has them (an unknown kind).
+  that has them (an unknown kind). A `TIMESTAMP WITH TIME ZONE` column is width
+  1 of the Timestamp kind, which an earlier build reads as a plain timestamp.
 - Version 16, without a version change, adds the extras section of a schema:
   CHECK constraints, per-row defaults (a DEFAULT that calls a function, such as
   `CURRENT_TIMESTAMP`) and deferred foreign keys. Table flag bit 2 marks it and

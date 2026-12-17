@@ -1013,7 +1013,7 @@ parse_alter_table :: proc(p: ^Parser) -> Statement {
 			return stmt
 		}
 		stmt.alter_type = Column_Type{kind = kind, width = width}
-		p_skip_type_words(p, strings.to_upper(type_name, context.temp_allocator))
+		if p_skip_type_words(p, strings.to_upper(type_name, context.temp_allocator)) do stmt.alter_type.width = TIMESTAMP_ZONED
 		p_type_modifiers(p, &stmt.alter_type, strings.to_upper(type_name, context.temp_allocator))
 		return stmt
 	}
@@ -2543,8 +2543,8 @@ parse_type_base :: proc(p: ^Parser) -> (t: Column_Type, builtin: bool, name: str
 		}, true, name
 	}
 	if kind, width, found := type_kind_from_name(name); found {
-		p_skip_type_words(p, upper)
-		return Column_Type{kind = kind, width = width}, true, name
+		zoned := p_skip_type_words(p, upper)
+		return Column_Type{kind = kind, width = zoned ? TIMESTAMP_ZONED : width}, true, name
 	}
 	if serial_width := pg_serial_width(upper); serial_width > 0 {
 		return Column_Type{kind = .Int, width = serial_width}, true, name
@@ -2555,20 +2555,26 @@ parse_type_base :: proc(p: ^Parser) -> (t: Column_Type, builtin: bool, name: str
 // p_skip_type_words reads the words that finish a type the SQL standard spells
 // in more than one: `DOUBLE PRECISION`, `CHARACTER VARYING`, `TIMESTAMP WITH TIME
 // ZONE`, `TIME WITHOUT TIME ZONE`. The words change nothing the engine stores.
+// It answers whether the type is TIMESTAMP WITH TIME ZONE, which the
+// engine keeps as a timestamp in UTC that PostgreSQL's wire shows with its zone.
 @(private)
-p_skip_type_words :: proc(p: ^Parser, upper: string) {
+p_skip_type_words :: proc(p: ^Parser, upper: string) -> (zoned: bool) {
 	switch upper {
 	case "DOUBLE":
 		p_match_keyword(p, "precision")
 	case "CHARACTER", "CHAR", "NCHAR":
 		p_match_keyword(p, "varying")
 	case "TIMESTAMP", "TIME", "TIMESTAMPTZ", "TIMETZ":
+		zoned = upper == "TIMESTAMPTZ"
 		if p_is_keyword(p, "with") || p_is_keyword(p, "without") {
+			with := p_is_keyword(p, "with")
 			p_advance(p)
 			p_expect_keyword(p, "time")
 			p_expect_keyword(p, "zone")
+			zoned = with && upper == "TIMESTAMP"
 		}
 	}
+	return
 }
 
 // p_type_modifiers reads what follows a type's name in parentheses: the
@@ -2644,7 +2650,7 @@ parse_cast_target :: proc(p: ^Parser) -> (Column_Type, bool) {
 		kind, width, type_ok = .String, 8, true
 		p.cast_named = true
 	}
-	p_skip_type_words(p, upper)
+	if p_skip_type_words(p, upper) do width = TIMESTAMP_ZONED
 	target := Column_Type{kind = kind, width = width}
 	p_type_modifiers(p, &target, upper)
 	// `::TEXT[]` is a cast to an array, the same spelling a column uses.

@@ -698,7 +698,10 @@ eval_call_builtin :: proc(ctx: ^Eval_Ctx, call: Call_Expr, lowered: string, disp
 		if len(args) != 0 {
 			return {}, errf(.Invalid_Argument, "now() takes no arguments")
 		}
-		return value_timestamp(Timestamp(ctx.now_us)), ERROR_NONE
+		// PostgreSQL's now() is a timestamp with time zone.
+		now := value_timestamp(Timestamp(ctx.now_us))
+		if postgres_on() do now.scale = 1
+		return now, ERROR_NONE
 	case "has_role":
 		if len(args) != 1 {
 			return {}, errf(.Invalid_Argument, "has_role() takes one argument")

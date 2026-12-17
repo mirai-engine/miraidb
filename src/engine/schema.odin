@@ -90,6 +90,20 @@ type_float :: Column_Type{kind = .Float, width = 8}
 type_string :: Column_Type{kind = .String}
 type_bytes :: Column_Type{kind = .Bytes}
 type_timestamp :: Column_Type{kind = .Timestamp}
+
+// TIMESTAMP_ZONED is the width of a TIMESTAMP WITH TIME ZONE column. The
+// engine keeps every timestamp in UTC, so the zone changes no stored byte: an
+// offset in the input is applied on the way in (`10:00+02` is 08:00 UTC), and
+// PostgreSQL's wire shows the value with its zone, `+00`. A value cast to it
+// carries Value.scale = 1 for as long as it lives in a statement.
+TIMESTAMP_ZONED :: u8(1)
+
+// timestamp_zone marks a timestamp coerced to `t` as zoned or not.
+timestamp_zone :: proc(v: Value, t: Column_Type) -> Value {
+	out := v
+	out.scale = t.width == TIMESTAMP_ZONED ? 1 : 0
+	return out
+}
 type_uuid :: Column_Type{kind = .Uuid}
 type_duration :: Column_Type{kind = .Duration}
 type_identity :: Column_Type{kind = .Identity}
@@ -279,6 +293,8 @@ column_type_name :: proc(t: Column_Type) -> string {
 		return fmt.tprintf("NUMERIC(%d,%d)", t.width, t.scale)
 	case .String:
 		if t.length > 0 do return fmt.tprintf("VARCHAR(%d)", t.length)
+	case .Timestamp:
+		if t.width == TIMESTAMP_ZONED do return "TIMESTAMPTZ"
 	}
 	return type_kind_name(t.kind)
 }
@@ -799,7 +815,7 @@ type_parse_text :: proc(text: string) -> (Column_Type, bool) {
 			right_width = err_type.width,
 		}, true
 	}
-	// column_type_name's NUMERIC(p,s) and VARCHAR(n).
+	// column_type_name's NUMERIC(p,s), VARCHAR(n) and TIMESTAMPTZ.
 	if open := strings.index_byte(trimmed, '('); open > 0 && strings.has_suffix(trimmed, ")") {
 		kind, width, found := type_kind_from_name(strings.trim_space(trimmed[:open]))
 		if !found do return {}, false
@@ -821,6 +837,7 @@ type_parse_text :: proc(text: string) -> (Column_Type, bool) {
 		return t, true
 	}
 	if kind, width, found := type_kind_from_name(trimmed); found {
+		if kind == .Timestamp && strings.equal_fold(trimmed, "TIMESTAMPTZ") do width = TIMESTAMP_ZONED
 		return Column_Type{kind = kind, width = width}, true
 	}
 	return {}, false
@@ -1283,20 +1300,23 @@ value_coerce_strict :: proc(v: Value, t: Column_Type) -> (Value, Error) {
 	case .Timestamp:
 		#partial switch v.kind {
 		case .Timestamp:
-			return v, ERROR_NONE
+			return timestamp_zone(v, t), ERROR_NONE
 		case .Int:
-			return value_timestamp(Timestamp(v.i)), ERROR_NONE
+			return timestamp_zone(value_timestamp(Timestamp(v.i)), t), ERROR_NONE
 		case .Uint:
-			return value_timestamp(Timestamp(i64(v.u))), ERROR_NONE
+			return timestamp_zone(value_timestamp(Timestamp(i64(v.u))), t), ERROR_NONE
 		case .String:
 			// Accept an integer number of microseconds given as text.
 			if parsed, ok := value_parse_number(v.s); ok {
 				if i, int_ok := value_to_i64(parsed); int_ok {
-					return value_timestamp(Timestamp(i)), ERROR_NONE
+					return timestamp_zone(value_timestamp(Timestamp(i)), t), ERROR_NONE
 				}
 			}
 			// And a date and time as SQL writes them: `2020-01-02 03:04:05`.
-			if us, ok := pg_timestamp_parse(v.s); ok do return value_timestamp(Timestamp(us)), ERROR_NONE
+			// On a PostgreSQL connection a TIMESTAMP without a zone ignores
+			// the offset the text gives, as PostgreSQL does.
+			local := t.width != TIMESTAMP_ZONED && postgres_on()
+			if us, ok := pg_timestamp_parse(v.s, local); ok do return timestamp_zone(value_timestamp(Timestamp(us)), t), ERROR_NONE
 		}
 	case .Uuid:
 		#partial switch v.kind {

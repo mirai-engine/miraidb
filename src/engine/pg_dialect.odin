@@ -383,7 +383,9 @@ pg_digits :: proc(text: string, at: int) -> (value: i64, end: int, ok: bool) {
 // pg_timestamp_parse reads `YYYY-MM-DD[ |T]HH:MM[:SS[.ffffff]]`, as a
 // timestamp literal and a text cast to TIMESTAMP spell it, into microseconds
 // since the epoch. A trailing zone (`Z`, `+00`, `+02:00`) is applied.
-pg_timestamp_parse :: proc(input: string) -> (i64, bool) {
+// `local` reads a TIMESTAMP WITHOUT TIME ZONE as PostgreSQL does: an offset
+// in the text is read and ignored, so `10:00+02` is 10:00.
+pg_timestamp_parse :: proc(input: string, local := false) -> (i64, bool) {
 	text := strings.trim_space(input)
 	year, at, ok := pg_digits(text, 0)
 	if !ok || at >= len(text) || text[at] != '-' do return 0, false
@@ -433,7 +435,7 @@ pg_timestamp_parse :: proc(input: string) -> (i64, bool) {
 		minutes := i64(0)
 		if end < len(rest) && rest[end] == ':' do minutes, end, _ = pg_digits(rest, end + 1)
 		if end != len(rest) do return 0, false
-		us -= sign * (hours * 60 + minutes) * 60_000_000
+		if !local do us -= sign * (hours * 60 + minutes) * 60_000_000
 	}
 	return us, true
 }

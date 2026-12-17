@@ -292,7 +292,11 @@ pg_text_value :: proc(value: Value, alloc: mem.Allocator) -> string {
 	if value.kind == .Bool do return value.b ? "t" : "f"
 	// A timestamp and an interval print as PostgreSQL prints them; the engine
 	// holds microseconds.
-	if value.kind == .Timestamp do return pg_timestamp_text(value.i, alloc)
+	if value.kind == .Timestamp {
+		// With a zone, the session's, which is UTC.
+		if value.scale == 1 do return strings.concatenate({pg_timestamp_text(value.i, context.temp_allocator), "+00"}, alloc)
+		return pg_timestamp_text(value.i, alloc)
+	}
 	if value.kind == .Duration do return pg_interval_text(value.i, alloc)
 	// bytea's text form is hex after `\x`.
 	if value.kind == .Bytes {
@@ -1158,6 +1162,7 @@ pg_array_oid :: proc(element: u32) -> u32 {
 }
 
 pg_type_oid :: proc(v: Value) -> u32 {
+	if v.kind == .Timestamp && v.scale == 1 do return 1184
 	if v.kind == .Array {
 		// The array's own type: PostgreSQL numbers one per element type, and a
 		// driver reads the elements according to it. An empty array is text[].

@@ -468,6 +468,14 @@ value_compare :: proc(a, b: Value) -> (order: slice.Ordering, ok: bool) {
 	if value_is_numeric(a) && value_is_numeric(b) {
 		return numeric_compare_exact(a, b), true
 	}
+	// A timestamp against text that spells one compares as two timestamps, as
+	// PostgreSQL reads a quoted literal next to a timestamp column.
+	if a.kind == .Timestamp && b.kind == .String {
+		if us, parsed := pg_timestamp_parse(b.s); parsed do return slice.cmp(a.i, us), true
+	}
+	if a.kind == .String && b.kind == .Timestamp {
+		if us, parsed := pg_timestamp_parse(a.s); parsed do return slice.cmp(us, b.i), true
+	}
 	if a.kind != b.kind {
 		// Values of SQLite's storage classes compare across them in SQLite's
 		// order: numbers, then text, then blobs. Other kinds do not.

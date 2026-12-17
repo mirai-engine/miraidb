@@ -40,7 +40,7 @@ Rules for this file:
 | D4 | closed: each index of a table a commit wrote is patched where its entries sort, automatic indexes included (A4.3, 2026-12-09) | — | — |
 | D5 | paged tables: no leaf merge, one version per row | the rest of the page store (with D17) | L |
 | D8 | closed: every write path is walked by a fault (`src/tests/fault_walk_test.odin`), and the reopen holds exactly the commits that reported success | — | — |
-| D10 | timestamps have no zone, blobs are copied whole | `TIMESTAMPTZ`, streaming blobs (decimals done) | M |
+| D10 | blobs are copied whole | streaming blobs (decimals and `TIMESTAMPTZ` done) | M |
 | D11 | closed: triggers and policies follow their transaction; RAISE; a dropped table takes its triggers and policies | — | — |
 | D12 | a module is a process with a work budget | a deterministic sandbox | L |
 | D14 | one process owns one log | log shipping to followers | XL |
@@ -420,7 +420,8 @@ value, with PostgreSQL's rules for the scale of a sum, a product and a quotient,
 `NUMERIC(p, s)` rounding half away from zero, and a literal with a point being
 numeric on a PostgreSQL connection. The kind was added through the type registry
 (`src/engine/type_registry.odin`), and `#assert`s hold `Value` at 24 bytes.
-Timestamps are microseconds since the epoch without a zone. Blobs are
+`TIMESTAMPTZ` applies an offset on the way in and keeps the instant in UTC;
+PostgreSQL's wire prints it with `+00` (the session's zone is UTC). Blobs are
 still copied whole: streaming them needs values that are not all in memory
 (Fase 5, step 5.3).
 

@@ -17,7 +17,7 @@ import "core:strings"
 pg_result_declared_oids :: proc(host: ^Host, session: ^Pg_Session, sql: string, columns: []string, oids: []u32) {
 	candidate := false
 	for oid in oids {
-		if oid == 25 || oid == 20 || oid == 701 || oid == 1016 || oid == 1009 {
+		if oid == 25 || oid == 20 || oid == 701 || oid == 1016 || oid == 1009 || oid == 1114 {
 			candidate = true
 			break
 		}
@@ -130,6 +130,8 @@ pg_result_declared_oids :: proc(host: ^Host, session: ^Pg_Session, sql: string, 
 			if oids[i] == 25 do oids[i] = declared_oid
 		case 1700:
 			if oids[i] == 20 || oids[i] == 701 do oids[i] = 1700
+		case 1184:
+			if oids[i] == 1114 do oids[i] = 1184
 		}
 	}
 }
@@ -137,8 +139,18 @@ pg_result_declared_oids :: proc(host: ^Host, session: ^Pg_Session, sql: string, 
 // pg_rows_vectorize writes the int2vector and oidvector columns as PostgreSQL
 // prints them, numbers apart by a space, where the engine holds an array.
 pg_rows_vectorize :: proc(rows: [][]Value, oids: []u32) {
-	vector := false
-	for oid in oids do vector ||= oid == 22 || oid == 30
+	vector, zoned := false, false
+	for oid in oids {
+		vector ||= oid == 22 || oid == 30
+		zoned ||= oid == 1184
+	}
+	// A TIMESTAMP WITH TIME ZONE column's values print with their zone: the
+	// table keeps the instant, the column says it has a zone.
+	if zoned {
+		for row in rows {
+			for &value, i in row do if i < len(oids) && oids[i] == 1184 && value.kind == .Timestamp do value.scale = 1
+		}
+	}
 	if !vector do return
 	for row in rows {
 		for &value, i in row {

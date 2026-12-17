@@ -247,7 +247,7 @@ pg_kind_oid :: proc(t: Column_Type) -> u32 {
 	case .Bytes:
 		return 17
 	case .Timestamp:
-		return 1114
+		return t.width == TIMESTAMP_ZONED ? 1184 : 1114
 	case .Duration:
 		return 1186
 	case .Uuid:
@@ -1624,6 +1624,7 @@ pg_value_type :: proc(v: Value) -> string {
 	case .Bytes:
 		return "bytea"
 	case .Timestamp:
+		if v.scale == 1 do return "timestamp with time zone"
 		return "timestamp without time zone"
 	case .Duration:
 		return "interval"

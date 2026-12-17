@@ -143,3 +143,34 @@ test_type_registry_names_every_kind :: proc(t: ^testing.T) {
 	testing.expect_value(t, db.value_hash(db.value_decimal(15, 1)), db.value_hash(db.value_decimal(150, 2)))
 }
 
+// TIMESTAMP WITH TIME ZONE (D10): an offset in the input is applied, the value
+// is the instant in UTC, and PostgreSQL's wire shows it with its zone; a
+// TIMESTAMP without one reads the offset and ignores it, as PostgreSQL does.
+@(test)
+test_timestamptz_normalises_to_utc :: proc(t: ^testing.T) {
+	store, err := db.store_open("", {persistent = false})
+	if !testing.expectf(t, db.error_ok(err), "open: %s", err.message) do return
+	defer db.store_close(store)
+	store.default_session.postgres = true
+	run_done(t, store, "CREATE TABLE tz (a TIMESTAMPTZ, b TIMESTAMP WITH TIME ZONE, c TIMESTAMP, d TIMESTAMP WITHOUT TIME ZONE)")
+	run_done(t, store, "INSERT INTO tz VALUES ('2024-01-01 10:00:00+02', '2024-01-01 10:00:00-03:30', '2024-01-01 10:00:00+02', '2024-01-01 10:00:00')")
+	row := run_temp(t, store, "SELECT a, b, c, d FROM tz")
+	if !testing.expect_value(t, len(row.rows), 1) do return
+	texts := []string{"2024-01-01 08:00:00+00", "2024-01-01 13:30:00+00", "2024-01-01 10:00:00", "2024-01-01 10:00:00"}
+	oids := []u32{1184, 1184, 1114, 1114}
+	for value, i in row.rows[0] {
+		testing.expect_value(t, value.kind, db.Value_Kind.Timestamp)
+		testing.expect_value(t, db.pg_text_value(value, context.temp_allocator), texts[i])
+		testing.expect_value(t, db.pg_type_oid(value), oids[i])
+	}
+	expect_row(t, store, "SELECT pg_typeof(a), pg_typeof(c), pg_typeof(now()), a = '2024-01-01 08:00:00Z' FROM tz", {"timestamp with time zone", "timestamp without time zone", "timestamp with time zone", "true"})
+	expect_row(t, store, "SELECT format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 'tz'::regclass AND attname = 'b'", {"timestamp with time zone"})
+	// A column with no CREATE text of its own takes the zone from its type.
+	testing.expect_value(t, db.pg_kind_oid(db.Column_Type{kind = .Timestamp, width = db.TIMESTAMP_ZONED}), u32(1184))
+	testing.expect_value(t, db.pg_kind_oid(db.Column_Type{kind = .Timestamp}), u32(1114))
+	testing.expect_value(t, db.pg_kind_oid(db.Column_Type{kind = .Decimal, width = 10, scale = 2}), u32(1700))
+	zoned := scalar(t, store, "SELECT '2024-01-01 10:00:00+02'::timestamptz")
+	testing.expect_value(t, db.pg_text_value(zoned, context.temp_allocator), "2024-01-01 08:00:00+00")
+	plain := scalar(t, store, "SELECT '2024-01-01 10:00:00+02'::timestamp")
+	testing.expect_value(t, db.pg_text_value(plain, context.temp_allocator), "2024-01-01 10:00:00")
+}
