@@ -39,6 +39,12 @@ def version() -> str:
     return match.group(1)
 
 
+# The platforms a package is made for: Windows and Linux with glibc. macOS is
+# paused (decision of 2026-12-16) until the project is mature; its target names,
+# below, stay written and are refused until it comes back.
+PAUSED_TARGETS = ("darwin-",)
+
+
 def default_target() -> str:
     # The build directory decides: a Windows build produces .exe files, and the
     # packaging script may itself run under WSL or another host.
@@ -156,6 +162,9 @@ def main() -> int:
     parser.add_argument("--target", default=default_target())
     parser.add_argument("--check", action="store_true", help="verify the archive manifest")
     args = parser.parse_args()
+    if args.target.startswith(PAUSED_TARGETS):
+        print(f"package: {args.target} is paused (macOS comes back when the project is mature)")
+        return 1
     return build(args.target, args.check)
 
 
