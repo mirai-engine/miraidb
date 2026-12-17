@@ -1040,22 +1040,32 @@ parse_alter_table :: proc(p: ^Parser) -> Statement {
 	} else {
 		stmt.column.type = sqlite_affinity_type(strings.join(words[:], " ", context.temp_allocator))
 	}
-	if p_match_keyword(p, "not") {
-		p_expect_keyword(p, "null")
-		stmt.column.not_null = true
-	}
-	if p_match_keyword(p, "default") {
-		// A signed number is a literal too, as SQLite reads it: `DEFAULT -3`.
-		expr := parse_unary(p)
-		if value, is_literal := added_default_literal(expr); is_literal {
-			stmt.column.has_default = true
-			stmt.column.default_value = value
-			if stmt.column.not_null && value.kind == .Null {
-				p_fail(p, .Sql_Syntax, "a NOT NULL column cannot default to NULL")
+	// The constraints come in any order, as in SQLite: Django adds a nullable
+	// column as `char(32) NULL`, and writes the DEFAULT before or after NOT
+	// NULL. A constraint's name is read and kept nowhere, as SQLite keeps it
+	// only in the CREATE text.
+	for p.err.kind == .None {
+		if p_match_keyword(p, "constraint") {
+			_ = p_ident(p)
+		} else if p_match_keyword(p, "null") {
+		} else if p_match_keyword(p, "not") {
+			p_expect_keyword(p, "null")
+			stmt.column.not_null = true
+		} else if p_match_keyword(p, "default") {
+			// A signed number is a literal too, as SQLite reads it: `DEFAULT -3`.
+			expr := parse_unary(p)
+			if value, is_literal := added_default_literal(expr); is_literal {
+				stmt.column.has_default = true
+				stmt.column.default_value = value
+			} else {
+				p_fail(p, .Sql_Syntax, "the default of an added column must be a literal")
 			}
 		} else {
-			p_fail(p, .Sql_Syntax, "the default of an added column must be a literal")
+			break
 		}
+	}
+	if p.err.kind == .None && stmt.column.not_null && stmt.column.has_default && stmt.column.default_value.kind == .Null {
+		p_fail(p, .Sql_Syntax, "a NOT NULL column cannot default to NULL")
 	}
 	return stmt
 }

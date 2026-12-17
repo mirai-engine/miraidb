@@ -815,6 +815,25 @@ test_alter_runs_in_the_transaction_that_created_the_table :: proc(t: ^testing.T)
 	tools_expect(t, conn, "SELECT count(*) FROM sqlite_master WHERE name = 'u'", "0")
 }
 
+// ADD COLUMN reads its constraints in any order, as SQLite does: Django adds
+// a nullable column as `char(32) NULL` (a syntax error here) and writes the
+// DEFAULT before NOT NULL.
+@(test)
+test_add_column_reads_its_constraints_in_any_order :: proc(t: ^testing.T) {
+	store := tools_store(t)
+	defer db.store_close(store)
+	conn := db.embed_wrap(store)
+	defer db.embed_close(conn)
+	tools_ok(t, conn, "CREATE TABLE ac (id INTEGER PRIMARY KEY)")
+	tools_ok(t, conn, "INSERT INTO ac VALUES (1)")
+	tools_ok(t, conn, "ALTER TABLE ac ADD COLUMN \"code\" char(32) NULL")
+	tools_ok(t, conn, "ALTER TABLE ac ADD COLUMN d INTEGER DEFAULT 4 NOT NULL")
+	tools_ok(t, conn, "ALTER TABLE ac ADD COLUMN e TEXT CONSTRAINT named NULL DEFAULT 'z'")
+	tools_expect(t, conn, "SELECT group_concat(name || ':' || type || ':' || \"notnull\" || ':' || coalesce(dflt_value, '-'), ',') FROM pragma_table_info('ac')", "id:INTEGER:0:-,code:char(32):0:-,d:INTEGER:1:4,e:TEXT:0:'z'")
+	tools_expect(t, conn, "SELECT id, code IS NULL, d, e FROM ac", "1|1|4|z")
+	tools_fails(t, conn, "INSERT INTO ac (id, d) VALUES (2, NULL)", "NOT NULL constraint failed: ac.d")
+}
+
 // A DROP COLUMN in a transaction moved the columns of the table under its
 // unique indexes: the next INSERT built its key from the committed table's
 // old positions and read past the end of the row (a crash), and the keys of
