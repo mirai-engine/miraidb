@@ -815,7 +815,7 @@ rollback-journal mode, and the hard heap limit waits for D23.
 **Now.** The PostgreSQL front runs the wire protocol, SCRAM, `COPY`, cursors,
 `LISTEN`/`NOTIFY`, arrays, `MERGE`, `LATERAL` and `GROUPING SETS`, each with its
 test. `scripts/pg_gaps.py` measures how much of the rest answers over the wire
-(140 probes, each checked against PostgreSQL 18 with `--reference`): dialect **95 / 95**, catalog **28 / 28**, access **0 / 17**.
+(140 probes, each checked against PostgreSQL 18 with `--reference`): dialect **95 / 95**, catalog **28 / 28**, access **17 / 17**.
 The catalog is a projection of the engine's schemas (`src/engine/pg_catalog.odin`,
 Phase 3.2): `pg_class`, `pg_attribute`, `pg_type`, `pg_index`, `pg_constraint`,
 `pg_attrdef`, `pg_namespace`, the `pg_tables`/`pg_views`/`pg_indexes` views, the

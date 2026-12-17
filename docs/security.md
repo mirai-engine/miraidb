@@ -93,7 +93,13 @@ nothing changes) when it:
   never writes them itself;
 - sets a pragma that is the whole database's: `synchronous`,
   `history_retention` or `page_size`;
-- runs `GRANT`, `REVOKE`, `CREATE POLICY` or `DROP POLICY`;
+- runs `GRANT`, `REVOKE`, `CREATE`/`ALTER`/`DROP POLICY` or `ALTER TABLE ... ROW
+  LEVEL SECURITY` on a table it does not own (on its own table it may, as an
+  owner may in PostgreSQL), or any of `CREATE`/`ALTER`/`DROP ROLE`, a role's
+  membership, `GRANT ... ON ALL TABLES` over a table it does not own and `ALTER
+  DEFAULT PRIVILEGES`, which are the superuser's (src/engine/pg_access.odin);
+- runs `SET ROLE` to a role its identity does not hold (after `SET ROLE` a
+  session has that role's grants and nothing else, the host's too);
 - runs `SET identity`, which named any identity without a token.
 
 The host sets these up: the CLI or an embedded `store_open` on the directory

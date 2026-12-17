@@ -710,6 +710,8 @@ PG_RELATIONS := [][2]string {
 	{"information_schema.constraint_column_usage", "table_catalog:s table_schema:s table_name:s column_name:s constraint_catalog:s constraint_schema:s constraint_name:s"},
 	{"information_schema.referential_constraints", "constraint_catalog:s constraint_schema:s constraint_name:s unique_constraint_catalog:s unique_constraint_schema:s unique_constraint_name:s match_option:s update_rule:s delete_rule:s"},
 	{"information_schema.check_constraints", "constraint_catalog:s constraint_schema:s constraint_name:s check_clause:s"},
+	{"information_schema.role_table_grants", "grantor:s grantee:s table_catalog:s table_schema:s table_name:s privilege_type:s is_grantable:s with_hierarchy:s"},
+	{"pg_catalog.pg_policies", "schemaname:s tablename:s policyname:s permissive:s roles:s cmd:s qual:s with_check:s"},
 }
 
 // pg_relation_name maps a qualified name onto a catalog relation: the
@@ -1196,6 +1198,60 @@ pg_relation_rows :: proc(tx: ^Tx, name: string, alloc: mem.Allocator) -> (column
 			pg_i(&r, "seqmin", s.min_value)
 			pg_i(&r, "seqcache", 1)
 			pg_b(&r, "seqcycle", s.cycle)
+		}
+	case "information_schema.role_table_grants":
+		// The grants a role holds on a table, a privilege a row, as PostgreSQL
+		// lists them; `all` is each of the four.
+		if tx_table_probe(tx, GRANT_TABLE) != nil {
+			result, err := pg_quiet_execute(tx, "SELECT role, table_name, action FROM _grant ORDER BY table_name, role, action", nil)
+			if err.kind == .None {
+				for row in result.rows {
+					action := strings.to_upper(value_to_text(row[2]), context.temp_allocator)
+					privileges := action == "ALL" || action == "*" ? []string{"DELETE", "INSERT", "SELECT", "UPDATE"} : []string{action}
+					for privilege in privileges {
+						if strings.contains(privilege, "(") do continue
+						pg_row(&r)
+						pg_s(&r, "grantor", PG_ROLE_NAME)
+						pg_s(&r, "grantee", strings.clone(value_to_text(row[0]), context.temp_allocator))
+						pg_s(&r, "table_catalog", PG_DATABASE_NAME)
+						pg_s(&r, "table_schema", "public")
+						pg_s(&r, "table_name", strings.clone(value_to_text(row[1]), context.temp_allocator))
+						pg_s(&r, "privilege_type", privilege)
+						pg_s(&r, "is_grantable", "NO")
+						pg_s(&r, "with_hierarchy", "NO")
+					}
+				}
+				sql_result_destroy(&result)
+			} else {
+				error_free(&err)
+			}
+		}
+	case "pg_catalog.pg_policies":
+		if tx_table_probe(tx, POLICY_TABLE) != nil {
+			result, err := pg_quiet_execute(tx, "SELECT name, table_name, using_sql, check_sql FROM _policy ORDER BY name", nil)
+			if err.kind == .None {
+				for row in result.rows {
+					policy := strings.clone(value_to_text(row[0]), context.temp_allocator)
+					cmd, roles, qual, check := "ALL", "{public}", value_to_text(row[2]), value_to_text(row[3])
+					if kept, found := pg_object_row(tx, "policy", policy); found {
+						cmd = strings.to_upper(kept[1], context.temp_allocator)
+						if len(kept[0]) > 0 do roles = strings.concatenate({"{", kept[0], "}"}, context.temp_allocator)
+						qual, check = kept[3], kept[2]
+					}
+					pg_row(&r)
+					pg_s(&r, "schemaname", "public")
+					pg_s(&r, "tablename", strings.clone(value_to_text(row[1]), context.temp_allocator))
+					pg_s(&r, "policyname", policy)
+					pg_s(&r, "permissive", "PERMISSIVE")
+					pg_s(&r, "roles", roles)
+					pg_s(&r, "cmd", cmd)
+					if len(qual) > 0 do pg_s(&r, "qual", strings.clone(qual, context.temp_allocator))
+					if len(check) > 0 do pg_s(&r, "with_check", strings.clone(check, context.temp_allocator))
+				}
+				sql_result_destroy(&result)
+			} else {
+				error_free(&err)
+			}
 		}
 	case "pg_catalog.pg_description":
 		for c in pg_comments(tx) {
@@ -1803,7 +1859,10 @@ pg_call :: proc(ctx: ^Eval_Ctx, name: string, args: []Value) -> (value: Value, h
 		}
 		if args[1].kind == .Null do return value_null(), true, ERROR_NONE
 		return value_string(strings.clone(text_of(args[1]))), true, ERROR_NONE
-	case "has_table_privilege", "has_schema_privilege", "has_database_privilege", "has_column_privilege", "has_any_column_privilege", "has_sequence_privilege", "has_function_privilege":
+	case "has_table_privilege", "pg_has_role", "pg_policy_exempt", "pg_role_in":
+		if answer, answered, access_err := pg_access_call(ctx, name, args); answered do return answer, true, access_err
+		return value_bool(true), true, ERROR_NONE
+	case "has_schema_privilege", "has_database_privilege", "has_column_privilege", "has_any_column_privilege", "has_sequence_privilege", "has_function_privilege":
 		// One role holds every privilege until roles land (Phase 3.4).
 		if len(args) < 2 || len(args) > 4 do return {}, true, errf(.Invalid_Argument, "%s() takes an object and a privilege", name)
 		return value_bool(true), true, ERROR_NONE

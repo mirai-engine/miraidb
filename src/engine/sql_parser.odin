@@ -286,10 +286,29 @@ parse_statement :: proc(p: ^Parser) -> Statement {
 	}
 	if p_is_keyword(p, "set") {
 		p_advance(p)
+		// SET [SESSION] ROLE name | NONE: PostgreSQL's current role.
+		if p_is_keyword(p, "role") || p_is_keyword(p, "session") {
+			lexer, saved := p_mark(p)
+			p_match_keyword(p, "session")
+			if p_match_keyword(p, "role") {
+				def := new(Pg_Object_Def, p.alloc)
+				def.kind = .Set_Role
+				def.op = "set"
+				def.name = strings.to_lower(p_ident_or_keyword(p), p.alloc)
+				return Pg_Utility_Stmt{kind = .Pg_Object, object = def}
+			}
+			p_reset(p, lexer, saved)
+		}
 		return parse_set(p)
 	}
 	if p_is_keyword(p, "reset") {
 		p_advance(p)
+		if p_match_keyword(p, "role") {
+			def := new(Pg_Object_Def, p.alloc)
+			def.kind = .Set_Role
+			def.op = "reset"
+			return Pg_Utility_Stmt{kind = .Pg_Object, object = def}
+		}
 		stmt: Set_Stmt
 		if p_match_keyword(p, "all") {
 			stmt.all = true
@@ -985,9 +1004,46 @@ group_sets_multiply :: proc(
 parse_alter_table :: proc(p: ^Parser) -> Statement {
 	p_expect_keyword(p, "alter")
 	if p_match_keyword(p, "sequence") do return parse_sequence(p, .Alter_Sequence)
+	if p_is_keyword(p, "role") || p_is_keyword(p, "user") {
+		p_advance(p)
+		return parse_pg_role(p, "alter")
+	}
+	if p_match_keyword(p, "policy") do return parse_pg_policy(p, "alter")
+	// ALTER DEFAULT PRIVILEGES [FOR ROLE r] [IN SCHEMA s] GRANT ... ON TABLES TO r.
+	if p_match_keyword(p, "default") {
+		p_expect_keyword(p, "privileges")
+		for p_match_keyword(p, "for") || p_match_keyword(p, "in") {
+			p_advance(p)
+			_ = p_ident(p)
+		}
+		revoke := p_is_keyword(p, "revoke")
+		if !revoke && !p_is_keyword(p, "grant") {
+			p_fail(p, .Sql_Syntax, "ALTER DEFAULT PRIVILEGES expects GRANT or REVOKE")
+			return nil
+		}
+		stmt := parse_grant(p, revoke)
+		if utility, is_utility := stmt.(Pg_Utility_Stmt); is_utility && utility.object != nil do utility.object.defaults = true
+		return stmt
+	}
 	p_expect_keyword(p, "table")
 	stmt: Alter_Table_Stmt
 	stmt.table = p_ident(p)
+	// ENABLE | DISABLE | FORCE | NO FORCE ROW LEVEL SECURITY.
+	if p_is_keyword(p, "enable") || p_is_keyword(p, "disable") || p_is_keyword(p, "force") || p_is_keyword(p, "no") {
+		def := new(Pg_Object_Def, p.alloc)
+		def.kind = .Row_Security
+		def.table = stmt.table
+		def.op = strings.to_lower(p.current.text, p.alloc)
+		p_advance(p)
+		if def.op == "no" {
+			p_expect_keyword(p, "force")
+			def.op = "no force"
+		}
+		p_expect_keyword(p, "row")
+		p_expect_keyword(p, "level")
+		p_expect_keyword(p, "security")
+		return Pg_Utility_Stmt{kind = .Pg_Object, object = def}
+	}
 	if p_match_keyword(p, "rename") {
 		if p_match_keyword(p, "column") {
 			stmt.rename_column = p_ident(p)
@@ -2415,7 +2471,11 @@ parse_create :: proc(p: ^Parser) -> Statement {
 			p_fail(p, .Sql_Syntax, "CREATE UNIQUE POLICY is not a statement")
 			return nil
 		}
-		return parse_create_policy(p)
+		return parse_pg_policy(p, "create")
+	}
+	if p_is_keyword(p, "role") || p_is_keyword(p, "user") {
+		p_advance(p)
+		return parse_pg_role(p, "create")
 	}
 	if p_match_keyword(p, "sequence") {
 		if or_replace || event || unique {
@@ -2434,6 +2494,15 @@ parse_create :: proc(p: ^Parser) -> Statement {
 //	GRANT action ON table TO role
 parse_grant :: proc(p: ^Parser, revoke: bool) -> Statement {
 	p_advance(p)
+	// The engine's own shape, `GRANT role TO 'identity'`, names an identity
+	// in quotes; every other GRANT and REVOKE is PostgreSQL's (pg_access.odin).
+	{
+		lexer, saved := p_mark(p)
+		_ = p_ident_or_keyword(p)
+		identity_form := (p_match_keyword(p, "to") || p_match_keyword(p, "from")) && p.current.kind == .String
+		p_reset(p, lexer, saved)
+		if !identity_form do return parse_pg_grant(p, revoke)
+	}
 	stmt: Grant_Stmt
 	stmt.revoke = revoke
 	first := p_ident(p)
@@ -2717,6 +2786,170 @@ p_skip_type_words :: proc(p: ^Parser, upper: string) -> (zoned: bool) {
 	return
 }
 
+// p_name_list reads `a, b, c`.
+@(private)
+p_name_list :: proc(p: ^Parser) -> []string {
+	names := make([dynamic]string, 0, 2, p.alloc)
+	for {
+		append(&names, strings.to_lower(p_ident_or_keyword(p), p.alloc))
+		if !p_match_punct(p, ",") do break
+	}
+	return names[:]
+}
+
+// parse_pg_role reads CREATE, ALTER or DROP ROLE (or USER) and a role's
+// attributes: LOGIN, NOLOGIN, SUPERUSER, PASSWORD '...' and the rest.
+@(private)
+parse_pg_role :: proc(p: ^Parser, op: string) -> Statement {
+	def := new(Pg_Object_Def, p.alloc)
+	def.kind = .Role
+	def.op = op
+	if op == "drop" && p_match_keyword(p, "if") {
+		p_expect_keyword(p, "exists")
+		def.if_not_exists = true
+	}
+	if op == "drop" {
+		def.roles = p_name_list(p)
+		return Pg_Utility_Stmt{kind = .Pg_Object, object = def}
+	}
+	def.name = strings.to_lower(p_ident(p), p.alloc)
+	p_match_keyword(p, "with")
+	attrs := make([dynamic]string, 0, 2, p.alloc)
+	for p.err.kind == .None && p.current.kind != .EOF && !p_is_punct(p, ";") {
+		word := strings.to_lower(p_ident_or_keyword(p), p.alloc)
+		switch word {
+		case "password":
+			// Read and kept nowhere: logging in as a role is not the wire's yet.
+			if p.current.kind == .String || p_is_keyword(p, "null") do p_advance(p)
+		case "connection":
+			p_expect_keyword(p, "limit")
+			p_advance(p)
+		case "valid":
+			p_expect_keyword(p, "until")
+			p_advance(p)
+		case "in", "role", "admin", "user":
+			// IN ROLE r, ROLE r, ADMIN r: memberships, kept as attributes.
+			if word == "in" do p_expect_keyword(p, "role")
+			for name in p_name_list(p) do append(&attrs, strings.concatenate({word == "in" ? "member of " : "has member ", name}, p.alloc))
+		case:
+			append(&attrs, word)
+		}
+	}
+	def.attrs = attrs[:]
+	return Pg_Utility_Stmt{kind = .Pg_Object, object = def}
+}
+
+// p_paren_text reads `( expression )` and answers the expression's text.
+@(private)
+p_paren_text :: proc(p: ^Parser) -> string {
+	p_expect_punct(p, "(")
+	start := token_offset(p.query.source, p.current.line, p.current.column)
+	parse_expression(p)
+	end := token_offset(p.query.source, p.current.line, p.current.column)
+	p_expect_punct(p, ")")
+	if start < 0 || end < start do return ""
+	return strings.trim_space(p.query.source[start:end])
+}
+
+// parse_pg_policy reads CREATE or ALTER POLICY in PostgreSQL's shape: ON t
+// [AS PERMISSIVE] [FOR cmd] [TO roles] [USING (e)] [WITH CHECK (e)]. The
+// engine's own `CHECK (e)` is read too.
+@(private)
+parse_pg_policy :: proc(p: ^Parser, op: string) -> Statement {
+	def := new(Pg_Object_Def, p.alloc)
+	def.kind = .Policy
+	def.op = op
+	def.name = p_ident(p)
+	p_expect_keyword(p, "on")
+	def.table = p_ident(p)
+	def.cmd = "all"
+	for p.err.kind == .None {
+		switch {
+		case p_match_keyword(p, "as"):
+			if !p_match_keyword(p, "permissive") do p_expect_keyword(p, "restrictive")
+		case p_match_keyword(p, "for"):
+			def.cmd = strings.to_lower(p_ident_or_keyword(p), p.alloc)
+		case p_match_keyword(p, "to"):
+			def.roles = p_name_list(p)
+		case p_match_keyword(p, "using"):
+			def.using_sql = p_paren_text(p)
+		case p_match_keyword(p, "with"):
+			p_expect_keyword(p, "check")
+			def.check_sql = p_paren_text(p)
+		case p_match_keyword(p, "check"):
+			def.check_sql = p_paren_text(p)
+		case:
+			return Pg_Utility_Stmt{kind = .Pg_Object, object = def}
+		}
+	}
+	return Pg_Utility_Stmt{kind = .Pg_Object, object = def}
+}
+
+// parse_pg_grant reads GRANT and REVOKE as PostgreSQL writes them: privileges
+// (a column list after one makes it a column privilege) ON [TABLE] t, ... or
+// ON ALL TABLES IN SCHEMA s, TO or FROM roles; or roles TO roles, membership.
+// WITH GRANT OPTION, GRANTED BY, CASCADE and RESTRICT are read.
+@(private)
+parse_pg_grant :: proc(p: ^Parser, revoke: bool) -> Statement {
+	def := new(Pg_Object_Def, p.alloc)
+	def.kind = .Grant
+	def.op = revoke ? "revoke" : "grant"
+	if revoke && p_match_keyword(p, "grant") {
+		p_expect_keyword(p, "option")
+		p_expect_keyword(p, "for")
+	}
+	privileges := make([dynamic]string, 0, 2, p.alloc)
+	for p.err.kind == .None {
+		word := strings.to_lower(p_ident_or_keyword(p), p.alloc)
+		if word == "all" do p_match_keyword(p, "privileges")
+		if p_is_punct(p, "(") {
+			// A column privilege: SELECT (a, b). It grants no table right.
+			p_advance(p)
+			columns := p_name_list(p)
+			p_expect_punct(p, ")")
+			word = strings.concatenate({word, "(", strings.join(columns, ",", p.alloc), ")"}, p.alloc)
+		}
+		append(&privileges, word)
+		if !p_match_punct(p, ",") do break
+	}
+	def.privileges = privileges[:]
+	if p_match_keyword(p, "on") {
+		if p_match_keyword(p, "all") {
+			p_expect_keyword(p, "tables")
+			p_expect_keyword(p, "in")
+			p_expect_keyword(p, "schema")
+			_ = p_name_list(p)
+			def.all_tables = true
+		} else if p_match_keyword(p, "tables") {
+			// ALTER DEFAULT PRIVILEGES ... ON TABLES.
+			def.all_tables = true
+		} else {
+			p_match_keyword(p, "table")
+			def.targets = p_name_list(p)
+		}
+	}
+	if revoke {
+		p_expect_keyword(p, "from")
+	} else {
+		p_expect_keyword(p, "to")
+	}
+	def.roles = p_name_list(p)
+	for p.err.kind == .None && p.current.kind != .EOF && !p_is_punct(p, ";") {
+		switch {
+		case p_match_keyword(p, "with"):
+			if !p_match_keyword(p, "grant") do p_match_keyword(p, "admin")
+			p_expect_keyword(p, "option")
+		case p_match_keyword(p, "granted"):
+			p_expect_keyword(p, "by")
+			_ = p_ident(p)
+		case p_match_keyword(p, "cascade"), p_match_keyword(p, "restrict"):
+		case:
+			p_fail(p, .Sql_Syntax, "unexpected %q after GRANT", p.current.text)
+		}
+	}
+	return Pg_Utility_Stmt{kind = .Pg_Object, object = def}
+}
+
 // parse_pg_object reads CREATE SCHEMA, CREATE DOMAIN and CREATE FUNCTION (or
 // PROCEDURE), whose objects pg_routines.odin keeps.
 @(private)
@@ -2817,7 +3050,7 @@ parse_pg_object :: proc(p: ^Parser, or_replace: bool) -> Statement {
 			}
 		}
 		if len(stmt.language) == 0 do stmt.language = "sql"
-	case .Do:
+	case .Do, .Role, .Grant, .Policy, .Row_Security, .Set_Role:
 	}
 	return Pg_Utility_Stmt{kind = .Pg_Object, object = stmt}
 }
@@ -3574,7 +3807,22 @@ parse_drop :: proc(p: ^Parser) -> Statement {
 			stmt.if_exists = true
 		}
 		stmt.name = p_ident(p)
+		// PostgreSQL's `DROP POLICY name ON table`: a policy's name is its
+		// table's, and the engine's are one namespace, so the table is checked.
+		if p_match_keyword(p, "on") {
+			def := new(Pg_Object_Def, p.alloc)
+			def.kind = .Policy
+			def.op = "drop"
+			def.name = stmt.name
+			def.table = p_ident(p)
+			def.if_not_exists = stmt.if_exists
+			return Pg_Utility_Stmt{kind = .Pg_Object, object = def}
+		}
 		return stmt
+	}
+	if p_is_keyword(p, "role") || p_is_keyword(p, "user") {
+		p_advance(p)
+		return parse_pg_role(p, "drop")
 	}
 	if p_is_keyword(p, "sequence") || p_is_keyword(p, "type") {
 		stmt := Pg_Utility_Stmt{kind = p_is_keyword(p, "type") ? .Drop_Type : .Drop_Sequence}

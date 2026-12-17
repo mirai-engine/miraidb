@@ -692,6 +692,14 @@ Pg_Object_Kind :: enum u8 {
 	Domain,
 	Function,
 	Do,
+	// PostgreSQL's access statements (pg_access.odin): CREATE/ALTER/DROP ROLE,
+	// GRANT and REVOKE in PostgreSQL's shapes, CREATE/ALTER/DROP POLICY, ALTER
+	// TABLE ... ROW LEVEL SECURITY, SET ROLE and RESET ROLE.
+	Role,
+	Grant,
+	Policy,
+	Row_Security,
+	Set_Role,
 }
 
 Pg_Object_Def :: struct {
@@ -710,6 +718,22 @@ Pg_Object_Def :: struct {
 	returns:       string,
 	language:      string,
 	body:          string,
+	// The access statements: `op` (create, alter, drop; grant, revoke; enable,
+	// disable, force, no force; set, reset), the table a policy or GRANT is on
+	// (`targets` for several, `all_tables` for ALL TABLES IN SCHEMA), the roles
+	// it names, the privileges, a policy's command and USING (`check_sql` is
+	// its WITH CHECK), a role's attributes and whether the grant is ALTER
+	// DEFAULT PRIVILEGES'.
+	op:            string,
+	table:         string,
+	targets:       []string,
+	all_tables:    bool,
+	roles:         []string,
+	privileges:    []string,
+	cmd:           string,
+	using_sql:     string,
+	attrs:         []string,
+	defaults:      bool,
 }
 
 Create_Table_Stmt :: struct {
@@ -1271,6 +1295,16 @@ statement_name :: proc(statement: Statement) -> string {
 				return "CREATE FUNCTION"
 			case .Do:
 				return "DO"
+			case .Role:
+				return s.object.op == "create" ? "CREATE ROLE" : (s.object.op == "drop" ? "DROP ROLE" : "ALTER ROLE")
+			case .Grant:
+				return s.object.op == "revoke" ? "REVOKE" : "GRANT"
+			case .Policy:
+				return s.object.op == "create" ? "CREATE POLICY" : (s.object.op == "drop" ? "DROP POLICY" : "ALTER POLICY")
+			case .Row_Security:
+				return "ALTER TABLE"
+			case .Set_Role:
+				return s.object.op == "reset" ? "RESET" : "SET"
 			}
 		case .Create_Sequence:
 			return "CREATE SEQUENCE"

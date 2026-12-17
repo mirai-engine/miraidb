@@ -390,7 +390,10 @@ def measure_engine(probes: list[Probe], server: str, cli: str) -> list[tuple[Pro
     if created.returncode != 0:
         raise SystemExit(f"pg_gaps: cannot create the database: {created.stderr.strip()}")
     port = free_port()
-    process = subprocess.Popen([server, database, f"--port={port}", "--any"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    # --allow-host: the probes run as the reference's do, as a superuser, who
+    # may create roles and policies (DE-107); a client the server does not
+    # trust is refused them, which src/tests/pg_access_test.odin checks.
+    process = subprocess.Popen([server, database, f"--port={port}", "--any", "--allow-host"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         wait_for_port(port)
         return [(probe, *run_probe(port, "probe", "miraidb", probe)) for probe in probes]

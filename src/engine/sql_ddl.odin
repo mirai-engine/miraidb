@@ -538,6 +538,10 @@ sql_exec_create_table :: proc(tx: ^Tx, stmt: Create_Table_Stmt, params: []Value)
 	for s in serial_sequences {
 		if sequence_err := pg_sequence_create(tx, s); sequence_err.kind != .None do return {}, sequence_err
 	}
+	// What ALTER DEFAULT PRIVILEGES gives every new table (pg_access.odin).
+	if !schema.ephemeral {
+		if grant_err := pg_default_grants_apply(tx, stmt.name); grant_err.kind != .None do return {}, grant_err
+	}
 	return Sql_Result{kind = .Ack}, ERROR_NONE
 }
 

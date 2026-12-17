@@ -691,6 +691,10 @@ eval_call_builtin :: proc(ctx: ^Eval_Ctx, call: Call_Expr, lowered: string, disp
 		// The role name. An identity is not a role, so this is the one name a
 		// session has; `current_identity()` is the caller the policies see.
 		if len(args) != 0 do return {}, errf(.Invalid_Argument, "%s takes no arguments", lowered)
+		// current_user is the role SET ROLE took; session_user stays.
+		if lowered != "session_user" && ctx.tx != nil {
+			if role := pg_current_role(tx_session(ctx.tx)); len(role) > 0 do return value_string(strings.clone(role)), ERROR_NONE
+		}
 		return value_string("miraidb"), ERROR_NONE
 	case "pg_backend_pid":
 		return value_int(0), ERROR_NONE

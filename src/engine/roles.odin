@@ -283,6 +283,12 @@ permission_allows :: proc(tx: ^Tx, table_name, action: string) -> (bool, Error) 
 permission_allows_as :: proc(tx: ^Tx, table_name, action: string, untrusted: bool) -> (bool, Error) {
 	if tx == nil do return true, ERROR_NONE
 	if len(table_name) == 0 || engine_table(table_name) do return true, ERROR_NONE
+	// After SET ROLE the role's grants decide, the host's too, as in
+	// PostgreSQL: a role holds what was granted to it and nothing else.
+	if role := pg_current_role(tx_session(tx)); len(role) > 0 do return pg_role_allows(tx, role, table_name, action), ERROR_NONE
+	// A PostgreSQL connection the server trusts is its superuser, who may do
+	// everything (DE-107); the host's own writes keep asking the grants.
+	if !untrusted && tx_session(tx).postgres do return true, ERROR_NONE
 	if !grants_active(tx) do return true, ERROR_NONE
 	// The host reads everything, as PostgreSQL's superuser does; its writes
 	// keep asking the grants, as they always have.

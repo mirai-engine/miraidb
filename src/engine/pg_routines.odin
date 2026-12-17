@@ -65,6 +65,10 @@ pg_object_row :: proc(tx: ^Tx, kind, name: string) -> (row: [4]string, found: bo
 
 sql_exec_pg_object :: proc(tx: ^Tx, stmt: ^Pg_Object_Def) -> (Sql_Result, Error) {
 	ack := Sql_Result{kind = .Ack, commit_seq = tx.store.commit_seq}
+	#partial switch stmt.kind {
+	case .Role, .Grant, .Policy, .Row_Security, .Set_Role:
+		return sql_exec_pg_access(tx, stmt)
+	}
 	if stmt.kind == .Do {
 		if stmt.language != "plpgsql" do return {}, errf(.Sql_Unsupported, "language \"%s\" does not exist", stmt.language)
 		return ack, pg_plpgsql_run(tx, stmt.body, nil)
@@ -87,7 +91,7 @@ sql_exec_pg_object :: proc(tx: ^Tx, stmt: ^Pg_Object_Def) -> (Sql_Result, Error)
 			if parse_err.kind != .None do return {}, parse_err
 			query_destroy(&check_query)
 		}
-	case .Do:
+	case .Do, .Role, .Grant, .Policy, .Row_Security, .Set_Role:
 	}
 	name := strings.to_lower(stmt.name, context.temp_allocator)
 	if _, exists := pg_object_row(tx, kind, name); exists {
