@@ -147,14 +147,15 @@ the gaps are named rather than left to be discovered.
 ### Tooling
 
 - `python3 scripts/ci.py` runs every gate in one command and reports each one;
-  it is what "green" means. 60 gates (`--list` prints them): the suite (also under
+  it is what "green" means. 61 gates (`--list` prints them): the suite (also under
   AddressSanitizer), the corpus, the fuzzers (SQL, damaged native files,
   damaged PostgreSQL streams), the smokes, CPython's own sqlite3 tests on the
   facade, psycopg and SQLAlchemy against the server, SQLAlchemy, Alembic and
   Django on the facade against SQLite, rusqlite, Go's go-sqlite3,
-  Microsoft.Data.Sqlite and Entity Framework Core on the facade against SQLite,
-  the SQLite face against
-  SQLite statement by statement, the measurements, the SQLite surface count,
+  Microsoft.Data.Sqlite, Entity Framework Core, better-sqlite3, Drizzle and
+  Prisma on the facade against SQLite, the SQLite face against SQLite
+  statement by statement and every scalar function with arguments of every
+  storage class, the measurements, the SQLite surface count,
   the heap sanitizer and the document check.
 - `miraidb` has 18 commands: `create`, `sql`, `sqlite`, `import-sqlite`,
   `export-sqlite`, `repl`, `inspect`, `describe`, `bench`, `bench-read`,

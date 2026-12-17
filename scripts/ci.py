@@ -200,6 +200,9 @@ def build_gates(args: argparse.Namespace) -> list[Gate]:
             # The statements AUDIT-14 found answering wrong on the SQLite face,
             # through the facade and through SQLite: the same answers.
             gates.append(Gate("SQLite face vs SQLite", [args.windows_python, "scripts/sqlite_face.py"]))
+            # Every scalar function of SQLite with arguments of every storage
+            # class, through the facade and through SQLite (DE-81).
+            gates.append(Gate("SQLite's argument conversions", [args.windows_python, "scripts/sqlite_conversions.py"]))
             # An ORM on the facade (DE-96): SQLAlchemy's schema, objects and
             # statements, through the facade and through SQLite, the same
             # answers. An installed package: skipped, and said, where missing.
