@@ -52,14 +52,7 @@ VOLATILE = {
 }
 
 # Answered another way on purpose, each with its reason.
-SKIP: dict[str, str] = {
-    name: "the JSON functions' own rules (bad paths, malformed documents, one-argument forms, a blob that is not JSONB): DE-118"
-    for name in (
-        "json", "jsonb", "json_valid", "json_type", "json_extract", "jsonb_extract", "json_remove", "jsonb_remove",
-        "json_insert", "jsonb_insert", "json_replace", "jsonb_replace", "json_set", "jsonb_set", "json_patch",
-        "jsonb_patch", "json_array_length", "json_pretty", "json_array_insert", "jsonb_array_insert",
-    )
-}
+SKIP: dict[str, str] = {}
 
 
 def bind(lib) -> None:
@@ -129,6 +122,14 @@ def same_real(theirs, ours) -> bool:
     return abs(a - b) <= 4 * math.ulp(max(abs(a), abs(b)))
 
 
+def same_jsonb(lib, db, theirs, ours) -> bool:
+    """Two JSONB blobs that hold the same JSON: SQLite's edits keep a wider
+    header where it wrote one (jsonb_patch), and the bytes differ."""
+    if theirs[:2] != ("row", "blob") or ours[:2] != ("row", "blob"):
+        return False
+    return answer(lib, db, f"SELECT json(x'{theirs[2]}')") == answer(lib, db, f"SELECT json(x'{ours[2]}')")
+
+
 def functions(lib, db) -> list[tuple[str, int]]:
     """SQLite's built-in scalar functions with their argument counts."""
     stmt = c_void_p()
@@ -173,7 +174,7 @@ def main() -> int:
             total += 1
             theirs = answer(reference, ref_db, sql)
             ours = answer(facade, face_db, sql)
-            if theirs != ours and not same_real(theirs, ours):
+            if theirs != ours and not same_real(theirs, ours) and not same_jsonb(reference, ref_db, theirs, ours):
                 differences.append((sql, theirs, ours))
                 per_function[name] = per_function.get(name, 0) + 1
     reference.sqlite3_close(ref_db)

@@ -56,7 +56,7 @@ sqlite_arg_rule :: proc(name: string) -> Sqlite_Arg_Rule {
 		return .Instr
 	case "json", "jsonb", "json_valid", "json_type", "json_extract", "jsonb_extract", "json_remove", "jsonb_remove", "json_insert", "jsonb_insert", "json_replace", "jsonb_replace", "json_set", "jsonb_set", "json_patch", "jsonb_patch", "json_array_length", "json_pretty", "json_array_insert", "jsonb_array_insert", "json_error_position":
 		return .Json
-	case "json_array", "jsonb_array", "json_object", "jsonb_object":
+	case "json_array", "jsonb_array", "json_object", "jsonb_object", "json_quote":
 		return .Json_Build
 	}
 	return .None
@@ -134,6 +134,35 @@ sqlite_args_convert :: proc(name: string, args: []Value) -> (answer: Value, answ
 		if len(args) > 0 {
 			if args[0].kind == .Null && name == "json_error_position" do return value_null(), true, ERROR_NONE
 			sqlite_arg_number_text(&args[0])
+			// json_patch's patch is a document too.
+			if len(args) > 1 && (name == "json_patch" || name == "jsonb_patch") do sqlite_arg_number_text(&args[1])
+		}
+		if len(args) == 0 || args[0].kind == .Null do break
+		// The paths, in order: NULL answers NULL, and a path is its text,
+		// which has to start with `$` (DE-118).
+		step := 0
+		switch name {
+		case "json_extract", "jsonb_extract", "json_type", "json_array_length", "json_remove", "jsonb_remove":
+			step = 1
+		case "json_set", "jsonb_set", "json_insert", "jsonb_insert", "json_replace", "jsonb_replace", "json_array_insert", "jsonb_array_insert":
+			step = 2
+		}
+		if step == 0 do break
+		for i := 1; i < len(args); i += step {
+			// The setters skip a pair whose path is NULL.
+			if args[i].kind == .Null && step == 2 do continue
+			if args[i].kind == .Null {
+				// The document is read before the path: a malformed one is
+				// an error even beside a NULL path.
+				if args[0].kind == .String {
+					doc, ok := json_parse(args[0].s, context.temp_allocator)
+					if !ok do return {}, true, errf(.Invalid_Argument, "malformed JSON")
+					json_destroy(doc, context.temp_allocator)
+				}
+				return value_null(), true, ERROR_NONE
+			}
+			if args[i].kind != .String do args[i] = value_string(sqlite_arg_text_of(args[i]))
+			if !json_path_valid(args[i].s) do return {}, true, errf(.Invalid_Argument, "bad JSON path: '%s'", args[i].s)
 		}
 	case .Json_Build:
 		for arg in args {
@@ -147,6 +176,14 @@ sqlite_args_convert :: proc(name: string, args: []Value) -> (answer: Value, answ
 @(private)
 sqlite_arg_text :: proc(v: Value) -> string {
 	return v.kind == .Bytes ? string(v.bytes) : v.s
+}
+
+// sqlite_arg_text_of is sqlite3_value_text of any value.
+@(private)
+sqlite_arg_text_of :: proc(v: Value) -> string {
+	if v.kind == .Bytes do return strings.clone(string(v.bytes))
+	if v.kind == .String do return v.s
+	return sqlite_value_text(v, context.allocator)
 }
 
 // sqlite_arg_int64 reads an argument as sqlite3_value_int64 does: a real

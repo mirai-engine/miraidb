@@ -104,3 +104,44 @@ test_functions_read_their_arguments_as_sqlite_does :: proc(t: ^testing.T) {
 		testing.expectf(t, got == c[1], "%s: want %s, got %s", c[0], c[1], got)
 	}
 }
+
+@(test)
+test_json_functions_follow_sqlites_rules :: proc(t: ^testing.T) {
+	// The JSON functions' own rules, as SQLite 3.54.1 has them (DE-118): a path
+	// is text that starts with `$`, a malformed document is an error, a NULL
+	// path is NULL for a reader and skipped by a setter, a blob that is no
+	// JSONB is the JSON text its bytes spell.
+	conn, open_err := db.embed_open(":memory:")
+	if !testing.expectf(t, db.error_ok(open_err), "open: %s", open_err.message) do return
+	defer db.embed_close(conn)
+	conn.store.sqlite_names = true
+	conn.store.sqlite_rules = true
+	cases := [][2]string {
+		{"SELECT json_extract('{\"a\":1}', 'a')", "error"},
+		{"SELECT json_remove('[1,2]', 0)", "error"},
+		{"SELECT json_set('[1]', 2.5, 0)", "error"},
+		{"SELECT json_extract('[1]', NULL)", "null"},
+		{"SELECT json_extract('x', NULL)", "error"},
+		{"SELECT json_type('x')", "error"},
+		{"SELECT json_array_length('x')", "error"},
+		{"SELECT json_extract('[1]')", "null"},
+		{"SELECT jsonb_extract('[1]')", "null"},
+		{"SELECT json_remove('[1, 2]')", "text [1,2]"},
+		{"SELECT json_insert('[1]', NULL, 5, '$[#]', 2)", "text [1,2]"},
+		{"SELECT json_insert(NULL, '$')", "error"},
+		{"SELECT json_patch('x', NULL)", "error"},
+		{"SELECT json_patch(1, 2)", "text 2"},
+		{"SELECT json(x'5b315d')", "text [1]"},
+		{"SELECT json_quote(x'01')", "error"},
+		{"SELECT json_valid(x'5b315d')", "integer 1"},
+		{"SELECT json_valid('[1]', 4)", "integer 0"},
+		{"SELECT json_valid('[1]', '2')", "integer 1"},
+		{"SELECT json_valid(NULL, 0)", "error"},
+		{"SELECT json_valid(NULL, 1)", "null"},
+		{"SELECT json_valid(jsonb('[1]'), 8)", "integer 1"},
+	}
+	for c in cases {
+		got := conv_answer(t, conn, c[0])
+		testing.expectf(t, got == c[1], "%s: want %s, got %s", c[0], c[1], got)
+	}
+}

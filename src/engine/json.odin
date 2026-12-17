@@ -699,16 +699,54 @@ json_call :: proc(name: string, given: []Value) -> (Value, bool, Error) {
 		return value_int(i64(position)), true, ERROR_NONE
 	}
 	if len(args) > 0 && args[0].kind == .Null && !strings.equal_fold(name, "json_array") &&
-	   !strings.equal_fold(name, "json_object") && !strings.equal_fold(name, "json_quote") {
+	   !strings.equal_fold(name, "json_object") && !strings.equal_fold(name, "json_quote") && !strings.equal_fold(name, "json_valid") {
 		return value_null(), true, ERROR_NONE
 	}
 	switch strings.to_lower(name, context.temp_allocator) {
 	case "json_valid":
-		if len(args) != 1 do return {}, true, errf(.Invalid_Argument, "json_valid() takes one argument")
-		if args[0].kind != .String do return value_int(0), true, ERROR_NONE
-		doc, ok := json_parse(args[0].s, context.temp_allocator)
-		if ok do json_destroy(doc, context.temp_allocator)
-		return value_int(ok ? 1 : 0), true, ERROR_NONE
+		// json_valid(X, FLAGS): bit 1 and 2 accept text (RFC 8259, JSON5),
+		// 4 and 8 a JSONB blob; the default is 1, as SQLite reads it.
+		if len(args) != 1 && len(args) != 2 do return {}, true, errf(.Invalid_Argument, "json_valid() takes one or two arguments")
+		flags := i64(1)
+		if len(args) == 2 {
+			// The flags are read as sqlite3_value_int reads them (NULL is 0,
+			// out of range).
+			flag_value := args[1]
+			#partial switch flag_value.kind {
+			case .Float:
+				flag_value = value_int(sqlite_real_to_int(flag_value.f))
+			case .String, .Bytes:
+				flag_value = value_int(sqlite_text_to_int(flag_value.kind == .Bytes ? string(flag_value.bytes) : flag_value.s))
+			}
+			parsed, parsed_ok := value_to_i64(flag_value)
+			if !parsed_ok || parsed < 1 || parsed > 15 {
+				return {}, true, errf(.Invalid_Argument, "FLAGS parameter to json_valid() must be between 1 and 15")
+			}
+			flags = parsed
+		}
+		// The flags are checked first: NULL is NULL only with good ones.
+		#partial switch args[0].kind {
+		case .Null:
+			return value_null(), true, ERROR_NONE
+		case .String:
+			if flags & 3 == 0 do return value_int(0), true, ERROR_NONE
+			doc, ok := json_parse(args[0].s, context.temp_allocator)
+			if ok do json_destroy(doc, context.temp_allocator)
+			return value_int(ok ? 1 : 0), true, ERROR_NONE
+		case .Bytes:
+			if flags & 0xc != 0 {
+				if doc, ok := jsonb_decode(args[0].bytes, context.temp_allocator); ok {
+					json_destroy(doc, context.temp_allocator)
+					return value_int(1), true, ERROR_NONE
+				}
+			}
+			// A blob that is no JSONB is read as the text its bytes spell.
+			if flags & 3 == 0 do return value_int(0), true, ERROR_NONE
+			doc, ok := json_parse(string(args[0].bytes), context.temp_allocator)
+			if ok do json_destroy(doc, context.temp_allocator)
+			return value_int(ok ? 1 : 0), true, ERROR_NONE
+		}
+		return value_int(0), true, ERROR_NONE
 	case "json":
 		if len(args) != 1 do return {}, true, errf(.Invalid_Argument, "json() takes one argument")
 		if args[0].kind != .String do return {}, true, errf(.Invalid_Type, "json() expects text")
@@ -721,7 +759,7 @@ json_call :: proc(name: string, given: []Value) -> (Value, bool, Error) {
 		if len(args) != 1 && len(args) != 2 do return {}, true, errf(.Invalid_Argument, "json_type() takes one or two arguments")
 		if args[0].kind != .String do return {}, true, errf(.Invalid_Type, "json_type() expects text")
 		doc, ok := json_parse(args[0].s, context.allocator)
-		if !ok do return value_null(), true, ERROR_NONE
+		if !ok do return {}, true, errf(.Invalid_Argument, "malformed JSON")
 		defer json_destroy(doc, context.allocator)
 		target := doc
 		if len(args) == 2 {
@@ -733,10 +771,12 @@ json_call :: proc(name: string, given: []Value) -> (Value, bool, Error) {
 		}
 		return value_string(strings.clone(json_type_name(target), context.allocator)), true, ERROR_NONE
 	case "json_extract":
-		if len(args) < 2 do return {}, true, errf(.Invalid_Argument, "json_extract() needs a document and a path")
+		// Without a path there is nothing to extract: NULL, as SQLite answers
+		// before reading the document.
+		if len(args) < 2 do return value_null(), true, ERROR_NONE
 		if args[0].kind != .String do return {}, true, errf(.Invalid_Type, "json_extract() expects text")
 		doc, ok := json_parse(args[0].s, context.allocator)
-		if !ok do return value_null(), true, ERROR_NONE
+		if !ok do return {}, true, errf(.Invalid_Argument, "malformed JSON")
 		defer json_destroy(doc, context.allocator)
 		if len(args) == 2 {
 			if args[1].kind != .String do return value_null(), true, ERROR_NONE
@@ -786,7 +826,7 @@ json_call :: proc(name: string, given: []Value) -> (Value, bool, Error) {
 		if len(args) != 1 && len(args) != 2 do return {}, true, errf(.Invalid_Argument, "json_array_length() takes one or two arguments")
 		if args[0].kind != .String do return {}, true, errf(.Invalid_Type, "json_array_length() expects text")
 		doc, ok := json_parse(args[0].s, context.temp_allocator)
-		if !ok do return value_null(), true, ERROR_NONE
+		if !ok do return {}, true, errf(.Invalid_Argument, "malformed JSON")
 		defer json_destroy(doc, context.temp_allocator)
 		target := doc
 		if len(args) == 2 {
@@ -1031,7 +1071,13 @@ json_remove_path :: proc(root: ^Json_Value, path: string, alloc: mem.Allocator) 
 
 // json_mutation runs json_set, json_replace and json_remove.
 json_mutation :: proc(name: string, args: []Value) -> (Value, bool, Error) {
-	if len(args) < 2 do return {}, true, errf(.Invalid_Argument, "%s() needs a document and paths", name)
+	// With the document alone it comes back as it is, written again.
+	if len(args) < 1 do return {}, true, errf(.Invalid_Argument, "%s() needs a document", name)
+	setting := !strings.equal_fold(name, "json_remove")
+	if setting && (len(args) - 1) % 2 != 0 {
+		return {}, true, errf(.Invalid_Argument, "json_%s() needs an odd number of arguments", name[5:])
+	}
+	if args[0].kind == .Null do return value_null(), true, ERROR_NONE
 	if args[0].kind != .String do return {}, true, errf(.Invalid_Type, "%s() expects text", name)
 	doc, ok := json_parse(args[0].s, context.allocator)
 	if !ok do return {}, true, errf(.Invalid_Argument, "malformed JSON")
@@ -1041,16 +1087,13 @@ json_mutation :: proc(name: string, args: []Value) -> (Value, bool, Error) {
 			json_remove_path(&doc, path.s, context.allocator)
 		}
 	} else {
-		if (len(args) - 1) % 2 != 0 {
-			json_destroy(doc, context.allocator)
-			return {}, true, errf(.Invalid_Argument, "%s() takes path/value pairs", name)
-		}
 		mode: Json_Set_Mode = .Set
 		if strings.equal_fold(name, "json_replace") do mode = .Replace_Only
 		if strings.equal_fold(name, "json_insert") do mode = .Insert_Only
 		for i := 1; i + 1 < len(args); i += 2 {
 			path := args[i]
-			if path.kind != .String do break
+			// A pair whose path is NULL changes nothing; the next ones still do.
+			if path.kind != .String do continue
 			proposed := json_from_value(args[i + 1], context.allocator)
 			applied, well_formed := json_set_path(&doc, path.s, proposed, mode, context.allocator)
 			if !applied do json_destroy(proposed, context.allocator)
@@ -1069,11 +1112,15 @@ json_mutation :: proc(name: string, args: []Value) -> (Value, bool, Error) {
 // into the target, a null removes the key, and anything else replaces the value.
 json_patch_call :: proc(args: []Value) -> (Value, bool, Error) {
 	if len(args) != 2 do return {}, true, errf(.Invalid_Argument, "json_patch() takes two documents")
-	if args[0].kind != .String || args[1].kind != .String {
-		return value_null(), true, ERROR_NONE
-	}
+	if args[0].kind != .String do return value_null(), true, ERROR_NONE
+	// The target is read first: a malformed one is an error beside a NULL
+	// patch, as SQLite answers.
 	target, target_ok := json_parse(args[0].s, context.allocator)
 	if !target_ok do return {}, true, errf(.Invalid_Argument, "malformed JSON")
+	if args[1].kind != .String {
+		json_destroy(target, context.allocator)
+		return value_null(), true, ERROR_NONE
+	}
 	patch, patch_ok := json_parse(args[1].s, context.allocator)
 	if !patch_ok {
 		json_destroy(target, context.allocator)
@@ -1194,13 +1241,14 @@ json_documents_as_text :: proc(name: string, args: []Value) -> ([]Value, bool) {
 	out: []Value
 	for i in 0 ..< min(documents, len(args)) {
 		if args[i].kind != .Bytes do continue
-		doc, ok := jsonb_decode(args[i].bytes, context.temp_allocator)
-		if !ok do return args, false
 		if out == nil {
 			out = make([]Value, len(args), context.temp_allocator)
 			copy(out, args)
 		}
-		out[i] = value_string(json_write(doc, context.temp_allocator))
+		// A blob that is no JSONB is read as the JSON text its bytes spell,
+		// as SQLite reads it.
+		doc, ok := jsonb_decode(args[i].bytes, context.temp_allocator)
+		out[i] = value_string(ok ? json_write(doc, context.temp_allocator) : string(args[i].bytes))
 	}
 	return out != nil ? out : args, true
 }
@@ -1212,7 +1260,7 @@ json_documents_as_text :: proc(name: string, args: []Value) -> ([]Value, bool) {
 jsonb_extract_call :: proc(given: []Value) -> (Value, bool, Error) {
 	args, documents_ok := json_documents_as_text("jsonb_extract", given)
 	if !documents_ok do return {}, true, errf(.Invalid_Argument, "malformed JSON")
-	if len(args) < 2 do return {}, true, errf(.Invalid_Argument, "jsonb_extract() needs a document and a path")
+	if len(args) < 2 do return value_null(), true, ERROR_NONE
 	if args[0].kind == .Null do return value_null(), true, ERROR_NONE
 	if args[0].kind != .String do return {}, true, errf(.Invalid_Argument, "malformed JSON")
 	doc, ok := json_parse(args[0].s, context.temp_allocator)
@@ -1241,10 +1289,10 @@ jsonb_extract_call :: proc(given: []Value) -> (Value, bool, Error) {
 @(private)
 json_array_insert_call :: proc(args: []Value) -> (Value, bool, Error) {
 	if len(args) < 1 do return {}, true, errf(.Invalid_Argument, "json_array_insert() needs a document")
-	if args[0].kind == .Null do return value_null(), true, ERROR_NONE
 	if (len(args) - 1) % 2 != 0 {
 		return {}, true, errf(.Invalid_Argument, "json_array_insert() needs an odd number of arguments")
 	}
+	if args[0].kind == .Null do return value_null(), true, ERROR_NONE
 	if args[0].kind != .String do return {}, true, errf(.Invalid_Argument, "malformed JSON")
 	doc, ok := json_parse(args[0].s, context.allocator)
 	if !ok do return {}, true, errf(.Invalid_Argument, "malformed JSON")
