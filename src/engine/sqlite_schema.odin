@@ -354,7 +354,7 @@ sqlite_schema_rows :: proc(tx: ^Tx, temp: bool, alloc: mem.Allocator) -> [dynami
 	texts := tx_sql_texts(tx, context.temp_allocator)
 	sequence := false
 	for name in names {
-		if strings.has_prefix(name, "_") do continue
+		if engine_table(name) do continue
 		table := tx_table_probe(tx, name)
 		if table == nil || table.schema.ephemeral != temp do continue
 		if _, is_cte := tx.cte_tables[name]; is_cte do continue

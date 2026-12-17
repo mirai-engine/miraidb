@@ -1372,7 +1372,7 @@ sql_exec_show :: proc(session: ^Session, stmt: Show_Stmt, locked := false) -> (S
 		defer delete(names)
 		rows_out := make([dynamic][]Value)
 		for name in names {
-			if strings.has_prefix(name, "_") do continue
+			if engine_table(name) do continue
 			row := make([]Value, 1)
 			row[0] = value_string(strings.clone(name))
 			append(&rows_out, row)
@@ -1434,7 +1434,7 @@ sql_exec_show :: proc(session: ^Session, stmt: Show_Stmt, locked := false) -> (S
 		defer delete(names)
 		for table_name in names {
 			table, exists := store.tables[table_name]
-			if !exists || strings.has_prefix(table_name, "_") do continue
+			if !exists || engine_table(table_name) do continue
 			for idx in table.schema.indexes {
 				row := make([]Value, 3)
 				row[0] = value_string(strings.clone(table_name))

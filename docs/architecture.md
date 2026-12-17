@@ -388,7 +388,8 @@ inside a policy.
   same filtering.
 
 The caller lives on the store (`store_set_identity`); a server would set it per
-connection. Policies on internal tables (names starting with `_`) are ignored.
+connection. Policies on the engine's own tables (`engine_table`: its catalogs, named with a
+leading `_`) are ignored.
 
 ## Uniqueness
 

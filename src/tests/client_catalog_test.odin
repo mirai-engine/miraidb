@@ -5,7 +5,7 @@ import "core:testing"
 import db "../engine"
 
 // A client of a store that does not trust its clients may not write the
-// engine's `_` catalogs, nor the pragmas that are the whole database's. Only the
+// engine's `_` catalogs (engine_table), nor the pragmas that are the whole database's. Only the
 // grants and the owners were guarded: a client wrote `_triggers` to run its SQL
 // as another identity, rewrote `_view`, dropped `_triggers`, and turned off
 // every commit's sync with `PRAGMA synchronous = OFF` (AUDIT-16 NET-2, NET-6).
@@ -27,8 +27,11 @@ test_clients_may_not_write_the_engine_catalogs :: proc(t: ^testing.T) {
 		"UPDATE _view SET sql = 'SELECT 1' WHERE name = 'seen'",
 		"DELETE FROM _triggers",
 		"DROP TABLE _triggers",
-		"CREATE VIRTUAL TABLE _sneaky USING fts5(body)",
-		"CREATE TABLE _leak (v TEXT)",
+		// The catalogs the engine makes on first use, in any case: a client's
+		// table there would be read as the engine's.
+		"CREATE TABLE _policy (v TEXT)",
+		"CREATE TABLE _GRANT (v TEXT)",
+		"CREATE TABLE _fts_x_terms (v TEXT)",
 		"ALTER TABLE _view ADD COLUMN x TEXT",
 		"PRAGMA synchronous = OFF",
 		"PRAGMA history_retention = 'commits=1'",
@@ -64,6 +67,14 @@ test_clients_may_not_write_the_engine_catalogs :: proc(t: ^testing.T) {
 		"INSERT INTO docs (body) VALUES ('hello world')",
 		"ALTER TABLE docs RENAME TO pages",
 		"DROP TABLE pages",
+		// A name that starts with `_` and is not one of the engine's is the
+		// client's own (Entity Framework's __EFMigrationsHistory, DE-115).
+		"CREATE TABLE __EFMigrationsHistory (id TEXT PRIMARY KEY)",
+		"INSERT INTO __EFMigrationsHistory VALUES ('0001')",
+		"DROP TABLE __EFMigrationsHistory",
+		"CREATE VIRTUAL TABLE _sneaky USING fts5(body)",
+		"INSERT INTO _sneaky (body) VALUES ('mine')",
+		"DROP TABLE _sneaky",
 	}
 	for sql in allowed {
 		err := run_err(t, store, sql)

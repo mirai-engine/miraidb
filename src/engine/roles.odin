@@ -68,7 +68,7 @@ credential_table :: proc(name: string) -> bool {
 // catalog_sql and catalog_row, which are not the client's writes.
 @(private)
 authority_table :: proc(name: string) -> bool {
-	return len(name) > 0 && name[0] == '_'
+	return engine_table(name)
 }
 
 // catalog_sql runs SQL the engine wrote to keep one of its `_` catalogs in
@@ -282,7 +282,7 @@ permission_allows :: proc(tx: ^Tx, table_name, action: string) -> (bool, Error) 
 // that client even while the host commits (DE-54).
 permission_allows_as :: proc(tx: ^Tx, table_name, action: string, untrusted: bool) -> (bool, Error) {
 	if tx == nil do return true, ERROR_NONE
-	if len(table_name) == 0 || table_name[0] == '_' do return true, ERROR_NONE
+	if len(table_name) == 0 || engine_table(table_name) do return true, ERROR_NONE
 	if !grants_active(tx) do return true, ERROR_NONE
 	// The host reads everything, as PostgreSQL's superuser does; its writes
 	// keep asking the grants, as they always have.
@@ -336,7 +336,7 @@ OWNER_SCHEMA_SQL :: `
 // owner_record makes the current identity the owner of a table it creates.
 @(private)
 owner_record :: proc(tx: ^Tx, table_name: string) -> Error {
-	if !client_untrusted(tx.store) || len(table_name) == 0 || table_name[0] == '_' do return ERROR_NONE
+	if !client_untrusted(tx.store) || len(table_name) == 0 || engine_table(table_name) do return ERROR_NONE
 	identity := identity_text(session_identity(tx_session(tx)))
 	defer delete(identity)
 	catalog_scope()
@@ -380,7 +380,7 @@ table_owned_by :: proc(tx: ^Tx, table_name, identity: string) -> bool {
 // database protects nothing; otherwise only the table's owner passes.
 tx_check_ddl :: proc(tx: ^Tx, table_name, what: string) -> Error {
 	if tx == nil || !client_untrusted(tx.store) do return ERROR_NONE
-	if len(table_name) == 0 || table_name[0] == '_' do return ERROR_NONE
+	if len(table_name) == 0 || engine_table(table_name) do return ERROR_NONE
 	if tx_table_probe(tx, table_name) == nil do return ERROR_NONE
 	if !grants_active(tx) && !table_has_policy(tx, table_name) do return ERROR_NONE
 	identity := identity_text(session_identity(tx_session(tx)))

@@ -2288,7 +2288,7 @@ blob_locate :: proc(db: ^Database, schema_name, table_name, column_name: string)
 	if own do tx = engine.tx_begin_read(store)
 	defer if own do engine.tx_end(tx)
 	table, table_err := engine.tx_table(tx, table_name)
-	if !engine.error_drop(table_err) || strings.has_prefix(table_name, "_") {
+	if !engine.error_drop(table_err) || engine.engine_table(table_name) {
 		return "", set_error_code(db, SQLITE_ERROR, fmt.tprintf("no such table: main.%s", table_name))
 	}
 	if table.schema.without_rowid {

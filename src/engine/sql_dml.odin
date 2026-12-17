@@ -1431,7 +1431,7 @@ table_declares_resolution :: proc(table: ^Table) -> bool {
 // sqlite_schema when a view or a trigger is made.
 @(private)
 counts_changes :: proc(table: string) -> bool {
-	return !strings.has_prefix(table, "_")
+	return !engine_table(table)
 }
 
 // tx_move_row gives a row another rowid: the UPDATE already wrote its values

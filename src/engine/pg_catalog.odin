@@ -351,7 +351,7 @@ pg_snapshot :: proc(tx: ^Tx, alloc: mem.Allocator) -> Pg_Snapshot {
 	names := tx_table_names(tx, context.temp_allocator)
 	provisional := tx.store.next_table_id
 	for name in names {
-		if strings.has_prefix(name, "_") do continue
+		if engine_table(name) do continue
 		if _, is_cte := tx.cte_tables[name]; is_cte do continue
 		table := tx_table_probe(tx, name)
 		if table == nil || table.schema.ephemeral do continue

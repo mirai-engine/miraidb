@@ -902,6 +902,39 @@ test_unique_keys_after_a_drop_column_in_a_transaction :: proc(t: ^testing.T) {
 	tools_expect(t, conn, "SELECT id FROM e INDEXED BY e_y WHERE y = 'q'", "2")
 }
 
+// A table whose name starts with `_` is the user's unless the engine keeps it
+// (DE-115): Entity Framework's `__EFMigrationsHistory` was left out of
+// sqlite_master and of the .sqlite file, so SQLite could not see it after a
+// reopen, and its writes counted no changes, so Entity Framework's migration
+// lock (INSERT OR IGNORE, then changes()) waited forever.
+@(test)
+test_a_users_table_named_with_an_underscore_is_the_users :: proc(t: ^testing.T) {
+	path := "_test_tools_underscore.sqlite"
+	os.remove(path)
+	defer remove_db_files(path)
+	_ = os.write_entire_file(path, []u8{})
+	{
+		a, a_err := db.embed_open(path)
+		if !testing.expectf(t, db.error_ok(a_err), "open: %s", a_err.message) do return
+		tools_ok(t, a, "CREATE TABLE \"__EFMigrationsLock\" (id INTEGER PRIMARY KEY, at TEXT)")
+		tools_ok(t, a, "INSERT OR IGNORE INTO \"__EFMigrationsLock\" VALUES (1, 'now')")
+		testing.expect_value(t, db.embed_last_changes(a), 1)
+		tools_ok(t, a, "CREATE TABLE _b (x)")
+		tools_ok(t, a, "INSERT INTO _b VALUES (5)")
+		tools_expect(t, a, "SELECT group_concat(name) FROM (SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name)", "__EFMigrationsLock,_b")
+		// The engine's own tables stay out of sight.
+		tools_expect(t, a, "SELECT count(*) FROM sqlite_master WHERE name IN ('_sqlite_sql', '_meta', '_view')", "0")
+		db.embed_close(a)
+	}
+	ok, reason := db.sqlite_mirror_validate(path, context.temp_allocator)
+	testing.expectf(t, ok, "the file SQLite reads: %s", reason)
+	b, b_err := db.embed_open(path)
+	if !testing.expectf(t, db.error_ok(b_err), "open: %s", b_err.message) do return
+	defer db.embed_close(b)
+	tools_expect(t, b, "SELECT id, at FROM \"__EFMigrationsLock\"", "1|now")
+	tools_expect(t, b, "SELECT x FROM _b", "5")
+}
+
 // Django remakes a table (create a new one, copy, drop, rename) and then drops,
 // renames or retypes a column of it, all in one transaction: the three were
 // refused on a table the transaction created, where SQLite runs them.

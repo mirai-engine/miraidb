@@ -11,6 +11,35 @@ SYSTEM_TABLES :: []string {
 	"_indexes",
 }
 
+// ENGINE_TABLES are the catalogs the engine keeps for itself as tables.
+ENGINE_TABLES :: [?]string {
+	ATTACH_TABLE, CLIENT_TABLE, EXTENSION_TABLE, GRANT_TABLE, HEADER_TABLE, META_TABLE, OWNER_TABLE,
+	PG_COMMENT_TABLE, PG_ENUM_TABLE, PG_SEQUENCE_TABLE, POLICY_TABLE, REDUCER_TABLE, REQUEST_TABLE,
+	ROLE_TABLE, SCHEDULE_TABLE, SEQUENCE_TABLE, SQL_TEXT_TABLE, TOKEN_TABLE, TRIGGER_TABLE, TYPE_TABLE,
+	VAR_TABLE, VIEW_TABLE, VIRTUAL_TABLE,
+}
+
+// engine_table reports a table the engine keeps for itself: one of its
+// catalogs (ENGINE_TABLES, SYSTEM_TABLES), a full-text index's own tables
+// (`_fts_`) or a statement's scratch table (`_union_`). Every other name is
+// the user's, whatever it starts with. The test was "starts with `_`": a
+// user's table named so (Entity Framework's `__EFMigrationsHistory`) was left
+// out of sqlite_master, out of the .sqlite file the facade writes, and out of
+// changes(), and Entity Framework's migration lock waited forever (DE-115).
+engine_table :: proc(name: string) -> bool {
+	if len(name) == 0 || name[0] != '_' do return false
+	for prefix in ([]string{"_fts_", "_union_"}) {
+		if len(name) > len(prefix) && strings.equal_fold(name[:len(prefix)], prefix) do return true
+	}
+	for internal in ENGINE_TABLES {
+		if strings.equal_fold(name, internal) do return true
+	}
+	for system in SYSTEM_TABLES {
+		if strings.equal_fold(name, system) do return true
+	}
+	return false
+}
+
 // pg_catalog_table maps a PostgreSQL schema-qualified name onto this engine:
 // `public.t` is `t`, and `pg_catalog.pg_class` or `information_schema.tables`
 // is one of the catalog relations pg_catalog.odin projects from the live
@@ -67,7 +96,7 @@ system_table_rows :: proc(tx: ^Tx, name: string, alloc: mem.Allocator) -> [dynam
 	defer delete(names)
 	next_id := u64(1)
 	for table_name in names {
-		if strings.has_prefix(table_name, "_") do continue
+		if engine_table(table_name) do continue
 		table, exists := tx.store.tables[table_name]
 		if !exists do continue
 		switch {

@@ -240,7 +240,7 @@ res_write_target :: proc(walk: ^Res_Walk, name: string) -> (Res_Source, bool) {
 // statement may name it before it exists.
 @(private)
 res_internal :: proc(name: string) -> bool {
-	return len(name) > 0 && name[0] == '_'
+	return engine_table(name)
 }
 
 @(private)
@@ -653,7 +653,7 @@ res_attached_table :: proc(tx: ^Tx, schema, name: string) -> ^Table {
 		sync.shared_lock(&attached.mutex)
 		defer sync.shared_unlock(&attached.mutex)
 		for candidate, table in attached.tables {
-			if strings.equal_fold(candidate, name) && !strings.has_prefix(candidate, "_") do return table
+			if strings.equal_fold(candidate, name) && !engine_table(candidate) do return table
 		}
 		return nil
 	}

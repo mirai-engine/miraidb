@@ -360,7 +360,7 @@ auth_triggers :: proc(walk: ^Auth_Walk, table_name: string, event: string) {
 		walk.err = errf(.Sql_Unsupported, "too many levels of trigger recursion")
 		return
 	}
-	if len(table_name) > 0 && table_name[0] == '_' do return
+	if engine_table(table_name) do return
 	if tx_table_probe(walk.tx, TRIGGER_TABLE) == nil do return
 	table := tx_table_probe(walk.tx, table_name)
 	if table == nil do return

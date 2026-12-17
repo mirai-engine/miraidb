@@ -68,7 +68,7 @@ catalog_covers_everything :: proc(store: ^Store) -> bool {
 // the engine keeps for itself, in memory.
 @(private)
 catalog_inline :: proc(name: string, table: ^Table) -> bool {
-	return table.paged == nil && strings.has_prefix(name, "_") && !table.schema.ephemeral
+	return table.paged == nil && engine_table(name) && !table.schema.ephemeral
 }
 
 // catalog_encode serializes every table of the store at `seq`, header included.

@@ -195,12 +195,12 @@ column_metadata_in :: proc(tx: ^Tx, table_name: string, column_name: string) -> 
 	table := tx_table_probe(tx, table_name)
 	if table == nil {
 		for name in tx_table_names(tx, context.temp_allocator) {
-			if strings.has_prefix(name, "_") || !strings.equal_fold(name, table_name) do continue
+			if engine_table(name) || !strings.equal_fold(name, table_name) do continue
 			table = tx_table_probe(tx, name)
 			break
 		}
 	}
-	if table == nil || strings.has_prefix(table.schema.name, "_") do return {}, false, false
+	if table == nil || engine_table(table.schema.name) do return {}, false, false
 	if len(column_name) == 0 do return {}, true, false
 	schema := &table.schema
 	index := -1

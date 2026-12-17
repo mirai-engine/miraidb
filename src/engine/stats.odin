@@ -81,7 +81,7 @@ stats_analyze :: proc(store: ^Store, only: string) -> (count: int, err: Error) {
 	tx := tx_begin_read(store)
 	for name in names {
 		if len(only) > 0 && !strings.equal_fold(name, only) do continue
-		if strings.has_prefix(name, "_") do continue
+		if engine_table(name) do continue
 		table, table_err := tx_table(tx, name)
 		if table_err.kind != .None {
 			tx_end(tx)

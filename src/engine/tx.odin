@@ -999,7 +999,7 @@ tx_altered_key :: proc(tx: ^Tx, name: string) -> string {
 // tables, which is when SQLite's deferred transaction starts reading.
 tx_read_any :: proc(tx: ^Tx) -> bool {
 	for name in tx.read_tables {
-		if len(name) > 0 && name[0] != '_' do return true
+		if !engine_table(name) do return true
 	}
 	return false
 }
@@ -1715,7 +1715,7 @@ tx_write_refused :: proc(tx: ^Tx, name: string) -> bool {
 	if tx.read_only do return true
 	// PRAGMA query_only: the engine's own tables (a CREATE's text, a
 	// sequence) are written for a statement already refused.
-	if tx_session(tx).query_only && (len(name) == 0 || name[0] != '_') do return true
+	if tx_session(tx).query_only && !engine_table(name) do return true
 	return tx.temp_only && !tx_table_is_temp(tx, name)
 }
 
@@ -1754,7 +1754,7 @@ tx_kept_index_refusal :: proc(tx: ^Tx, name: string) -> Error {
 tx_create_table :: proc(tx: ^Tx, schema: ^Table_Schema) -> Error {
 	if refusal := client_authority_check(tx.store, schema.name); refusal.kind != .None do return refusal
 	tx_forget_catalog_cache(tx)
-	if tx.read_only || (tx.temp_only && !schema.ephemeral) || (tx_session(tx).query_only && !strings.has_prefix(schema.name, "_")) {
+	if tx.read_only || (tx.temp_only && !schema.ephemeral) || (tx_session(tx).query_only && !engine_table(schema.name)) {
 		return errf(.Transaction_Read_Only, "cannot create a table in a read transaction")
 	}
 	if _, exists := tx.state.created[schema.name]; exists {

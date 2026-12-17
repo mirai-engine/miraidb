@@ -1,7 +1,6 @@
 package engine
 
 import "core:mem"
-import "core:strings"
 
 // Event tables are append-only. They double as an outbox: a consumer reads
 // rows from a cursor with `events_read`, then advances it to `last.id + 1`, so
@@ -12,7 +11,7 @@ event_tables :: proc(store: ^Store, alloc: mem.Allocator) -> []string {
 	defer delete(names)
 	out := make([dynamic]string, 0, len(names), alloc)
 	for name in names {
-		if strings.has_prefix(name, "_") do continue
+		if engine_table(name) do continue
 		if table, exists := store.tables[name]; exists && table.schema.event {
 			append(&out, name)
 		}

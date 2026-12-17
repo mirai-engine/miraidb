@@ -97,7 +97,7 @@ pragma_sqlite_table_list :: proc(store: ^Store, tx: ^Tx) -> Sql_Result {
 	for temp in ([]bool{false, true}) {
 		schema_name := temp ? "temp" : "main"
 		for name in tx_table_names(reader, context.temp_allocator) {
-			if strings.has_prefix(name, "_") do continue
+			if engine_table(name) do continue
 			table := tx_table_probe(reader, name)
 			if table == nil || table.schema.ephemeral != temp do continue
 			lower := strings.to_lower(name, context.temp_allocator)
@@ -1163,7 +1163,7 @@ pragma_auto_vacuum :: proc(store: ^Store, tx: ^Tx, argument: string, has_argumen
 		sync.shared_lock(&store.mutex)
 		defer sync.shared_unlock(&store.mutex)
 		for name in store.tables {
-			if len(name) > 0 && name[0] != '_' {
+			if !engine_table(name) {
 				empty = false
 				break
 			}
@@ -1191,7 +1191,7 @@ pragma_page_size_set :: proc(store: ^Store, tx: ^Tx, argument: string, session: 
 		sync.shared_lock(&store.mutex)
 		defer sync.shared_unlock(&store.mutex)
 		for name in store.tables {
-			if len(name) > 0 && name[0] != '_' {
+			if !engine_table(name) {
 				empty = false
 				break
 			}

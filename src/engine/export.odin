@@ -11,7 +11,7 @@ export_sql :: proc(host: ^Host, alloc: mem.Allocator) -> string {
 	// Only the order is needed: the names stay the catalog's.
 	names := make([dynamic]string, 0, len(host.store.tables), context.temp_allocator)
 	for name in host.store.tables {
-		if len(name) > 0 && name[0] == '_' do continue
+		if engine_table(name) do continue
 		append(&names, name)
 	}
 	slice_sort_strings(names[:])

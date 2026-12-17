@@ -22,7 +22,7 @@ SEQUENCE_COLUMNS := []string{"name", "seq"}
 sqlite_sequence_exists :: proc(tx: ^Tx) -> bool {
 	for name in tx_table_names(tx, context.temp_allocator) {
 		table := tx_table_probe(tx, name)
-		if table != nil && !strings.has_prefix(name, "_") && table.schema.auto_increment_column >= 0 do return true
+		if table != nil && !engine_table(name) && table.schema.auto_increment_column >= 0 do return true
 	}
 	return false
 }
@@ -47,7 +47,7 @@ tx_materialize_sqlite_sequence :: proc(tx: ^Tx, name: string) -> (^Table, Error)
 	id := 1
 	for table_name in tx_table_names(tx, context.temp_allocator) {
 		counted := tx_table_probe(tx, table_name)
-		if counted == nil || strings.has_prefix(table_name, "_") || counted.schema.auto_increment_column < 0 do continue
+		if counted == nil || engine_table(table_name) || counted.schema.auto_increment_column < 0 do continue
 		next := sequence_next(tx, table_name, counted)
 		seq := sequence_last(next)
 		recorded, written := sequence_recorded(tx, table_name)

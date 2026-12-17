@@ -217,7 +217,7 @@ sql_reads_column :: proc(sql, column: string) -> bool {
 // table or an unconstrained table yields an empty set.
 policy_load :: proc(tx: ^Tx, table: string) -> (Policy_Set, Error) {
 	set: Policy_Set
-	if strings.has_prefix(table, "_") do return set, ERROR_NONE
+	if engine_table(table) do return set, ERROR_NONE
 	// An absent `_policy` table is the normal case for a database without policies,
 	// and `tx_collect` would build an error message to say so on every statement.
 	if tx_table_probe(tx, POLICY_TABLE) == nil do return set, ERROR_NONE

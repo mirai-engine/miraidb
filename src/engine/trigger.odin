@@ -92,7 +92,7 @@ trigger_create :: proc(tx: ^Tx, stmt: Create_Trigger_Stmt) -> Error {
 	}
 	// A trigger runs as whoever writes the table: a client puts one only on a
 	// table it owns, and never on the engine's own tables (AUDIT-14 Z-4).
-	if client_untrusted(tx.store) && strings.has_prefix(stmt.table, "_") {
+	if client_untrusted(tx.store) && engine_table(stmt.table) {
 		return client_authority_refusal(stmt.table)
 	}
 	if refusal := tx_check_ddl(tx, stmt.table, "put a trigger on"); refusal.kind != .None do return refusal
@@ -397,7 +397,7 @@ trigger_fire :: proc(
 ) -> Error {
 	// Internal tables have no triggers, and a transaction that never created one
 	// never pays for the catalog lookup.
-	if len(table_name) > 0 && table_name[0] == '_' do return ERROR_NONE
+	if engine_table(table_name) do return ERROR_NONE
 	if tx.no_triggers do return ERROR_NONE
 	// Most databases have no triggers, and that is the answer to almost every call
 	// here: a probe asks it without an error message to throw away.

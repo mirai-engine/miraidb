@@ -867,7 +867,7 @@ store_mirror_note_touched :: proc(store: ^Store, ops: []Store_Op, mirror_failed:
 	for op in ops {
 		#partial switch op.kind {
 		case .Insert, .Update, .Delete, .Truncate:
-			if strings.has_prefix(op.name, "_") {
+			if engine_table(op.name) {
 				note(store, SHARE_HASH_SCHEMA)
 				continue
 			}

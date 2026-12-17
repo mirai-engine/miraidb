@@ -1092,7 +1092,7 @@ sqlite_file_image :: proc(store: ^Store, alloc := context.allocator) -> (image: 
 	names := make([dynamic]string, 0, len(store.tables))
 	defer delete(names)
 	for name, table in store.tables {
-		if strings.has_prefix(name, "_") do continue
+		if engine_table(name) do continue
 		if table.schema.ephemeral do continue
 		append(&names, name)
 	}

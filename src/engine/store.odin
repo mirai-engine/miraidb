@@ -1504,7 +1504,7 @@ store_table_new :: proc(store: ^Store, schema_in: Table_Schema) -> (^Table, Erro
 		table_destroy(table)
 		return nil, errf(.Invalid_Argument, "paged tables need a persistent store")
 	}
-	if strings.has_prefix(table.schema.name, "_") do return table, ERROR_NONE
+	if engine_table(table.schema.name) do return table, ERROR_NONE
 	path := store_table_page_path(store, table.schema.name)
 	defer delete(path)
 	rows, rows_err := page_rows_create(store.vfs, path, store.page_frames)
@@ -1626,7 +1626,7 @@ store_table_open_paged :: proc(store: ^Store, entry: ^Catalog_Entry, seq: u64) -
 		table.apply_seq = seq
 		return table, ERROR_NONE
 	}
-	if strings.has_prefix(table.schema.name, "_") {
+	if engine_table(table.schema.name) {
 		table_destroy(table)
 		return nil, errf(.Corrupt_Log, "the catalog names the system table %s", entry.schema.name)
 	}

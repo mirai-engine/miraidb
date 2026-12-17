@@ -88,7 +88,7 @@ store_replace_content :: proc(store: ^Store, image: []u8, detach: bool) -> Error
 	for name in tx_table_names(tx, context.temp_allocator) {
 		table := tx_table_probe(tx, name)
 		if table == nil || table.schema.ephemeral do continue
-		if strings.has_prefix(name, "_") && name != VIEW_TABLE && name != TRIGGER_TABLE && name != HEADER_TABLE do continue
+		if engine_table(name) && name != VIEW_TABLE && name != TRIGGER_TABLE && name != HEADER_TABLE do continue
 		if drop_err := tx_drop_table(tx, name); drop_err.kind != .None {
 			tx_rollback(tx)
 			return drop_err
