@@ -1849,6 +1849,11 @@ pg_call :: proc(ctx: ^Eval_Ctx, name: string, args: []Value) -> (value: Value, h
 		if args[0].kind == .Null do return {}, true, errf(.Invalid_Argument, "set_config() needs a setting name")
 		if ctx.tx != nil {
 			session := tx_session(ctx.tx)
+			// The current role decides grants and policies: setting it asks
+			// what SET ROLE asks (DE-123).
+			if strings.equal_fold(text_of(args[0]), "role") && client_untrusted(ctx.tx.store) {
+				if take_err := pg_role_take_check(ctx.tx, strings.to_lower(text_of(args[1]), context.temp_allocator)); take_err.kind != .None do return {}, true, take_err
+			}
 			// The session keeps it past the statement, not in its arena.
 			set_err: Error
 			{

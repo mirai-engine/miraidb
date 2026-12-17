@@ -25,6 +25,27 @@ access_rows :: proc(t: ^testing.T, store: ^db.Store, sql: string, want: []string
 }
 
 @(private = "file")
+access_exec :: proc(t: ^testing.T, conn: ^db.Embed_Conn, sql: string, loc := #caller_location) {
+	err := db.embed_exec(conn, sql)
+	testing.expectf(t, db.error_ok(err), "%s: %s", sql, err.message, loc = loc)
+	db.error_free(&err)
+}
+
+// access_role is the session's current role: the variable SET ROLE writes,
+// empty when none is set (RESET ROLE writes "none").
+@(private = "file")
+access_role_of :: proc(session: ^db.Session) -> string {
+	value, found := session.variables["role"]
+	if !found || value.kind != .String || value.s == "none" do return ""
+	return value.s
+}
+
+@(private = "file")
+access_role :: proc(conn: ^db.Embed_Conn) -> string {
+	return access_role_of(&conn.session)
+}
+
+@(private = "file")
 access_store :: proc(t: ^testing.T) -> ^db.Store {
 	store, err := db.store_open("", {persistent = false})
 	if !testing.expectf(t, db.error_ok(err), "open: %s", err.message) do return nil
@@ -66,6 +87,17 @@ test_pg_roles_grants_and_set_role :: proc(t: ^testing.T) {
 	testing.expect_value(t, run_error(t, store, "CREATE ROLE escalate").kind, db.Error_Kind.Permission_Denied)
 	run_done(t, store, "RESET ROLE")
 	access_rows(t, store, "SELECT current_user = session_user", {"true"})
+	// SET LOCAL ROLE lasts to the end of its transaction.
+	{
+		conn := db.embed_wrap(store)
+		defer db.embed_close(conn)
+		conn.session.postgres = true
+		access_exec(t, conn, "BEGIN")
+		access_exec(t, conn, "SET LOCAL ROLE nobody_r")
+		testing.expect_value(t, access_role(conn), "nobody_r")
+		access_exec(t, conn, "COMMIT")
+		testing.expect_value(t, access_role(conn), "")
+	}
 	run_done(t, store, "SET ROLE writer")
 	access_rows(t, store, "SELECT count(*) FROM doc", {"3"})
 	testing.expect_value(t, run_error(t, store, "INSERT INTO doc VALUES (9)").kind, db.Error_Kind.Permission_Denied)
@@ -139,9 +171,31 @@ test_pg_access_refuses_an_untrusted_client :: proc(t: ^testing.T) {
 		"CREATE POLICY p ON host_t USING (true)",
 		"ALTER TABLE host_t DISABLE ROW LEVEL SECURITY",
 		"SET ROLE staff",
+		// Every other way of writing the current role asks the same (DE-123).
+		"SET LOCAL ROLE staff",
+		"SET SESSION ROLE staff",
+		"SET role = 'staff'",
+		"SET \"role\" TO 'staff'",
+		"SELECT set_config('role', 'staff', false)",
+		"SELECT set_config('ROLE', 'staff', true)",
 	}) {
 		testing.expectf(t, run_error(t, store, sql).kind == .Permission_Denied, "%s was not refused", sql)
 	}
+	{
+		conn := db.embed_wrap(store)
+		defer db.embed_close(conn)
+		conn.session.postgres = true
+		db.session_set_identity(&conn.session, access_identity(0x5a))
+		access_exec(t, conn, "BEGIN")
+		for sql in ([]string{"SET LOCAL ROLE staff", "SET LOCAL role = 'staff'", "SET role TO 'staff'", "SELECT set_config('role', 'staff', true)"}) {
+			err := db.embed_exec(conn, sql)
+			testing.expectf(t, err.kind == .Permission_Denied, "%s in a transaction: got %v %s", sql, err.kind, err.message)
+			db.error_free(&err)
+		}
+		access_exec(t, conn, "ROLLBACK")
+		testing.expect_value(t, access_role(conn), "")
+	}
+	testing.expect_value(t, access_role_of(&store.default_session), "")
 	// Its own table: it grants and makes policies there.
 	run_done(t, store, "CREATE TABLE own_t (a INT)")
 	run_done(t, store, "INSERT INTO own_t VALUES (-1), (1)")

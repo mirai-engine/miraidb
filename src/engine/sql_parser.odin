@@ -286,14 +286,16 @@ parse_statement :: proc(p: ^Parser) -> Statement {
 	}
 	if p_is_keyword(p, "set") {
 		p_advance(p)
-		// SET [SESSION] ROLE name | NONE: PostgreSQL's current role.
-		if p_is_keyword(p, "role") || p_is_keyword(p, "session") {
+		// SET [SESSION | LOCAL] ROLE name | NONE: PostgreSQL's current role.
+		if p_is_keyword(p, "role") || p_is_keyword(p, "session") || p_is_keyword(p, "local") {
 			lexer, saved := p_mark(p)
-			p_match_keyword(p, "session")
-			if p_match_keyword(p, "role") {
+			local := !p_match_keyword(p, "session") && p_match_keyword(p, "local")
+			// SET role = x and SET role TO x are the variable's generic form,
+			// which parse_set reads.
+			if p_match_keyword(p, "role") && !p_is_punct(p, "=") && !p_is_keyword(p, "to") {
 				def := new(Pg_Object_Def, p.alloc)
 				def.kind = .Set_Role
-				def.op = "set"
+				def.op = local ? "local" : "set"
 				def.name = strings.to_lower(p_ident_or_keyword(p), p.alloc)
 				return Pg_Utility_Stmt{kind = .Pg_Object, object = def}
 			}

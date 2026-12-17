@@ -1335,6 +1335,14 @@ sql_exec_set :: proc(session: ^Session, stmt: Set_Stmt, params: []Value, locked 
 	set_ctx := eval_context(Eval_Ctx{params = params})
 	value, eval_err := eval_expr(&set_ctx, stmt.value)
 	if eval_err.kind != .None do return {}, eval_err
+	if strings.equal_fold(stmt.name, "role") && client_untrusted(store) {
+		// The current role decides grants and policies: SET role = ... asks
+		// what SET ROLE asks (DE-123).
+		check_tx := tx != nil ? tx : tx_begin_read_in(session)
+		check_err := pg_role_take_check(check_tx, strings.to_lower(value_to_text(value), context.temp_allocator))
+		if tx == nil do tx_end(check_tx)
+		if check_err.kind != .None do return {}, check_err
+	}
 	if strings.equal_fold(stmt.name, "identity") {
 		// A client is the identity its token proved; naming another is the host's.
 		if client_untrusted(store) do return {}, client_authority_refusal("SET identity")

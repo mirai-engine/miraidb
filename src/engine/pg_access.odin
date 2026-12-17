@@ -141,6 +141,24 @@ pg_role_allows :: proc(tx: ^Tx, role, table, action: string) -> bool {
 	return false
 }
 
+// pg_role_take_check says whether the running client may take the role `name`
+// as its current role: the role exists, and a client the server does not trust
+// takes only one its identity holds; the superuser takes any. The session
+// variable `role` decides grants and policies, so every way of writing it asks
+// here: SET ROLE, SET LOCAL ROLE, SET role = ... and set_config('role', ...)
+// (DE-123). Dropping a role (NONE) needs no check.
+pg_role_take_check :: proc(tx: ^Tx, name: string) -> Error {
+	if name == "none" do return ERROR_NONE
+	if !pg_role_exists(tx, name) do return errf(.Invalid_Argument, "role \"%s\" does not exist", name)
+	if !client_untrusted(tx.store) do return ERROR_NONE
+	identity := identity_text(session_identity(tx_session(tx)))
+	defer delete(identity)
+	holds, err := pg_access_rows(tx, "SELECT 1 FROM _role WHERE role = ? AND (identity = ? OR identity = '*')", []Value{value_string(name), value_string(identity)})
+	if err.kind != .None do return err
+	if holds == 0 do return errf(.Permission_Denied, "permission denied to set role \"%s\"", name)
+	return ERROR_NONE
+}
+
 sql_exec_pg_access :: proc(tx: ^Tx, def: ^Pg_Object_Def) -> (Sql_Result, Error) {
 	// No catalog_scope here: inside one every caller looks trusted, and who
 	// may do what is decided below. The writes go through pg_quiet_run,
@@ -203,15 +221,9 @@ sql_exec_pg_access :: proc(tx: ^Tx, def: ^Pg_Object_Def) -> (Sql_Result, Error) 
 			if err := session_set_variable(session, "role", value_string("none")); err.kind != .None do return {}, err
 			return ack, ERROR_NONE
 		}
-		if !pg_role_exists(tx, def.name) do return {}, errf(.Invalid_Argument, "role \"%s\" does not exist", def.name)
-		// The superuser takes any role; a client only one its identity holds.
-		if client_untrusted(tx.store) {
-			identity := identity_text(session_identity(session))
-			defer delete(identity)
-			holds, err := pg_access_rows(tx, "SELECT 1 FROM _role WHERE role = ? AND (identity = ? OR identity = '*')", []Value{value_string(def.name), value_string(identity)})
-			if err.kind != .None do return {}, err
-			if holds == 0 do return {}, errf(.Permission_Denied, "permission denied to set role \"%s\"", def.name)
-		}
+		if err := pg_role_take_check(tx, def.name); err.kind != .None do return {}, err
+		// SET LOCAL ROLE lasts to the end of its transaction, as SET LOCAL does.
+		if def.op == "local" do session_local_save(session, tx, "role")
 		if err := session_set_variable(session, "role", value_string(def.name)); err.kind != .None do return {}, err
 	}
 	return ack, ERROR_NONE
