@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Microsoft.Data.Sqlite and EF Core without a bundled SQLite: SQLitePCLRaw's
+       sqlite3 provider loads sqlite3.dll from the program's directory, where
+       scripts/sqlite_drivers.py puts the facade or SQLite. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Data.Sqlite.Core" Version="10.0.*" />
+    <PackageReference Include="Microsoft.EntityFrameworkCore.Sqlite.Core" Version="10.0.*" />
+    <PackageReference Include="SQLitePCLRaw.provider.sqlite3" Version="2.1.*" />
+  </ItemGroup>
+</Project>

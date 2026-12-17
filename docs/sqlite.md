@@ -190,7 +190,15 @@ copy and rename, each with SQLite's answer. `scripts/sqlite_migrations.py`
 the table, a downgrade by one and to base) and Django (the migrations of
 `auth` and `contenttypes` and of an app, its ORM, a hand-written migration that
 renames, retypes and drops columns, `inspectdb` and a migration back to zero).
-A generated column does not yet
+`scripts/sqlite_drivers.py` (a gate; a language without its toolchain
+is skipped) builds a program per language against `sqlite3` itself, not a copy
+it compiles in, and runs it on the facade and on SQLite: rusqlite, Go's
+`database/sql` with mattn/go-sqlite3 (`libsqlite3` tag), and
+Microsoft.Data.Sqlite with Entity Framework Core (migrations, LINQ,
+`ExecuteUpdate`, transactions). A table whose name starts with `_` is the
+user's, as in SQLite, unless it is one of the engine's own catalogs
+(`engine_table`): Entity Framework's `__EFMigrationsHistory` is an ordinary
+table in `sqlite_master` and in the file. A generated column does not yet
 survive a reopen of a file the facade wrote: the table is declared again from
 the engine's model, which writes it as a plain column.
 

@@ -1,0 +1,13 @@
+[package]
+name = "miraidb-driver-rust"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# rusqlite without `bundled`: it links the system's sqlite3 (an import
+# library the gate makes), and runs on whichever sqlite3.dll sits next to it.
+[dependencies]
+rusqlite = { version = "0.37", features = ["functions", "blob", "backup", "collation", "column_decltype"] }
+
+[profile.dev]
+debug = false

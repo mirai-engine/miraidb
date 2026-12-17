@@ -49,3 +49,10 @@ __pycache__/
 
 # asan_smoke.py workspace
 /_asan_smoke/
+
+# what restoring and building the driver programs leaves in their folders
+# (scripts/sqlite_drivers.py builds into bin/drivers)
+/scripts/drivers/*/obj/
+/scripts/drivers/*/bin/
+/scripts/drivers/*/node_modules/
+/scripts/drivers/rust/target/

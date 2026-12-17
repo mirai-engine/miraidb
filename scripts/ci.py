@@ -214,6 +214,11 @@ def build_gates(args: argparse.Namespace) -> list[Gate]:
                 gates.append(Gate("Alembic and Django on the facade", [args.windows_python, "scripts/sqlite_migrations.py"]))
             else:
                 print("ci: Alembic or Django is not installed for the Windows Python; skipping the migrations gate")
+            # Drivers of other languages on the facade (DE-95, DE-96): rusqlite,
+            # Go's mattn/go-sqlite3, Microsoft.Data.Sqlite and Entity Framework
+            # Core, each linked against sqlite3 and run on the facade and on
+            # SQLite. A missing toolchain is skipped by the gate itself.
+            gates.append(Gate("Drivers of other languages on the facade", [args.windows_python, "scripts/sqlite_drivers.py"]))
             # Two processes on one SQLite file, through the facade and through
             # SQLite itself: SQLite's locks and change counter, across processes.
             gates.append(
