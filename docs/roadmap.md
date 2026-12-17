@@ -37,7 +37,7 @@ that way.
 |---|---|---|---|---|
 | 32 | **D37 — catching up with a shared file** | Five processes on one file run `multiwrite01` in ~1.3× SQLite's time: the stalls are traced and the locks held as SQLite holds them, mptest's own tables are patched, a connection setting takes no lock and a commit no longer copies the file per page (DE-43). Speed only: the schema changes still re-encode the file, and a connection catches up by reading it whole. | M | — |
 | 33 | **S8 — the rest of the C API** | Done (Phase 3.6): all 306 functions SQLite's `sqlite.h.in` declares are exported, counted against that header. | — | — |
-| 34 | **D39 — PostgreSQL's surface** | A probe gate for the dialect, the catalog drivers and ORMs read, PostgreSQL's spelling of grants and policies. | L | — |
+| 34 | **D39 — PostgreSQL's surface** | The probe gate, the catalog drivers and ORMs read and PostgreSQL's spelling of grants and policies are done (Phase 3); left is a cancel request that stops the running statement. | S | — |
 | 35 | **D40 — two writers** | A transaction holds the write lock until it commits; stage without it and conflict at commit. | L | — |
 
 ## C. Hardening and release

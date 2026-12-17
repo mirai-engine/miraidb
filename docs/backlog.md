@@ -53,7 +53,7 @@ Rules for this file:
 | D36 | closed: the planner reads a partial index the query implies and an expression index for an equality, a range, an ORDER BY or a join on its expression; `test_partial_and_expression_indexes_answer_as_sqlite`, `scripts/plan_check.py` | — | — |
 | D37 | `multiwrite01` is ~1.3× SQLite (speed only): the schema changes still re-encode the file, and a connection catches up by reading it whole | schema changes the mirror patches, a catch-up by pages, time it in CI | M |
 | S8 | the `sqlite3_*` facade exports all 306 functions SQLite's `sqlite.h.in` declares | done (3.6): the WAL and snapshot calls answer as a rollback-journal database does; WAL itself is DE-85 | — |
-| D39 | PostgreSQL's surface is not measured in CI; its catalog is `pg_tables` only | a probe gate, the catalog drivers and ORMs read, PostgreSQL's `GRANT` and `CREATE POLICY` | L |
+| D39 | `scripts/pg_gaps.py --check` measures PostgreSQL's surface in CI (dialect 95/95, catalog 28/28, access 17/17); psycopg and SQLAlchemy run against the server (`scripts/pg_drivers.py`); `GRANT`, `REVOKE`, `CREATE POLICY` and `SET ROLE` are PostgreSQL's | a cancel request that stops the running statement | S |
 | D40 | a transaction holds the store's write lock until it commits | two writers that stage at once and conflict only at commit | L |
 | D35 | diagnostics: closed | — | — |
 
@@ -837,11 +837,13 @@ misses nothing the probes ask. The dialect (Phase 3.4) has sequences and
 SERIAL on any column, comments, enums, regular expressions, the string and
 date functions, typed literals and intervals, `DISTINCT ON`, `PREPARE` and
 `EXECUTE`, PostgreSQL's NULL order over the wire, and the clauses drivers
-send; it still misses domains, functions and `DO`, schemas, partitions, some
-JSON operators and exact decimals (3.3).
-Grants and policies have the engine's own spelling.
+send; since Phase 3.3 and 3.4 also exact `numeric`, `VARCHAR(n)`,
+`TIMESTAMPTZ`, schemas, domains, SQL and PL/pgSQL functions, `DO`, a
+`PARTITION BY` table and the jsonb operators. Roles, `GRANT`/`REVOKE`,
+row level security and `SET ROLE` take PostgreSQL's spelling over the engine's
+grants and policies (`src/engine/pg_access.odin`).
 
-A real driver and a real ORM run in CI (`scripts/pg_drivers.py`, 54 checks,
+A real driver and a real ORM run in CI (`scripts/pg_drivers.py`, 66 checks,
 each holding against PostgreSQL 18 with `--reference`): psycopg 3 with its
 parameters in text and binary, `= ANY(%s)`, COPY through libpq and prepared
 statements; SQLAlchemy 2's `create_all`, its reflection of a schema through
@@ -857,7 +859,8 @@ counted figure written in the docs, as `scripts/sqlite_gaps.py` does; `pg_type`,
 `information_schema` tables answer what psycopg and SQLAlchemy's reflection
 read, with a gate that reflects a schema through them (done: `pg_drivers.py`); `GRANT`, `REVOKE` and
 `CREATE POLICY` parse as PostgreSQL writes them onto the grants and policies the
-engine has; a cancel request stops the running statement.
+engine has (done, Phase 3.4); a cancel request stops the running statement
+(left).
 
 ## D40 — Two writers
 
