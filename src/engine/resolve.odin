@@ -37,6 +37,12 @@ Res_Walk :: struct {
 	// bindings, when given, take the column each reference names among its
 	// own query's sources (res_bind_column).
 	bindings: ^Statement_Bindings,
+	// describe makes the names a select collects the ones the executor gives
+	// its result (sql_describe_columns): a `*` leaves out the right side's
+	// copy of a USING column, an expression is named as
+	// projection_name names it, and what the pass cannot list as the executor
+	// would (a NATURAL join, a program's virtual table) leaves it incomplete.
+	describe: bool,
 }
 
 // Res_Scope is one query's relations and the aliases its projections give,
@@ -71,6 +77,9 @@ Res_Source :: struct {
 	// qualified_only is set on an upsert's `excluded`: it answers a name
 	// written with its qualifier, never a bare one.
 	qualified_only: bool,
+	// vtab is set for a program's virtual table, whose hidden columns the
+	// pass lists.
+	vtab:    bool,
 	// ident is the schema's identity of a table of the database
 	// (Table_Schema.ident), whose columns are `columns` in their order; 0 for
 	// anything else, which a link does not name. schema is that table's, read
@@ -258,7 +267,7 @@ res_table_source :: proc(table: ^Table, alias: string) -> Res_Source {
 res_vtab_source :: proc(vtab: ^Vtab, alias: string) -> Res_Source {
 	columns := make([]string, len(vtab.columns), context.temp_allocator)
 	for column, i in vtab.columns do columns[i] = column.name
-	return Res_Source{name = vtab.name, alias = alias, columns = columns, known = true, table = true}
+	return Res_Source{name = vtab.name, alias = alias, columns = columns, known = true, table = true, vtab = true}
 }
 
 @(private)
@@ -429,7 +438,7 @@ res_view_columns :: proc(walk: ^Res_Walk, sql: string) -> ([]string, bool) {
 	}
 	defer tree_give(walk.tx, tree)
 	query := tree.query
-	inner := Res_Walk{tx = walk.tx, depth = walk.depth + 1, alloc = arena_allocator_owned(&query.arena)}
+	inner := Res_Walk{tx = walk.tx, depth = walk.depth + 1, alloc = arena_allocator_owned(&query.arena), describe = walk.describe}
 	inner.scopes = make([dynamic]Res_Scope, 0, 4, context.temp_allocator)
 	inner.ctes = make([dynamic]Res_Cte, 0, 2, context.temp_allocator)
 	names := make([dynamic]string, 0, 4, context.temp_allocator)
@@ -493,16 +502,30 @@ res_select :: proc(walk: ^Res_Walk, select: ^Select_Stmt, names: ^[dynamic]strin
 		}
 		if !is_star {
 			res_expr(walk, item.expr)
-			if names != nil do append(names, res_item_name(item))
+			if names != nil do append(names, walk.describe ? res_described_name(walk, item) : res_item_name(item))
 			continue
 		}
-		for source in scope.sources {
+		if walk.describe && scope.natural do complete = false
+		for source, index in scope.sources {
 			if len(qualifier) > 0 && !res_source_named(source, qualifier) do continue
-			if !source.known {
+			if !source.known || walk.describe && source.vtab {
 				complete = false
 				continue
 			}
-			if names != nil do for column in source.columns do append(names, column)
+			if names == nil do continue
+			if !walk.describe {
+				for column in source.columns do append(names, column)
+				continue
+			}
+			// As expand_projections lists them: a bare `*` does not repeat the
+			// right side's USING columns. (Only a virtual table's columns are
+			// hidden, and it is left out above.)
+			merged: []string
+			if len(qualifier) == 0 && index > 0 && index - 1 < len(select.joins) do merged = select.joins[index - 1].using_columns
+			for column in source.columns {
+				if column_in_names(column, merged) do continue
+				append(names, column)
+			}
 		}
 	}
 	walk.scopes[len(walk.scopes) - 1].aliases = aliases[:]
@@ -533,6 +556,19 @@ res_item_name :: proc(item: Select_Item) -> string {
 		if column, ok := item.expr^.(Column_Expr); ok do return column.name
 	}
 	return item.text
+}
+
+// res_described_name is the name the executor gives a select item
+// (projection_name): its alias, the column it names, or under SQLite's names
+// its text, and PostgreSQL's ?column? otherwise.
+@(private)
+res_described_name :: proc(walk: ^Res_Walk, item: Select_Item) -> string {
+	if len(item.alias) > 0 do return item.alias
+	if item.expr != nil {
+		if column, ok := item.expr^.(Column_Expr); ok do return column.name
+	}
+	if walk.tx.store != nil && walk.tx.store.sqlite_names && len(item.text) > 0 do return item.text
+	return "?column?"
 }
 
 @(private)

@@ -53,6 +53,17 @@ Embed_Statement :: struct {
 	// columns before the first step and it ran then: that first step answers
 	// it, as SQLite's step is where a runtime error is reported.
 	pending: Error,
+	// stepped is set by a step and cleared by a reset: a statement is active
+	// (SQLite's word) once stepped, not because a program asked for its
+	// columns first (DE-117).
+	stepped: bool,
+	// described are the result columns before the first step, named from the
+	// tree (sql_describe_columns) or, when it cannot tell, from a run whose
+	// rows are dropped; described_ready says they were looked for since the
+	// last reset, described_known that they answer.
+	described:       []string,
+	described_ready: bool,
+	described_known: bool,
 }
 
 Embed_Conn :: struct {
@@ -240,12 +251,6 @@ embed_close :: proc(conn: ^Embed_Conn) {
 	free(conn)
 }
 
-// embed_statement_active reports a statement that stepped and has neither
-// reached its end nor been reset: what SQLite calls an active statement.
-embed_statement_active :: proc(stmt: ^Embed_Statement) -> bool {
-	return stmt != nil && stmt.started && !stmt.done
-}
-
 embed_error :: proc(conn: ^Embed_Conn) -> string {
 	if conn == nil do return "no connection"
 	if conn.last_error.kind == .None do return ""
@@ -301,10 +306,12 @@ embed_sql :: proc(stmt: ^Embed_Statement) -> string {
 	return stmt.sql
 }
 
-// embed_busy reports a statement that has started and not reached its end: the
-// state sqlite3_stmt_busy names.
+// embed_busy reports a statement that stepped and has neither reached its end
+// nor been reset: the state sqlite3_stmt_busy names, and what SQLite calls an
+// active statement (a function cannot be redefined beside one). Asking for the
+// columns first does not make it so (DE-117).
 embed_busy :: proc(stmt: ^Embed_Statement) -> bool {
-	return stmt != nil && stmt.started && !stmt.done
+	return stmt != nil && stmt.stepped && stmt.started && !stmt.done
 }
 
 // embed_has_row reports whether the last step produced a row the column calls
@@ -658,6 +665,7 @@ embed_finalize :: proc(stmt: ^Embed_Statement) {
 	delete(stmt.params)
 	sql_result_destroy(&stmt.result)
 	error_free(&stmt.pending)
+	embed_described_drop(stmt)
 	free(stmt)
 }
 
@@ -797,8 +805,12 @@ embed_reset :: proc(stmt: ^Embed_Statement) {
 	sql_result_destroy(&stmt.result)
 	error_free(&stmt.pending)
 	stmt.started = false
+	stmt.stepped = false
 	stmt.done = false
 	stmt.row = 0
+	// The catalog may change before the next run: its columns are looked
+	// for again.
+	embed_described_drop(stmt)
 	embed_succeed(stmt.conn)
 }
 
@@ -862,6 +874,8 @@ embed_start :: proc(stmt: ^Embed_Statement) -> Error {
 			return embed_fail(stmt.conn, reprepare_err)
 		}
 	}
+	// A parameter nothing was bound to reads as NULL, as SQLite reads it.
+	for len(stmt.params) < stmt.prepared.param_count do append(&stmt.params, value_null())
 	result, exec_err := embed_run(stmt.conn, stmt.prepared, stmt.params[:])
 	if exec_err.kind != .None {
 		// BUSY leaves the statement to run again: SQLite's next step retries
@@ -882,6 +896,7 @@ embed_start :: proc(stmt: ^Embed_Statement) -> Error {
 embed_step :: proc(stmt: ^Embed_Statement) -> (has_row: bool, err: Error) {
 	if stmt == nil do return false, errf(.Invalid_Argument, "no statement")
 	stmt.steps += 1
+	stmt.stepped = true
 	counts := prepared_counts_changes(stmt.prepared)
 	if stmt.pending.kind != .None {
 		// The error the early run met is this step's, and the caller's.
@@ -909,14 +924,75 @@ embed_step :: proc(stmt: ^Embed_Statement) -> (has_row: bool, err: Error) {
 
 embed_column_count :: proc(stmt: ^Embed_Statement) -> int {
 	if stmt == nil do return 0
-	if !stmt.started && embed_is_query(stmt.sql) {
+	if !stmt.started {
+		if names, known := embed_described(stmt); known do return len(names)
+	}
+	return len(stmt.result.columns)
+}
+
+// embed_described answers the result columns of a statement that has not run
+// since it was prepared or reset (DE-117). SQLite knows them from the program
+// it prepared; here the tree and the catalog tell them (sql_describe_columns),
+// so a write's RETURNING and a query with unbound parameters answer before the
+// first step, and nothing runs. A statement the description cannot be sure of
+// is run as before: once, here, when it has no parameters, and the steps read
+// that run (`known` is then false and the run's columns answer); with
+// parameters, with them as bound and NULL for the rest, as SQLite reads an
+// unbound one, and only its column names are kept.
+@(private)
+embed_described :: proc(stmt: ^Embed_Statement) -> (names: []string, known: bool) {
+	if stmt.described_ready do return stmt.described, stmt.described_known
+	conn := stmt.conn
+	prepared := stmt.prepared
+	if prepared != nil && !prepared.is_pragma && !prepared.ignored {
+		tx := embed_current_tx(conn)
+		if !prepared_stale(conn.store, prepared, tx) {
+			own := tx == nil
+			if own do tx = tx_begin_read_in(&conn.session)
+			names, known = sql_describe_columns(tx, &prepared.query.statement, arena_allocator_guarded(&prepared.query.arena))
+			if own do tx_end(tx)
+			if known {
+				stmt.described, stmt.described_ready, stmt.described_known = names, true, true
+				return names, true
+			}
+		}
+	}
+	// A statement that cannot answer rows has none, and does not run here.
+	if !embed_is_query(stmt.sql) {
+		stmt.described_ready, stmt.described_known = true, true
+		return nil, true
+	}
+	if prepared == nil || prepared.param_count == 0 || prepared.is_pragma {
 		if start_err := embed_start(stmt); start_err.kind != .None {
 			error_free(&stmt.pending)
 			stmt.pending = start_err
-			return 0
+			// BUSY leaves the statement to run again, and its columns to
+			// be looked for again.
+			if start_err.kind != .Locked do stmt.described_ready, stmt.described_known = true, true
+			return nil, true
 		}
+		return nil, false
 	}
-	return len(stmt.result.columns)
+	params := make([]Value, prepared.param_count, context.temp_allocator)
+	for &value, i in params do value = i < len(stmt.params) ? stmt.params[i] : value_null()
+	result, run_err := embed_run(conn, prepared, params)
+	stmt.described_ready, stmt.described_known = true, true
+	if run_err.kind != .None {
+		error_free(&run_err)
+		return nil, true
+	}
+	defer sql_result_destroy(&result)
+	stmt.described = make([]string, len(result.columns))
+	for column, i in result.columns do stmt.described[i] = strings.clone(column)
+	return stmt.described, true
+}
+
+@(private)
+embed_described_drop :: proc(stmt: ^Embed_Statement) {
+	for name in stmt.described do delete(name)
+	delete(stmt.described)
+	stmt.described = nil
+	stmt.described_ready, stmt.described_known = false, false
 }
 
 // embed_column_value returns the whole typed value of a column, which blob
@@ -927,11 +1003,10 @@ embed_column_value :: proc(stmt: ^Embed_Statement, index: int) -> (Value, bool) 
 
 embed_column_name :: proc(stmt: ^Embed_Statement, index: int) -> string {
 	if stmt == nil || index < 0 do return ""
-	if !stmt.started && embed_is_query(stmt.sql) {
-		if start_err := embed_start(stmt); start_err.kind != .None {
-			error_free(&stmt.pending)
-			stmt.pending = start_err
-			return ""
+	if !stmt.started {
+		if names, known := embed_described(stmt); known {
+			if index >= len(names) do return ""
+			return names[index]
 		}
 	}
 	if index >= len(stmt.result.columns) do return ""

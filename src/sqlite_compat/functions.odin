@@ -244,7 +244,7 @@ function_destroy :: proc(fn: ^Function) {
 @(private)
 db_has_active_statement :: proc(db: ^Database) -> bool {
 	for _, stmt in db.statements {
-		if engine.embed_statement_active(stmt.stmt) do return true
+		if engine.embed_busy(stmt.stmt) do return true
 	}
 	return false
 }

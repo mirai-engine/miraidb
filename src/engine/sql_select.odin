@@ -1947,6 +1947,7 @@ statement_limit :: proc(ctx: ^Eval_Ctx, limit_expr, offset_expr: ^Expr) -> (limi
 		value, eval_err := eval_expr(ctx, offset_expr)
 		if eval_err.kind != .None do return -1, 0, eval_err
 		parsed, ok := value_to_i64(value)
+		if !ok && sqlite_rules_on() do return -1, 0, errf(.Invalid_Type, "datatype mismatch")
 		if !ok do return -1, 0, errf(.Invalid_Argument, "OFFSET must be an integer")
 		if parsed < 0 && postgres do return -1, 0, errf(.Invalid_Argument, "OFFSET must not be negative")
 		if parsed > 0 do offset = int(parsed)
@@ -1955,6 +1956,9 @@ statement_limit :: proc(ctx: ^Eval_Ctx, limit_expr, offset_expr: ^Expr) -> (limi
 		value, eval_err := eval_expr(ctx, limit_expr)
 		if eval_err.kind != .None do return -1, 0, eval_err
 		parsed, ok := value_to_i64(value)
+		// SQLite answers SQLITE_MISMATCH for a LIMIT that is no integer (NULL
+		// from an unbound parameter too).
+		if !ok && sqlite_rules_on() do return -1, 0, errf(.Invalid_Type, "datatype mismatch")
 		if !ok do return -1, 0, errf(.Invalid_Argument, "LIMIT must be an integer")
 		if parsed < 0 && postgres do return -1, 0, errf(.Invalid_Argument, "LIMIT must not be negative")
 		if parsed >= 0 do limit = int(parsed)

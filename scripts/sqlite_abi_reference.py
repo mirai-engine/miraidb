@@ -78,6 +78,7 @@ SIGNATURES = {
     "sqlite3_bind_text": ([c_void_p, c_int, c_char_p, c_int, c_void_p], c_int),
     "sqlite3_bind_blob": ([c_void_p, c_int, c_char_p, c_int, c_void_p], c_int),
     "sqlite3_column_count": ([c_void_p], c_int),
+    "sqlite3_column_type": ([c_void_p, c_int], c_int),
     "sqlite3_column_name": ([c_void_p, c_int], c_char_p),
     "sqlite3_column_decltype": ([c_void_p, c_int], c_char_p),
     "sqlite3_column_table_name": ([c_void_p, c_int], c_char_p),
@@ -253,6 +254,44 @@ def observe(lib) -> dict[str, object]:
         lib.sqlite3_finalize(statement)
     exec_(b"COMMIT")
 
+    # The columns before the first step are the prepared statement's, not a
+    # run's (DE-117): a RETURNING names its columns and writes nothing until
+    # it steps, unbound parameters do not hide the columns (and read as NULL
+    # when it runs), and a statement only prepared is not active, so a
+    # function can still be redefined.
+    for sql in (
+        b"INSERT INTO t (v) VALUES (5) RETURNING id, v * 2 AS twice",
+        b"DELETE FROM t WHERE id = 99 RETURNING *",
+        b"UPDATE t SET v = v WHERE id = ?1 RETURNING v + 1",
+        b"SELECT ?1 + 1, v FROM t WHERE id = ?2",
+        b"WITH c AS (SELECT 1 AS one) SELECT * FROM c, t",
+        b"SELECT * FROM t JOIN t AS u USING (id)",
+    ):
+        described = prepare(sql)
+        names = [lib.sqlite3_column_name(described, i) for i in range(lib.sqlite3_column_count(described))]
+        seen[f"columns before step: {sql.decode()}"] = (names, lib.sqlite3_stmt_busy(described))
+        lib.sqlite3_finalize(described)
+    counted = prepare(b"SELECT count(*) FROM t")
+    lib.sqlite3_step(counted)
+    seen["rows after statements only described"] = lib.sqlite3_column_int64(counted, 0)
+    lib.sqlite3_finalize(counted)
+    unbound = prepare(b"SELECT ?1 IS NULL, ?2")
+    seen["unbound parameters run as NULL"] = (
+        lib.sqlite3_step(unbound), lib.sqlite3_column_int64(unbound, 0), lib.sqlite3_column_type(unbound, 1))
+    lib.sqlite3_finalize(unbound)
+    limited = prepare(b"SELECT v FROM t LIMIT ?")
+    seen["an unbound LIMIT"] = lib.sqlite3_step(limited)
+    lib.sqlite3_finalize(limited)
+    keep = []
+    held = prepare(b"SELECT v FROM t")
+    lib.sqlite3_column_count(held)
+    keep.append(sqlite_abi_functions.FUNC(lambda ctx, argc, argv: lib.sqlite3_result_int64(ctx, 7)))
+    seen["create_function_v2 beside a statement only prepared"] = lib.sqlite3_create_function_v2(
+        db, b"seven", 0, 1, None, keep[-1], None, None, None)
+    lib.sqlite3_step(held)
+    seen["create_function_v2 beside a statement that stepped"] = lib.sqlite3_create_function_v2(
+        db, b"seven", 0, 1, None, keep[-1], None, None, None)
+    lib.sqlite3_finalize(held)
     # A zero blob holds n zero bytes.
     exec_(b"CREATE TABLE b (x BLOB)")
     insert = prepare(b"INSERT INTO b (x) VALUES (?)")

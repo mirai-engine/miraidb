@@ -1,5 +1,6 @@
 package engine
 
+import "core:mem"
 import "core:strings"
 
 // --- Where a result column comes from --------------------------------------
@@ -29,6 +30,68 @@ Column_Origin :: struct {
 	// cast_type is, for a column that is a CAST, the type it names: what a
 	// CREATE TABLE ... AS SELECT reads the column's affinity from.
 	cast_type: string,
+}
+
+// sql_describe_columns names the result columns of `statement` from its tree
+// and the catalog `tx` sees, without running it: what sqlite3_column_count and
+// sqlite3_column_name answer before the first step, as SQLite answers them from
+// the prepared program (DE-117). A write names the columns of its RETURNING,
+// and none without one. `known` is false when the description cannot be sure
+// (a table function, a NATURAL join, a source whose columns only running it
+// tells): the caller then has to find out otherwise. What the walk rewrites in
+// the tree (resolve.odin) goes to `tree_alloc`, the tree's own arena; the names
+// are `alloc`'s.
+sql_describe_columns :: proc(tx: ^Tx, statement: ^Statement, tree_alloc: mem.Allocator, alloc := context.allocator) -> (names: []string, known: bool) {
+	if tx == nil || statement == nil do return nil, false
+	walk := Res_Walk{tx = tx, alloc = tree_alloc, describe = true}
+	walk.scopes = make([dynamic]Res_Scope, 0, 4, context.temp_allocator)
+	walk.ctes = make([dynamic]Res_Cte, 0, 2, context.temp_allocator)
+	found := make([dynamic]string, 0, 8, context.temp_allocator)
+	complete := false
+	#partial switch &s in statement^ {
+	case Select_Stmt:
+		complete = res_select(&walk, &s, &found)
+	case With_Stmt:
+		complete = res_with(&walk, s.ctes, s.recursive, &s.select_stmt, &found)
+	case Insert_Stmt:
+		complete = describe_returning(tx, s.table, s.returning, &found)
+	case Update_Stmt:
+		complete = describe_returning(tx, s.table, s.returning, &found)
+	case Delete_Stmt:
+		complete = describe_returning(tx, s.table, s.returning, &found)
+	case:
+		return nil, false
+	}
+	if !error_drop(walk.err) || !complete do return nil, false
+	names = make([]string, len(found), alloc)
+	for name, i in found do names[i] = strings.clone(name, alloc)
+	return names, true
+}
+
+// describe_returning names a write's RETURNING columns as returning_prepare
+// names them when it runs: `*` is every column of the table, an item its
+// alias, the column it names or its text. A write without one has none.
+@(private)
+describe_returning :: proc(tx: ^Tx, table_name: string, returning: ^Returning, names: ^[dynamic]string) -> bool {
+	if returning == nil do return true
+	table := tx_table_probe(tx, table_name)
+	if table == nil do return false
+	for item in returning.items {
+		if item.star {
+			for column in table.schema.columns do append(names, column.name)
+			continue
+		}
+		name := item.alias
+		if name == "" && item.expr != nil {
+			if column, is_column := item.expr^.(Column_Expr); is_column {
+				name = column.name
+			} else {
+				name = item.text
+			}
+		}
+		append(names, name)
+	}
+	return true
 }
 
 // sql_describe_declared answers, for each result column of `select`, the type

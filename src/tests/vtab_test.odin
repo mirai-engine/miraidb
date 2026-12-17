@@ -126,7 +126,13 @@ test_program_virtual_tables :: proc(t: ^testing.T) {
 		ctx = &memo, connect = memo_connect, scan = memo_scan, update = memo_update,
 	})))
 
-	// The argument binds the HIDDEN column, and `*` leaves it out.
+	// The argument binds the HIDDEN column, and `*` leaves it out, also in
+	// the columns counted before the first step (DE-117).
+	before := db.embed_prepare(conn, "SELECT * FROM numbers(4)")
+	if testing.expect(t, before != nil) {
+		testing.expect_value(t, db.embed_column_count(before), 1)
+		db.embed_finalize(before)
+	}
 	numbers := vt_ints(t, conn, "SELECT * FROM numbers(4)")
 	testing.expect(t, len(numbers) == 4 && numbers[3] == 4)
 	delete(numbers)
