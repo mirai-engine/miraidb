@@ -65,6 +65,64 @@ sql_exec_create_type :: proc(tx: ^Tx, stmt: Create_Type_Stmt) -> (Sql_Result, Er
 	return Sql_Result{kind = .Ack, commit_seq = tx.store.commit_seq}, ERROR_NONE
 }
 
+// sql_quoted_name is a name in double quotes, a quote in it doubled.
+sql_quoted_name :: proc(name: string) -> string {
+	escaped, _ := strings.replace_all(name, "\"", "\"\"", context.temp_allocator)
+	return strings.concatenate({"\"", escaped, "\""}, context.temp_allocator)
+}
+
+// sql_alter_column_attribute is PostgreSQL's ALTER COLUMN SET DEFAULT, DROP
+// DEFAULT, SET NOT NULL and DROP NOT NULL: the table's schema with that column
+// changed, through the same rebuild as every ALTER. SET NOT NULL is refused
+// while a row holds NULL there, and a key column keeps its NOT NULL.
+sql_alter_column_attribute :: proc(tx: ^Tx, table: string, stmt: Alter_Change) -> Error {
+	current, current_err := tx_table(tx, table)
+	if current_err.kind != .None do return current_err
+	index, found := schema_column_index(&current.schema, stmt.attr_column)
+	if !found do return errf(.Column_Not_Found, "column \"%s\" of relation \"%s\" does not exist", stmt.attr_column, table)
+	columns := make([]Column, len(current.schema.columns), tx.alloc)
+	copy(columns, current.schema.columns)
+	column := &columns[index]
+	switch {
+	case stmt.drop_default:
+		column.has_default = false
+		column.default_value = value_null()
+		column.default_sql = ""
+	case stmt.set_default != nil:
+		if expr_calls_a_function(stmt.set_default) && len(stmt.default_sql) > 0 {
+			// Evaluated for each row, as a CREATE TABLE's would be.
+			column.has_default = false
+			column.default_sql = strings.clone(stmt.default_sql, tx.alloc)
+		} else {
+			default_ctx := eval_context(Eval_Ctx{tx = tx})
+			value, eval_err := eval_expr(&default_ctx, stmt.set_default)
+			if eval_err.kind != .None do return eval_err
+			coerced, coerce_err := value_coerce(value, column.type)
+			if coerce_err.kind != .None do return coerce_err
+			column.has_default = true
+			column.default_value = value_clone(coerced, tx.alloc)
+			column.default_sql = ""
+		}
+	case stmt.set_not_null:
+		probe := strings.concatenate({"SELECT 1 FROM ", sql_quoted_name(table), " WHERE ", sql_quoted_name(column.name), " IS NULL LIMIT 1"}, context.temp_allocator)
+		result, probe_err := sql_execute_in_tx_params(tx, probe, nil)
+		if probe_err.kind != .None do return probe_err
+		has_null := len(result.rows) > 0
+		sql_result_destroy(&result)
+		if has_null do return errf(.Not_Null_Violation, "column \"%s\" of relation \"%s\" contains null values", column.name, table)
+		column.not_null = true
+	case stmt.drop_not_null:
+		for key in current.schema.primary_key {
+			if key == index do return errf(.Invalid_Argument, "column \"%s\" is in a primary key", column.name)
+		}
+		column.not_null = false
+	}
+	next_schema := current.schema
+	next_schema.columns = columns
+	if validate_err := schema_validate(&next_schema); validate_err.kind != .None do return validate_err
+	return tx_alter_table(tx, table, next_schema)
+}
+
 sql_exec_alter_table :: proc(tx: ^Tx, stmt: Alter_Table_Stmt) -> (Sql_Result, Error) {
 	// A program's module renames its own table.
 	if len(stmt.rename_to) > 0 && len(stmt.rename_column) == 0 {
@@ -77,6 +135,35 @@ sql_exec_alter_table :: proc(tx: ^Tx, stmt: Alter_Table_Stmt) -> (Sql_Result, Er
 	// Through the SQLite face an added column's type is an affinity too.
 	if tx.store.sqlite_names && len(stmt.column.name) > 0 {
 		stmt.column.type = sqlite_affinity_type(stmt.add_declared)
+	}
+	if stmt.change != nil && len(stmt.change.attr_column) > 0 {
+		if attr_err := sql_alter_column_attribute(tx, stmt.table, stmt.change^); attr_err.kind != .None do return {}, attr_err
+		return Sql_Result{kind = .Ack, commit_seq = tx.store.commit_seq}, ERROR_NONE
+	}
+	if stmt.change != nil && len(stmt.change.constraint_name) > 0 {
+		change := stmt.change
+		// A primary key's columns are NOT NULL first; then the key is a unique
+		// index of the constraint's name.
+		if change.constraint_primary {
+			for name in change.constraint_columns {
+				if attr_err := sql_alter_column_attribute(tx, stmt.table, Alter_Change{attr_column = name, set_not_null = true}); attr_err.kind != .None do return {}, attr_err
+			}
+		}
+		b := strings.builder_make(context.temp_allocator)
+		strings.write_string(&b, "CREATE UNIQUE INDEX ")
+		strings.write_string(&b, sql_quoted_name(change.constraint_name))
+		strings.write_string(&b, " ON ")
+		strings.write_string(&b, sql_quoted_name(stmt.table))
+		strings.write_string(&b, " (")
+		for name, i in change.constraint_columns {
+			if i > 0 do strings.write_string(&b, ", ")
+			strings.write_string(&b, sql_quoted_name(name))
+		}
+		strings.write_string(&b, ")")
+		result, index_err := sql_execute_in_tx_params(tx, strings.to_string(b), nil)
+		sql_result_destroy(&result)
+		if index_err.kind != .None do return {}, index_err
+		return Sql_Result{kind = .Ack, commit_seq = tx.store.commit_seq}, ERROR_NONE
 	}
 	if len(stmt.alter_column) > 0 {
 		if type_err := tx_alter_column_type(tx, stmt.table, stmt.alter_column, stmt.alter_type); type_err.kind != .None {
@@ -258,6 +345,18 @@ sql_exec_create_table :: proc(tx: ^Tx, stmt: Create_Table_Stmt, params: []Value)
 	checks := make([dynamic]Check_Constraint, 0, 0, tx.alloc)
 	for definition in stmt.columns {
 		for check in definition.checks do append(&checks, check)
+		// A domain's CHECK is a CHECK of each column of that type, VALUE read
+		// as the column; its NOT NULL is the column's.
+		if len(definition.type_name) > 0 {
+			if domain_check, domain_not_null, is_domain := pg_domain(tx, definition.type_name); is_domain {
+				if len(domain_check) > 0 {
+					append(&checks, Check_Constraint{name = strings.concatenate({definition.type_name, "_check"}, context.temp_allocator), sql = pg_domain_check_for(domain_check, definition.name), column = definition.name})
+				}
+				if domain_not_null {
+					if position, found := schema_column_index(&schema, definition.name); found do schema.columns[position].not_null = true
+				}
+			}
+		}
 	}
 	for constraint in stmt.constraints {
 		if constraint.is_check do append(&checks, Check_Constraint{name = constraint.name, sql = constraint.check_sql})

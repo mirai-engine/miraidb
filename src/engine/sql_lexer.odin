@@ -137,6 +137,21 @@ lexer_scan :: proc(l: ^Lexer) -> Token {
 	line := l.line
 	column := l.column
 	c := lexer_peek(l)
+	// PostgreSQL's dollar quoting, `$$ ... $$` or `$tag$ ... $tag$`: the text
+	// between is a string, quotes and all, as a function's body is written.
+	if c == '$' {
+		tag_end := l.pos + 1
+		for tag_end < len(l.src) && l.src[tag_end] != '$' && is_ident_char(l.src[tag_end]) && !(tag_end == l.pos + 1 && is_digit(l.src[tag_end])) do tag_end += 1
+		if tag_end < len(l.src) && l.src[tag_end] == '$' {
+			tag := l.src[l.pos:tag_end + 1]
+			if close := strings.index(l.src[tag_end + 1:], tag); close >= 0 {
+				body_start := tag_end + 1
+				body_end := body_start + close
+				for l.pos < body_end + len(tag) do lexer_advance(l)
+				return Token{kind = .String, text = l.src[body_start:body_end], line = line, column = column}
+			}
+		}
+	}
 
 	switch c {
 	case '\'', '"', '`':
@@ -274,6 +289,16 @@ lexer_scan :: proc(l: ^Lexer) -> Token {
 				return Token{kind = .Punct, text = "->>", line = line, column = column}
 			}
 			return Token{kind = .Punct, text = "->", line = line, column = column}
+		}
+	case '#':
+		// `#>` and `#>>` are PostgreSQL's jsonb lookups by a path of keys.
+		if lexer_peek(l) == '>' {
+			lexer_advance(l)
+			if lexer_peek(l) == '>' {
+				lexer_advance(l)
+				return Token{kind = .Punct, text = "#>>", line = line, column = column}
+			}
+			return Token{kind = .Punct, text = "#>", line = line, column = column}
 		}
 	case '@':
 		// `@>` is PostgreSQL's "contains".

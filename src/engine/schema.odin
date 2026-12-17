@@ -702,8 +702,9 @@ column_default :: proc(col: Column) -> Value {
 	if col.has_default do return col.default_value
 	if col.auto_increment do return value_int(col.sequence.start)
 	// An omitted value is NULL when the column accepts it, as SQLite and the SQL
-	// standard expect; NOT NULL columns still get a usable zero value.
-	if !col.not_null do return value_null()
+	// standard expect; NOT NULL columns still get a usable zero value, except on
+	// a PostgreSQL connection, where the NULL is refused as PostgreSQL refuses it.
+	if !col.not_null || postgres_on() do return value_null()
 	#partial switch col.type.kind {
 	case .Bool:
 		return value_bool(false)

@@ -161,6 +161,9 @@ pg_dialect_call :: proc(ctx: ^Eval_Ctx, name: string, args: []Value) -> (value: 
 	}
 	handled = true
 	switch name {
+	case "jsonb_path_json", "jsonb_path_text", "jsonb_exists", "jsonb_contains", "jsonb_build_object", "json_build_object", "jsonb_build_array", "json_build_array", "pg_jsonb_text", "pg_json_text", "to_jsonb":
+		value, err = pg_json_call(name, args)
+		return
 	case "greatest", "least":
 		// The largest (smallest) argument; NULLs are skipped, as PostgreSQL
 		// skips them, and only all NULL answers NULL.

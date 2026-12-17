@@ -38,6 +38,10 @@ Two payloads do not fit in 16 bytes and are handled explicitly:
 |---|---|---|
 | `Int128`, `Uint128` | a `u128` field forces 16-byte alignment, and the struct would round to 32 | two `u64` words in the payload, read with `value_big`, written with `value_int128`/`value_uint128` |
 | `Identity` | 32 bytes | a fixed copy behind the `ident` pointer, owned by an intern table, read with `value_identity_of` |
+| `Decimal` | a 128-bit coefficient and a scale | the coefficient as `Int128` keeps it, the scale in a byte of the padding after the tag (`Value.scale`, beside `subtype`); `#assert`s in `value.odin` keep the value at 24 bytes |
+
+Each kind has its row in the type registry (`src/engine/type_registry.odin`), an
+enumerated array a new kind cannot leave out without the build failing.
 
 The intern table is keyed by the 32 bytes, so values built from the same
 identity share one copy and compare by pointer as well as by content. It grows

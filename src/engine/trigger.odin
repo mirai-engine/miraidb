@@ -75,7 +75,13 @@ trigger_ensure :: proc(tx: ^Tx) -> Error {
 }
 
 // trigger_create records a trigger, replacing one with the same name.
-trigger_create :: proc(tx: ^Tx, stmt: Create_Trigger_Stmt) -> Error {
+trigger_create :: proc(tx: ^Tx, given: Create_Trigger_Stmt) -> Error {
+	stmt := given
+	if strings.has_prefix(stmt.body, PG_TRIGGER_FUNCTION) {
+		body, body_err := pg_trigger_function_body(tx, stmt.body[len(PG_TRIGGER_FUNCTION):])
+		if body_err.kind != .None do return body_err
+		stmt.body = strings.clone(body, tx.alloc)
+	}
 	if stmt.event != "insert" && stmt.event != "update" && stmt.event != "delete" {
 		return errf(.Sql_Syntax, "unknown trigger event %q", stmt.event)
 	}

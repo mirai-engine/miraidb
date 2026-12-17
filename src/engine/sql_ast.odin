@@ -661,6 +661,55 @@ Alter_Table_Stmt :: struct {
 	// add_text is ADD COLUMN's column definition as written, which SQLite
 	// appends to the table's CREATE text.
 	add_text:     string,
+	// change is PostgreSQL's ALTER COLUMN that keeps the type, or its ADD
+	// CONSTRAINT; nil for every other ALTER. A pointer: a Statement is copied
+	// at every level of a trigger chain, and its size is its largest kind's.
+	change: ^Alter_Change,
+}
+
+// Alter_Change is ALTER COLUMN SET DEFAULT (set_default and its text), DROP
+// DEFAULT, SET NOT NULL and DROP NOT NULL on attr_column; or ADD CONSTRAINT
+// name PRIMARY KEY|UNIQUE (columns), a unique index of that name whose
+// columns a primary key also makes NOT NULL.
+Alter_Change :: struct {
+	attr_column:   string,
+	set_default:   ^Expr,
+	default_sql:   string,
+	drop_default:  bool,
+	set_not_null:  bool,
+	drop_not_null: bool,
+	constraint_name:    string,
+	constraint_columns: []string,
+	constraint_primary: bool,
+}
+
+// Pg_Object_Def is one of PostgreSQL's objects the engine keeps in its
+// `_pg_object` catalog (pg_routines.odin): a schema, a domain, a function in
+// SQL or PL/pgSQL, or a DO block, which runs and is kept nowhere. A
+// Pg_Utility_Stmt of kind Pg_Object carries it.
+Pg_Object_Kind :: enum u8 {
+	Schema,
+	Domain,
+	Function,
+	Do,
+}
+
+Pg_Object_Def :: struct {
+	kind:          Pg_Object_Kind,
+	name:          string,
+	if_not_exists: bool,
+	or_replace:    bool,
+	// A domain: its base type's text, its CHECK (VALUE names the value) and
+	// whether it refuses NULL.
+	base_text:     string,
+	check_sql:     string,
+	not_null:      bool,
+	// A function: its parameters' names (`$n` when a parameter has none), what
+	// it returns, its language and its body; a DO block's body and language.
+	params:        []string,
+	returns:       string,
+	language:      string,
+	body:          string,
 }
 
 Create_Table_Stmt :: struct {
@@ -965,11 +1014,16 @@ Pg_Utility_Kind :: enum u8 {
 	Deallocate,
 	// DROP TYPE name [, ...]: a type CREATE TYPE made, an enum's labels too.
 	Drop_Type,
+	// CREATE SCHEMA, DOMAIN or FUNCTION, or DO: `object` (pg_routines.odin).
+	// Here and not a statement of its own: a new kind of Statement is a new
+	// call in the executor's frame, which every level of a trigger chain holds.
+	Pg_Object,
 }
 
 // Pg_Utility_Stmt is CREATE, ALTER or DROP SEQUENCE, or COMMENT ON.
 Pg_Utility_Stmt :: struct {
 	kind:          Pg_Utility_Kind,
+	object:        ^Pg_Object_Def,
 	// names is the sequences of a DROP; name the one of the others, or the
 	// object a comment is on, and column its column.
 	name:          string,
@@ -1045,6 +1099,11 @@ Create_Trigger_Stmt :: struct {
 	// instead is INSTEAD OF: the trigger of a view, whose body does the
 	// write the statement on the view asked for.
 	instead:       bool,
+	// body is the statements between BEGIN and END; for PostgreSQL's EXECUTE
+	// FUNCTION f() it is PG_TRIGGER_FUNCTION and the name, and the statements
+	// are f's, read when the trigger is created. No field of its own: this
+	// struct is copied at every level of a trigger chain, whose depth the
+	// thread's stack bounds.
 	body:          string,
 	// when_text is the optional WHEN expression, kept as text and parsed when
 	// the trigger fires with NEW and OLD in scope.
@@ -1202,6 +1261,17 @@ statement_name :: proc(statement: Statement) -> string {
 		return "TRUNCATE"
 	case Pg_Utility_Stmt:
 		switch s.kind {
+		case .Pg_Object:
+			switch s.object.kind {
+			case .Schema:
+				return "CREATE SCHEMA"
+			case .Domain:
+				return "CREATE DOMAIN"
+			case .Function:
+				return "CREATE FUNCTION"
+			case .Do:
+				return "DO"
+			}
 		case .Create_Sequence:
 			return "CREATE SEQUENCE"
 		case .Alter_Sequence:

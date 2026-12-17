@@ -358,6 +358,8 @@ pg_comment_of :: proc(tx: ^Tx, object, column: string) -> (string, bool) {
 sql_exec_pg_utility :: proc(tx: ^Tx, stmt: Pg_Utility_Stmt, params: []Value) -> (Sql_Result, Error) {
 	ack := Sql_Result{kind = .Ack, commit_seq = tx.store.commit_seq}
 	switch stmt.kind {
+	case .Pg_Object:
+		return sql_exec_pg_object(tx, stmt.object)
 	case .Create_Sequence:
 		s := stmt.sequence
 		s.name = stmt.name
@@ -494,7 +496,7 @@ pg_prepared_run :: proc(tx: ^Tx, stmt: Pg_Utility_Stmt, params: []Value) -> (Sql
 		}
 		text := strings.clone(kept.s, tx.alloc)
 		return sql_execute_in_tx_params(tx, text, args)
-	case .Create_Sequence, .Alter_Sequence, .Drop_Sequence, .Comment, .Drop_Type:
+	case .Create_Sequence, .Alter_Sequence, .Drop_Sequence, .Comment, .Drop_Type, .Pg_Object:
 	}
 	return ack, ERROR_NONE
 }

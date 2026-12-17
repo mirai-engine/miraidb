@@ -117,6 +117,7 @@ sql_execute_priced :: proc(session: ^Session, sql: string, params: []Value) -> (
 		if parse_err.kind != .None do return {}, parse_err
 		query = new(Query)
 		query^ = parsed
+		pg_schema_unqualify(session, query)
 	}
 	defer statement_cache_give(cache, sql, query, generation)
 	return sql_run_statement(session, query.statement, params, query)

@@ -458,6 +458,22 @@ parse_statement :: proc(p: ^Parser) -> Statement {
 		p_match_keyword(p, "savepoint")
 		return Savepoint_Stmt{name = p_ident(p), kind = .Release}
 	}
+	// DO [LANGUAGE l] 'body': an anonymous PL/pgSQL block, run once.
+	if p_is_keyword(p, "do") {
+		p_advance(p)
+		stmt := new(Pg_Object_Def, p.alloc)
+		stmt.kind = .Do
+		stmt.language = "plpgsql"
+		if p_match_keyword(p, "language") do stmt.language = strings.to_lower(p_ident_or_keyword(p), p.alloc)
+		if p.current.kind != .String {
+			p_fail(p, .Sql_Syntax, "DO expects a body in quotes or $$")
+			return nil
+		}
+		stmt.body = strings.clone(p.current.text, p.alloc)
+		p_advance(p)
+		if p_match_keyword(p, "language") do stmt.language = strings.to_lower(p_ident_or_keyword(p), p.alloc)
+		return Pg_Utility_Stmt{kind = .Pg_Object, object = stmt}
+	}
 	p_fail(p, .Sql_Syntax, "unknown statement %q", p.current.text)
 	return nil
 }
@@ -1000,7 +1016,38 @@ parse_alter_table :: proc(p: ^Parser) -> Statement {
 	// PostgreSQL spells it `TYPE`; both are accepted rather than one of them.
 	if p_match_keyword(p, "alter") {
 		p_match_keyword(p, "column")
-		stmt.alter_column = p_ident(p)
+		column_name := p_ident(p)
+		// SET DEFAULT x, DROP DEFAULT, SET NOT NULL, DROP NOT NULL.
+		attribute := p_is_keyword(p, "drop")
+		if p_is_keyword(p, "set") {
+			lexer, saved := p_mark(p)
+			p_advance(p)
+			attribute = !p_is_keyword(p, "data")
+			p_reset(p, lexer, saved)
+		}
+		if attribute {
+			setting := p_match_keyword(p, "set")
+			if !setting do p_advance(p)
+			stmt.change = new(Alter_Change, p.alloc)
+			stmt.change.attr_column = column_name
+			if p_match_keyword(p, "default") {
+				if setting {
+					start := token_offset(p.lexer.src, p.current.line, p.current.column)
+					stmt.change.set_default = parse_unary(p)
+					end := p.current.kind == .EOF ? len(p.lexer.src) : token_offset(p.lexer.src, p.current.line, p.current.column)
+					if start >= 0 && end >= start && end <= len(p.lexer.src) do stmt.change.default_sql = strings.trim_space(p.lexer.src[start:end])
+				} else {
+					stmt.change.drop_default = true
+				}
+				return stmt
+			}
+			p_expect_keyword(p, "not")
+			p_expect_keyword(p, "null")
+			stmt.change.set_not_null = setting
+			stmt.change.drop_not_null = !setting
+			return stmt
+		}
+		stmt.alter_column = column_name
 		if !p_match_keyword(p, "type") {
 			p_match_keyword(p, "set")
 			p_match_keyword(p, "data")
@@ -1018,6 +1065,27 @@ parse_alter_table :: proc(p: ^Parser) -> Statement {
 		return stmt
 	}
 	if p_expect_keyword(p, "add") == false do return stmt
+	// ADD CONSTRAINT name PRIMARY KEY (a, b) | UNIQUE (a, b).
+	if p_match_keyword(p, "constraint") {
+		stmt.change = new(Alter_Change, p.alloc)
+		stmt.change.constraint_name = p_ident(p)
+		if p_match_keyword(p, "primary") {
+			p_expect_keyword(p, "key")
+			stmt.change.constraint_primary = true
+		} else if !p_match_keyword(p, "unique") {
+			p_fail(p, .Sql_Unsupported, "ADD CONSTRAINT takes PRIMARY KEY or UNIQUE")
+			return stmt
+		}
+		p_expect_punct(p, "(")
+		names := make([dynamic]string, 0, 2, p.alloc)
+		for {
+			append(&names, p_ident(p))
+			if !p_match_punct(p, ",") do break
+		}
+		p_expect_punct(p, ")")
+		stmt.change.constraint_columns = names[:]
+		return stmt
+	}
 	p_match_keyword(p, "column")
 	stmt.column.name = p_ident(p)
 	p.object_start = p.ident_start
@@ -1742,6 +1810,11 @@ parse_table_ref :: proc(p: ^Parser) -> Table_Ref {
 		}
 		p_expect_punct(p, ")")
 		ref.args = args[:]
+		// PostgreSQL's `FROM unnest(array) [WITH ORDINALITY] [AS] a(x, n)`: a
+		// derived table of the elements, and their positions with ORDINALITY.
+		if len(ref.schema) == 0 && strings.equal_fold(ref.name, "unnest") && len(args) == 1 {
+			return parse_unnest_ref(p, args[0])
+		}
 	}
 	if p_match_keyword(p, "as") {
 		// `AS OF <seq>` is the historical read; `AS <alias>` is a name.
@@ -1752,6 +1825,58 @@ parse_table_ref :: proc(p: ^Parser) -> Table_Ref {
 		ref.alias = p_ident(p)
 	} else if (p.current.kind == .Ident || p.current.kind == .Quoted_Ident) && !p_is_table_clause_keyword(p) {
 		ref.alias = p_ident(p)
+	}
+	return ref
+}
+
+// parse_unnest_ref builds `FROM unnest(array)` as the derived table
+// `(SELECT unnest(array) AS unnest [, generate_subscripts(array, 1) AS
+// ordinality])`: the select list already expands both, in step.
+@(private)
+parse_unnest_ref :: proc(p: ^Parser, array: ^Expr) -> Table_Ref {
+	ordinality := false
+	if p_is_keyword(p, "with") {
+		lexer, saved := p_mark(p)
+		p_advance(p)
+		if p_match_keyword(p, "ordinality") {
+			ordinality = true
+		} else {
+			p_reset(p, lexer, saved)
+		}
+	}
+	items := make([dynamic]Select_Item, 0, 2, p.alloc)
+	unnest_args := make([]^Expr, 1, p.alloc)
+	unnest_args[0] = array
+	append(&items, Select_Item{expr = node_call(p, "unnest", unnest_args), alias = "unnest"})
+	if ordinality {
+		subscript_args := make([]^Expr, 2, p.alloc)
+		subscript_args[0] = array
+		subscript_args[1] = expr_literal(p, value_int(1))
+		append(&items, Select_Item{expr = node_call(p, "generate_subscripts", subscript_args), alias = "ordinality"})
+	}
+	sub := new(Select_Stmt, p.alloc)
+	sub.projections = items[:]
+	ref: Table_Ref
+	ref.subquery = sub
+	ref.name = "unnest"
+	if p_match_keyword(p, "as") {
+		ref.name = p_ident(p)
+	} else if (p.current.kind == .Ident || p.current.kind == .Quoted_Ident) && !p_is_table_clause_keyword(p) {
+		ref.name = p_ident(p)
+	}
+	if p_match_punct(p, "(") {
+		names := make([dynamic]string, 0, 2, p.alloc)
+		for {
+			append(&names, p_ident(p))
+			if !p_match_punct(p, ",") do break
+		}
+		p_expect_punct(p, ")")
+		ref.columns = names[:]
+	} else if ref.name != "unnest" {
+		// An alias alone names the element column too, as in PostgreSQL.
+		names := make([]string, 1, p.alloc)
+		names[0] = ref.name
+		ref.columns = names
 	}
 	return ref
 }
@@ -2232,6 +2357,13 @@ parse_create :: proc(p: ^Parser) -> Statement {
 		or_replace = true
 	}
 	unique := p_match_keyword(p, "unique")
+	if p_is_keyword(p, "schema") || p_is_keyword(p, "domain") || p_is_keyword(p, "function") || p_is_keyword(p, "procedure") {
+		if temporary || event || unique || (or_replace && !p_is_keyword(p, "function") && !p_is_keyword(p, "procedure")) {
+			p_fail(p, .Sql_Syntax, "CREATE %s takes no such modifier", p.current.text)
+			return nil
+		}
+		return parse_pg_object(p, or_replace)
+	}
 	if p_match_keyword(p, "trigger") {
 		if or_replace || temporary || event || unique {
 			p_fail(p, .Sql_Syntax, "CREATE TRIGGER takes no modifiers")
@@ -2390,6 +2522,14 @@ parse_create_trigger :: proc(p: ^Parser) -> Statement {
 	if p_match_keyword(p, "for") {
 		p_expect_keyword(p, "each")
 		p_expect_keyword(p, "row")
+	}
+	// PostgreSQL's `EXECUTE FUNCTION f()` (or PROCEDURE): the body is f's.
+	if p_match_keyword(p, "execute") {
+		if !p_match_keyword(p, "function") do p_expect_keyword(p, "procedure")
+		stmt.body = strings.concatenate({PG_TRIGGER_FUNCTION, p_object_name(p)}, p.alloc)
+		p_expect_punct(p, "(")
+		p_expect_punct(p, ")")
+		return stmt
 	}
 	if p_match_keyword(p, "when") {
 		// The condition is kept as text, like the body, and parsed when it fires:
@@ -2575,6 +2715,111 @@ p_skip_type_words :: proc(p: ^Parser, upper: string) -> (zoned: bool) {
 		}
 	}
 	return
+}
+
+// parse_pg_object reads CREATE SCHEMA, CREATE DOMAIN and CREATE FUNCTION (or
+// PROCEDURE), whose objects pg_routines.odin keeps.
+@(private)
+parse_pg_object :: proc(p: ^Parser, or_replace: bool) -> Statement {
+	stmt := new(Pg_Object_Def, p.alloc)
+	stmt.or_replace = or_replace
+	switch {
+	case p_match_keyword(p, "schema"):
+		stmt.kind = .Schema
+	case p_match_keyword(p, "domain"):
+		stmt.kind = .Domain
+	case:
+		p_advance(p)
+		stmt.kind = .Function
+	}
+	if p_match_keyword(p, "if") {
+		p_expect_keyword(p, "not")
+		p_expect_keyword(p, "exists")
+		stmt.if_not_exists = true
+	}
+	stmt.name = p_object_name(p)
+	switch stmt.kind {
+	case .Schema:
+		if p_match_keyword(p, "authorization") do _ = p_ident(p)
+	case .Domain:
+		p_match_keyword(p, "as")
+		start := token_offset(p.lexer.src, p.current.line, p.current.column)
+		_, _, _ = parse_type_ref(p)
+		if p_is_punct(p, "(") do p_type_modifiers(p, nil, "")
+		end := token_offset(p.lexer.src, p.current.line, p.current.column)
+		if p.current.kind == .EOF do end = len(p.lexer.src)
+		if start >= 0 && end >= start do stmt.base_text = strings.clone(strings.trim_space(p.lexer.src[start:end]), p.alloc)
+		for p.err.kind == .None && p.current.kind != .EOF && !p_is_punct(p, ";") {
+			if p_match_keyword(p, "constraint") {
+				_ = p_ident(p)
+			} else if p_match_keyword(p, "not") {
+				p_expect_keyword(p, "null")
+				stmt.not_null = true
+			} else if p_match_keyword(p, "null") {
+			} else if p_match_keyword(p, "check") {
+				p_expect_punct(p, "(")
+				check_start := token_offset(p.lexer.src, p.current.line, p.current.column)
+				_ = parse_expression(p)
+				check_end := token_offset(p.lexer.src, p.current.line, p.current.column)
+				p_expect_punct(p, ")")
+				if check_start >= 0 && check_end >= check_start do stmt.check_sql = strings.clone(strings.trim_space(p.lexer.src[check_start:check_end]), p.alloc)
+			} else {
+				p_fail(p, .Sql_Unsupported, "CREATE DOMAIN does not take %q", p.current.text)
+			}
+		}
+	case .Function:
+		p_expect_punct(p, "(")
+		params := make([dynamic]string, 0, 2, p.alloc)
+		for p.err.kind == .None && !p_is_punct(p, ")") && p.current.kind != .EOF {
+			// [IN] [name] type [DEFAULT x]: a parameter's name is the word before
+			// its type when two words come before the comma.
+			p_match_keyword(p, "in")
+			words := make([dynamic]string, 0, 2, context.temp_allocator)
+			depth := 0
+			for p.current.kind != .EOF && !(depth == 0 && (p_is_punct(p, ",") || p_is_punct(p, ")"))) {
+				if p_is_punct(p, "(") do depth += 1
+				if p_is_punct(p, ")") do depth -= 1
+				if depth == 0 && (p.current.kind == .Ident || p.current.kind == .Quoted_Ident) do append(&words, p.current.text)
+				p_advance(p)
+			}
+			name := fmt.aprintf("$%d", len(params) + 1, allocator = p.alloc)
+			if len(words) >= 2 && !strings.equal_fold(words[1], "precision") && !strings.equal_fold(words[1], "varying") do name = strings.clone(words[0], p.alloc)
+			append(&params, name)
+			if !p_match_punct(p, ",") do break
+		}
+		p_expect_punct(p, ")")
+		stmt.params = params[:]
+		for p.err.kind == .None && p.current.kind != .EOF && !p_is_punct(p, ";") {
+			if p_match_keyword(p, "returns") {
+				start := token_offset(p.lexer.src, p.current.line, p.current.column)
+				if p_match_keyword(p, "setof") || p_match_keyword(p, "table") {
+					p_fail(p, .Sql_Unsupported, "a function that returns a set is not supported")
+					return nil
+				}
+				_, _, _ = parse_type_ref(p)
+				if p_is_punct(p, "(") do p_type_modifiers(p, nil, "")
+				end := token_offset(p.lexer.src, p.current.line, p.current.column)
+				if p.current.kind == .EOF do end = len(p.lexer.src)
+				if start >= 0 && end >= start do stmt.returns = strings.to_lower(strings.trim_space(p.lexer.src[start:end]), p.alloc)
+			} else if p_match_keyword(p, "as") {
+				if p.current.kind != .String {
+					p_fail(p, .Sql_Syntax, "a function's body is a string")
+					return nil
+				}
+				stmt.body = strings.clone(p.current.text, p.alloc)
+				p_advance(p)
+			} else if p_match_keyword(p, "language") {
+				stmt.language = strings.to_lower(p_ident_or_keyword(p), p.alloc)
+			} else {
+				// IMMUTABLE, STABLE, VOLATILE, STRICT, PARALLEL SAFE, SECURITY
+				// DEFINER, COST n...: read, and nothing the engine keeps.
+				p_advance(p)
+			}
+		}
+		if len(stmt.language) == 0 do stmt.language = "sql"
+	case .Do:
+	}
+	return Pg_Utility_Stmt{kind = .Pg_Object, object = stmt}
 }
 
 // p_type_modifiers reads what follows a type's name in parentheses: the
@@ -3076,6 +3321,24 @@ parse_create_table :: proc(p: ^Parser, ephemeral: bool, event: bool) -> Statemen
 			_ = p_match_punct(p, ",")
 			continue
 		}
+		// PostgreSQL's declarative partitioning: `PARTITION BY RANGE (a)`. The
+		// table is one table that holds every row; the key is read and kept
+		// nowhere, as no partition of it can be created (DE-109).
+		if p_match_keyword(p, "partition") {
+			p_expect_keyword(p, "by")
+			if !p_match_keyword(p, "range") && !p_match_keyword(p, "list") && !p_match_keyword(p, "hash") {
+				p_fail(p, .Sql_Syntax, "expected RANGE, LIST or HASH after PARTITION BY")
+				return stmt
+			}
+			p_expect_punct(p, "(")
+			depth := 1
+			for depth > 0 && p.current.kind != .EOF {
+				if p_is_punct(p, "(") do depth += 1
+				if p_is_punct(p, ")") do depth -= 1
+				p_advance(p)
+			}
+			continue
+		}
 		if p_match_punct(p, ",") do continue
 		break
 	}
@@ -3507,6 +3770,13 @@ parse_comparison :: proc(p: ^Parser) -> ^Expr {
 			left = p_call2(p, "array_contained", left, parse_operand(p))
 			continue
 		}
+		// `doc ? 'key'` is PostgreSQL's "has the key". After an operand a bare
+		// `?` cannot be a parameter, so it is read as the operator.
+		if p.current.kind == .Punct && p.current.text == "?" {
+			p_advance(p)
+			left = p_call2(p, "jsonb_exists", left, parse_operand(p))
+			continue
+		}
 		if p_match_punct(p, "&&") {
 			left = p_call2(p, "array_overlap", left, parse_operand(p))
 			continue
@@ -3847,7 +4117,17 @@ parse_unary_node :: proc(p: ^Parser) -> ^Expr {
 	}
 	// `json -> path` and `json ->> path` are SQLite's spellings of a JSON lookup:
 	// the first answers JSON text, the second the SQL value json_extract gives.
-	for expr != nil && (p_is_punct(p, "->") || p_is_punct(p, "->>")) {
+	for expr != nil && (p_is_punct(p, "->") || p_is_punct(p, "->>") || p_is_punct(p, "#>") || p_is_punct(p, "#>>")) {
+		// PostgreSQL's `doc #> '{a,b}'` and `#>>` follow a path of keys.
+		if p_is_punct(p, "#>") || p_is_punct(p, "#>>") {
+			path_name := p_is_punct(p, "#>") ? "jsonb_path_json" : "jsonb_path_text"
+			p_advance(p)
+			path_args := make([]^Expr, 2, p.alloc)
+			path_args[0] = expr
+			path_args[1] = parse_primary(p)
+			expr = node_call(p, path_name, path_args)
+			continue
+		}
 		name := p_is_punct(p, "->") ? "json_arrow" : "json_arrow_value"
 		p_advance(p)
 		// `doc ->> -1` counts from the end of an array: the sign is the path's.
@@ -4477,6 +4757,41 @@ parse_call :: #force_no_inline proc(p: ^Parser, name: string) -> ^Expr {
 		}
 	}
 	p_expect_punct(p, ")")
+	// An ordered-set aggregate, PostgreSQL's `percentile_cont(0.5) WITHIN GROUP
+	// (ORDER BY x)`, is the engine's percentile_cont(x, 0.5); mode() is the
+	// most frequent x.
+	if p_is_keyword(p, "within") {
+		p_advance(p)
+		p_expect_keyword(p, "group")
+		p_expect_punct(p, "(")
+		p_expect_keyword(p, "order")
+		p_expect_keyword(p, "by")
+		items := parse_order_items(p)
+		p_expect_punct(p, ")")
+		if p.err.kind != .None do return nil
+		if len(items) != 1 || items[0].descending {
+			p_fail(p, .Sql_Unsupported, "WITHIN GROUP takes one ascending ORDER BY expression")
+			return nil
+		}
+		args := make([]^Expr, len(call_expr.args) + 1, p.alloc)
+		args[0] = items[0].expr
+		copy(args[1:], call_expr.args)
+		call_expr.args = args
+	}
+	// json_agg and jsonb_agg are json_group_array written with PostgreSQL's
+	// spacing (and, for jsonb, its key order): `[1, 2]`.
+	pg_text := ""
+	if strings.equal_fold(name, "jsonb_agg") || strings.equal_fold(name, "json_agg") {
+		pg_text = strings.equal_fold(name, "jsonb_agg") ? "pg_jsonb_text" : "pg_json_text"
+		call_expr.name = "json_group_array"
+	}
+	defer if pg_text != "" && p.err.kind == .None {
+		wrapped := new(Expr, p.alloc)
+		wrapped^ = call^
+		args := make([]^Expr, 1, p.alloc)
+		args[0] = wrapped
+		call^ = Call_Expr{name = pg_text, args = args, id = p_node_id(p)}
+	}
 	// FILTER (WHERE ...) only when a parenthesis follows: `filter` is
 	// also a name a column or an alias may have.
 	if p_is_keyword(p, "filter") {

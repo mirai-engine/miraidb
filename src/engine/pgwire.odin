@@ -2073,6 +2073,19 @@ sql_statement_end :: proc(sql: string) -> int {
 		case c == '[':
 			for i < len(text) && text[i] != ']' do i += 1
 			i += 1
+		case c == '$':
+			// PostgreSQL's dollar quoting, `$$ … $$` or `$tag$ … $tag$`: a
+			// function's body, whose `;` end nothing.
+			tag_end := i + 1
+			for tag_end < len(text) && text[tag_end] != '$' && (text[tag_end] == '_' || (text[tag_end] >= 'a' && text[tag_end] <= 'z') || (text[tag_end] >= 'A' && text[tag_end] <= 'Z') || (tag_end > i + 1 && text[tag_end] >= '0' && text[tag_end] <= '9')) do tag_end += 1
+			if tag_end < len(text) && text[tag_end] == '$' {
+				tag := sql[i:tag_end + 1]
+				if close := strings.index(sql[tag_end + 1:], tag); close >= 0 {
+					i = tag_end + 1 + close + len(tag)
+					continue
+				}
+			}
+			i += 1
 		case c == '-' && i + 1 < len(text) && text[i + 1] == '-':
 			for i < len(text) && text[i] != '\n' do i += 1
 		case c == '/' && i + 1 < len(text) && text[i + 1] == '*':

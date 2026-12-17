@@ -983,6 +983,13 @@ eval_call_builtin :: proc(ctx: ^Eval_Ctx, call: Call_Expr, lowered: string, disp
 		if found do return program_call(ctx, def.handler, args[:], def.user, outer)
 		if named do return {}, errf(.Invalid_Argument, "wrong number of arguments to function %s()", call.name)
 	}
+	// A function CREATE FUNCTION made (pg_routines.odin).
+	if ctx.tx != nil && !sqlite_rules_on() {
+		if function, found := pg_function_find(ctx.tx, call.name); found {
+			context.allocator = outer
+			return pg_function_call(ctx.tx, function, args[:])
+		}
+	}
 	return {}, errf(.Sql_Unsupported, "unknown function %s", call.name)
 }
 
@@ -1059,6 +1066,16 @@ array_concat :: proc(left, right: Value) -> (Value, Error) {
 eval_array_relation :: proc(name: string, args: []Value) -> (Value, Error) {
 	if len(args) != 2 do return {}, errf(.Invalid_Argument, "%s takes two arrays", name)
 	if args[0].kind == .Null || args[1].kind == .Null do return value_null(), ERROR_NONE
+	// Two JSON documents: `@>` and `<@` are jsonb's containment. A text that
+	// is no JSON (`{1,2}`) is an array's text, below.
+	if args[0].kind == .String && args[1].kind == .String && name != "array_overlap" {
+		a, a_ok := json_parse(args[0].s, context.temp_allocator)
+		b, b_ok := json_parse(args[1].s, context.temp_allocator)
+		if a_ok && b_ok && (a.kind == .Object || a.kind == .Array || b.kind == .Object || b.kind == .Array) {
+			if name == "array_contains" do return value_bool(pg_json_contains(a, b, true)), ERROR_NONE
+			return value_bool(pg_json_contains(b, a, true)), ERROR_NONE
+		}
+	}
 	// A driver that did not know the parameter's type sends `{b}` as text; the
 	// array on the other side says what its elements are.
 	first, second := args[0], args[1]
