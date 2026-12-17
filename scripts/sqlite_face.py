@@ -17,7 +17,9 @@ fixed.
 
 A statement that starts with `@sqlite ` runs on SQLite on both sides: on the
 facade side it is SQLite writing the file the facade reads next, or reading
-what the facade wrote (DE-112, the generated columns of a file).
+what the facade wrote (DE-112, the generated columns of a file). One that
+starts with `@names ` answers its result's column names before its rows, and
+one that starts with `@message ` is refused with SQLite's own message.
 
 Usage:
     python scripts/sqlite_face.py [path/to/sqlite3_miraidb.dll]
@@ -523,6 +525,31 @@ BLOCKS: list[list[str]] = [
         "@sqlite SELECT * FROM q ORDER BY k",
         "@sqlite PRAGMA integrity_check",
     ],
+    # What the drivers found (DE-116): the rowid of a table with an INTEGER
+    # PRIMARY KEY is named by the key; `x AND 0` and `x OR 1` do not evaluate x
+    # (abs() of the smallest integer overflows when it runs).
+    [
+        "CREATE TABLE r (a INTEGER PRIMARY KEY, b)",
+        "INSERT INTO r VALUES (1, 2)",
+        "@names SELECT rowid, * FROM r",
+        "@names SELECT _rowid_, oid, r.rowid, rowid AS x FROM r",
+        "@names SELECT r.rowid FROM r JOIN r AS s ON s.a = r.a",
+        "CREATE TABLE r3 (a INTEGER PRIMARY KEY, oid)",
+        "INSERT INTO r3 VALUES (1, 7)",
+        "@names SELECT oid, rowid FROM r3",
+        "CREATE TABLE r2 (x, rowid)",
+        "INSERT INTO r2 VALUES (5, 6)",
+        "@names SELECT rowid, oid FROM r2",
+        "SELECT abs(-9223372036854775807 - a) AND 0, 0 AND abs(-9223372036854775807 - a), abs(-9223372036854775807 - a) OR 1, 2 OR abs(-9223372036854775807 - a) FROM r",
+        "SELECT (abs(-9223372036854775807 - a) AND 0) AND abs(-9223372036854775807 - a), (1 OR b) OR abs(-9223372036854775807 - a) FROM r",
+        "SELECT (1 AND 2) OR abs(-9223372036854775807 - a), (0 OR 0) AND abs(-9223372036854775807 - a) FROM r",
+        "SELECT abs(-9223372036854775807 - a) AND 1 FROM r",
+        "SELECT abs(-9223372036854775807 - a) AND NULL FROM r",
+        "SELECT count(*) FROM r WHERE abs(-9223372036854775807 - a) AND 0",
+        "SELECT count(*) FROM r WHERE b = 2 OR abs(-9223372036854775807 - a) OR 1",
+        "@message UPDATE r AS z SET b = 3 RETURNING z.b",
+        "@message DELETE FROM r AS z WHERE a = 0 RETURNING z.a",
+    ],
 ]
 
 RUNNER = r'''
@@ -580,12 +607,22 @@ for index, block in enumerate(blocks):
         if statement.startswith("@sqlite "):
             answers.append(on_sqlite(path, statement[len("@sqlite "):]))
             continue
+        names = statement.startswith("@names ")
+        if names:
+            statement = statement[len("@names "):]
+        message = statement.startswith("@message ")
+        if message:
+            statement = statement[len("@message "):]
         connection = None
         try:
             connection = sqlite3.connect(path, isolation_level=None)
-            answers.append([[cell(v) for v in row] for row in connection.execute(statement).fetchall()])
+            cursor = connection.execute(statement)
+            rows = [[cell(v) for v in row] for row in cursor.fetchall()]
+            if names:
+                rows.insert(0, [["text", d[0]] for d in cursor.description or []])
+            answers.append(rows)
         except sqlite3.Error as error:
-            answers.append("error: " + str(error))
+            answers.append([[["text", str(error)]]] if message else "error: " + str(error))
         finally:
             if connection is not None:
                 connection.close()

@@ -211,6 +211,7 @@ res_statement :: proc(walk: ^Res_Walk, statement: ^Statement) {
 			res_expr(walk, assignment.value)
 		}
 		res_expr(walk, s.where_clause)
+		res_returning(walk, s.returning)
 	case Create_Table_Stmt, Create_View_Stmt, Create_Index_Stmt, Drop_Table_Stmt, Drop_View_Stmt, Drop_Index_Stmt, Create_Trigger_Stmt, Alter_Table_Stmt:
 		res_ddl(walk, statement)
 	case Delete_Stmt:
@@ -226,6 +227,30 @@ res_statement :: proc(walk: ^Res_Walk, statement: ^Statement) {
 		append(&walk.scopes, scope)
 		defer pop(&walk.scopes)
 		res_expr(walk, s.where_clause)
+		res_returning(walk, s.returning)
+	}
+}
+
+// res_returning checks an UPDATE's or a DELETE's RETURNING under SQLite's
+// names: it sees the target by its own name, not by the statement's alias,
+// so `RETURNING z.x` is SQLite's "no such column: z.x" at prepare, also when
+// no row matches (DE-116). PostgreSQL reads the alias there, and the
+// executor answers it.
+@(private)
+res_returning :: proc(walk: ^Res_Walk, returning: ^Returning) {
+	if returning == nil || walk.err.kind != .None || len(walk.scopes) == 0 do return
+	if walk.tx.store == nil || !walk.tx.store.sqlite_names do return
+	// The target is the statement's scope's first source; a FROM or USING
+	// after it stays in reach.
+	top := &walk.scopes[len(walk.scopes) - 1]
+	if len(top.sources) == 0 do return
+	saved := top.sources[0].alias
+	top.sources[0].alias = ""
+	defer top.sources[0].alias = saved
+	for item in returning.items {
+		if item.star || item.expr == nil do continue
+		if _, is_star := item.expr^.(Star_Expr); is_star do continue
+		res_expr(walk, item.expr)
 	}
 }
 
@@ -502,7 +527,7 @@ res_select :: proc(walk: ^Res_Walk, select: ^Select_Stmt, names: ^[dynamic]strin
 		}
 		if !is_star {
 			res_expr(walk, item.expr)
-			if names != nil do append(names, walk.describe ? res_described_name(walk, item) : res_item_name(item))
+			if names != nil do append(names, walk.describe ? res_described_name(walk, item, scope.sources[:]) : res_item_name(item))
 			continue
 		}
 		if walk.describe && scope.natural do complete = false
@@ -562,10 +587,21 @@ res_item_name :: proc(item: Select_Item) -> string {
 // (projection_name): its alias, the column it names, or under SQLite's names
 // its text, and PostgreSQL's ?column? otherwise.
 @(private)
-res_described_name :: proc(walk: ^Res_Walk, item: Select_Item) -> string {
+res_described_name :: proc(walk: ^Res_Walk, item: Select_Item, sources: []Res_Source) -> string {
 	if len(item.alias) > 0 do return item.alias
 	if item.expr != nil {
-		if column, ok := item.expr^.(Column_Expr); ok do return column.name
+		if column, ok := item.expr^.(Column_Expr); ok {
+			// As projection_rowid_name: the rowid of a table with an INTEGER
+			// PRIMARY KEY is named by the key.
+			if walk.tx.store != nil && walk.tx.store.sqlite_names {
+				for source in sources {
+					if len(column.table) > 0 && !res_source_named(source, column.table) do continue
+					if name, renamed := rowid_result_name(source.schema, column.name); renamed do return name
+					break
+				}
+			}
+			return column.name
+		}
 	}
 	if walk.tx.store != nil && walk.tx.store.sqlite_names && len(item.text) > 0 do return item.text
 	return "?column?"

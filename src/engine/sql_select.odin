@@ -1905,9 +1905,31 @@ expand_projections :: proc(
 			continue
 		}
 		append(&expanded, item.expr)
+		if name, renamed := projection_rowid_name(sources, item); renamed {
+			append(columns, strings.clone(name))
+			continue
+		}
 		append(columns, projection_name(item))
 	}
 	return expanded[:]
+}
+
+// projection_rowid_name is SQLite's name for a select item that reads a rowid
+// (rowid_result_name): of the source its qualifier names, or of the first
+// source.
+@(private)
+projection_rowid_name :: proc(sources: []Source, item: Select_Item) -> (string, bool) {
+	if len(item.alias) > 0 || item.expr == nil do return "", false
+	column, is_column := item.expr^.(Column_Expr)
+	if !is_column do return "", false
+	store := statement_store()
+	if store == nil || !store.sqlite_names do return "", false
+	for source in sources {
+		if source.table == nil do continue
+		if len(column.table) > 0 && !qualifier_names(column.table, source.table.schema.name, source.alias) do continue
+		return rowid_result_name(&source.table.schema, column.name)
+	}
+	return "", false
 }
 
 // column_in_names reports whether a column appears in a list of names, the way

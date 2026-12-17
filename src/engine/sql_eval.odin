@@ -425,6 +425,41 @@ eval_expr :: proc(ctx: ^Eval_Ctx, expr: ^Expr) -> (Value, Error) {
 	return {}, errf(.Internal, "unknown expression")
 }
 
+// logic_constant says an AND or an OR is always true or always false: a side
+// that is an integer or boolean literal decides it, or an AND or OR below it
+// that is decided so, `depth` levels down (a long chain of ORs is not walked
+// again at every level).
+@(private)
+logic_constant :: proc(e: ^Binary_Expr, depth: int) -> (truth: bool, known: bool) {
+	side_truth :: proc(side: ^Expr, depth: int) -> (bool, bool) {
+		#partial switch s in side^ {
+		case Literal_Expr:
+			#partial switch s.value.kind {
+			case .Int:
+				return s.value.i != 0, true
+			case .Bool:
+				return s.value.b, true
+			}
+		case Binary_Expr:
+			if depth > 0 && (s.op == .And || s.op == .Or) {
+				inner := s
+				return logic_constant(&inner, depth - 1)
+			}
+		}
+		return false, false
+	}
+	left, left_known := side_truth(e.left, depth)
+	right, right_known := side_truth(e.right, depth)
+	if e.op == .And {
+		if (left_known && !left) || (right_known && !right) do return false, true
+		if left_known && right_known do return true, true
+	} else {
+		if (left_known && left) || (right_known && right) do return true, true
+		if left_known && right_known do return false, true
+	}
+	return false, false
+}
+
 // eval_binary_expr evaluates an operator over its operands. It is its own
 // frame, out of eval_expr's: eval_expr recurses for every node, and what a
 // comparison keeps (its link, its collation) made every level of it bigger.
@@ -434,6 +469,12 @@ eval_binary_expr :: #force_no_inline proc(ctx: ^Eval_Ctx, e: ^Binary_Expr) -> (V
 	#partial switch e.op {
 	case .Eq, .Ne, .Lt, .Le, .Gt, .Ge, .Is, .Is_Not:
 		comparison = true
+	case .And, .Or:
+		// `x AND 0` is false and `x OR 1` true whatever x is, and x is not
+		// evaluated: SQLite simplifies them before it codes the expression
+		// (sqlite3ExprSimplifiedAndOr), and PostgreSQL when it plans, so a
+		// function with effects in x is not called (DE-116).
+		if truth, known := logic_constant(e, 3); known do return value_bool(truth), ERROR_NONE
 	}
 	left, left_err := eval_expr(ctx, e.left)
 	if left_err.kind != .None do return {}, left_err

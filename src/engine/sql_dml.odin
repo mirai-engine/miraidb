@@ -277,6 +277,23 @@ rowid_alias_column :: proc(schema: ^Table_Schema) -> (int, bool) {
 	return key, true
 }
 
+// rowid_result_name is the name SQLite gives a result column that reads the
+// rowid by one of its names (rowid, oid, _rowid_): in a table with an INTEGER
+// PRIMARY KEY the key's own name, else "rowid" (DE-116). A column the table
+// declares under that name is that column, not the rowid.
+rowid_result_name :: proc(schema: ^Table_Schema, name: string) -> (string, bool) {
+	if schema == nil do return "", false
+	lower := strings.to_lower(name, context.temp_allocator)
+	if lower != "rowid" && lower != "oid" && lower != "_rowid_" do return "", false
+	for column in schema.columns {
+		if strings.equal_fold(column.name, name) do return "", false
+	}
+	// Without an INTEGER PRIMARY KEY every name of the rowid is "rowid".
+	alias, has_alias := rowid_alias_column(schema)
+	if !has_alias do return schema.without_rowid ? "" : "rowid", !schema.without_rowid
+	return schema.columns[alias].name, true
+}
+
 // insert_named_rowid reads the rowid an INSERT names: NULL leaves it to the
 // table, an integer (or text or real that is one) is the row's id.
 @(private)

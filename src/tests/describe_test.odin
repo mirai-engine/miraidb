@@ -150,6 +150,9 @@ test_columns_before_the_first_step_come_from_the_plan :: proc(t: ^testing.T) {
 			"SELECT count(*), max(a) FROM t WHERE a > ?",
 			"SELECT * FROM t AS x JOIN t AS y ON x.a = y.a",
 			"SELECT * FROM t NATURAL JOIN u",
+			// Under SQLite's names the rowid of t is named a, its key (DE-116).
+			"SELECT rowid, oid, t._rowid_, * FROM t",
+			"SELECT rowid FROM u",
 			"INSERT INTO t (b) VALUES (?1) RETURNING a + 1, b AS bee, *",
 			"UPDATE t SET b = 'q' WHERE a = 1 RETURNING *",
 			"DELETE FROM t WHERE a = 2 RETURNING a",
