@@ -288,9 +288,10 @@ rowid_result_name :: proc(schema: ^Table_Schema, name: string) -> (string, bool)
 	for column in schema.columns {
 		if strings.equal_fold(column.name, name) do return "", false
 	}
-	// Without an INTEGER PRIMARY KEY every name of the rowid is "rowid".
+	// Without an INTEGER PRIMARY KEY every name of the rowid is "rowid", and
+	// so it is for a virtual table, whose key is a hidden column of its own.
 	alias, has_alias := rowid_alias_column(schema)
-	if !has_alias do return schema.without_rowid ? "" : "rowid", !schema.without_rowid
+	if !has_alias || schema.columns[alias].hidden do return schema.without_rowid ? "" : "rowid", !schema.without_rowid
 	return schema.columns[alias].name, true
 }
 
